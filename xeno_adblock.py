@@ -43,9 +43,18 @@ BLOCKED_HOST_TOKENS = (
 )
 
 BLOCKED_PATH_RE = re.compile(
-    r"(/ads?/|/adserver|/pixel\.|/beacon|/track(ing|er)?/|/telemetry|/sponsored|banner_ad|1x1\.gif)",
+    r"(/ads?/|/adserver|/pixel\.|/beacon|/track(ing|er)?/|/telemetry|/sponsored|banner_ad|1x1\.gif|/githubassets\.com/assets/|github\.githubassets\.com/images/modules/site/)",
     re.IGNORECASE,
 )
+
+UI_CHROME_IMAGE_RE = re.compile(
+    r"(github\.githubassets\.com|avatars\.githubusercontent\.com|img\.shields\.io|/badge\.svg|favicon\.ico|sprite)",
+    re.IGNORECASE,
+)
+
+
+def is_ui_chrome_image(url: str) -> bool:
+    return bool(UI_CHROME_IMAGE_RE.search(url or ""))
 
 YOUTUBE_RE = re.compile(
     r"(?:youtube\.com/(?:watch\?v=|embed/|shorts/|live/)|youtu\.be/)([A-Za-z0-9_-]{11})"

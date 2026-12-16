@@ -40,6 +40,7 @@ from xeno_adblock import (
     classify_media_url,
     extract_youtube_id,
     is_blocked_url,
+    is_ui_chrome_image,
 )
 from xvm_arena import XVMPageArena, xl_layout_and_cull
 
@@ -52,7 +53,7 @@ USER_AGENT = "XENO-Browser/2.0 (+https://github.com/bahira/xeno-browser; XL+XVM)
 # Semantic HTML5 Parser + Ad/Tracker Blocker + Media Extractor
 # ---------------------------------------------------------------------------
 class XenoHTMLParser(HTMLParser):
-    SKIP_TAGS = {"script", "style", "noscript", "svg", "template"}
+    SKIP_TAGS = {"script", "style", "noscript", "svg", "template", "nav", "header", "footer", "aside", "form"}
     BLOCK_TAGS = {"h1", "h2", "h3", "h4", "p", "li", "pre", "blockquote", "tr", "dt", "dd"}
 
     def __init__(self, base_url: str) -> None:
@@ -168,7 +169,7 @@ class XenoHTMLParser(HTMLParser):
                 return
             if src:
                 full = urllib.parse.urljoin(self.base_url, src)
-                if is_blocked_url(full):
+                if is_blocked_url(full) or is_ui_chrome_image(full):
                     self.blocked_count += 1
                     return
                 self._add_media({"kind": "image", "url": full, "title": alt or full.rsplit("/", 1)[-1]})

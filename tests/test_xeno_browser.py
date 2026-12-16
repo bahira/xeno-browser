@@ -36,20 +36,26 @@ def test_html_parser_blocks_trackers_and_extracts_media():
     sample = """
     <html><head><title>XENO Media Test</title><style>body{color:red}</style></head>
     <body>
+      <header><nav><h2>Navigation Menu</h2><img src="https://github.githubassets.com/assets/promo.png" /></nav></header>
       <h1>Hello XENO</h1>
       <script>alert('bad')</script>
       <img src="https://www.google-analytics.com/pixel.gif" width="1" height="1" />
+      <img src="https://img.shields.io/badge/CI-pass-green" />
       <img src="/hero.png" alt="Hero" />
       <p>Watch <a href="https://youtu.be/aircAruvnKk">Demo Video</a> or <a href="https://doubleclick.net/ad">Ad</a>.</p>
       <video src="/clip.mp4"></video>
       <pre>fn main() {}</pre>
+      <footer><p>Site Footer</p></footer>
     </body></html>
     """
     doc = parse_html_document(sample, "https://example.com/start")
     assert doc["title"] == "XENO Media Test"
-    assert doc["blocked_count"] >= 4  # style + script + 1x1 img + doubleclick link
+    assert doc["blocked_count"] >= 6
     kinds = {m["kind"] for m in doc["media"]}
     assert {"image", "youtube", "video"}.issubset(kinds)
+    img_urls = [m["url"] for m in doc["media"] if m["kind"] == "image"]
+    assert img_urls == ["https://example.com/hero.png"]
+    assert all("Navigation Menu" not in b["text"] and "Site Footer" not in b["text"] for b in doc["blocks"])
     assert all("alert" not in b["text"] for b in doc["blocks"])
 
 
