@@ -50,6 +50,7 @@ class PrefsStore:
         self._data: Dict[str, Any] = {
             "bookmarks": list(DEFAULT_BOOKMARKS),
             "always_live": list(DEFAULT_ALWAYS_LIVE),
+            "pinned_offline": [],
         }
         self._load()
 
@@ -63,6 +64,8 @@ class PrefsStore:
                 self._data["bookmarks"] = loaded["bookmarks"][:64]
             if isinstance(loaded.get("always_live"), list):
                 self._data["always_live"] = [str(d).lower() for d in loaded["always_live"][:128]]
+            if isinstance(loaded.get("pinned_offline"), list):
+                self._data["pinned_offline"] = loaded["pinned_offline"][:64]
         except Exception:
             pass
 
@@ -77,8 +80,44 @@ class PrefsStore:
             return {
                 "bookmarks": list(self._data["bookmarks"]),
                 "always_live": list(self._data["always_live"]),
+                "pinned_offline": list(self._data.get("pinned_offline", [])),
                 "path": self.path,
             }
+
+    def toggle_pin_offline(self, url: str, title: str = "") -> Dict[str, Any]:
+        u = url.strip()
+        with self._lock:
+            pins = self._data.setdefault("pinned_offline", [])
+            if any(p.get("url") == u for p in pins):
+                self._data["pinned_offline"] = [p for p in pins if p.get("url") != u]
+                pinned = False
+            else:
+                pins.append({"url": u, "title": (title or u)[:64]})
+                pinned = True
+            self._save_locked()
+            return {"pinned": pinned, "pinned_offline": list(self._data["pinned_offline"])}
+
+    def merge_synced(self, incoming: Dict[str, Any]) -> Dict[str, Any]:
+        with self._lock:
+            if isinstance(incoming.get("bookmarks"), list):
+                have = {b.get("url") for b in self._data["bookmarks"]}
+                for b in incoming["bookmarks"]:
+                    if isinstance(b, dict) and b.get("url") and b["url"] not in have:
+                        self._data["bookmarks"].append({"title": str(b.get("title", b["url"]))[:32], "url": str(b["url"])})
+                        have.add(b["url"])
+            if isinstance(incoming.get("always_live"), list):
+                s = set(self._data["always_live"])
+                for d in incoming["always_live"]:
+                    s.add(str(d).lower())
+                self._data["always_live"] = sorted(s)
+            if isinstance(incoming.get("pinned_offline"), list):
+                have_p = {p.get("url") for p in self._data.setdefault("pinned_offline", [])}
+                for p in incoming["pinned_offline"]:
+                    if isinstance(p, dict) and p.get("url") and p["url"] not in have_p:
+                        self._data["pinned_offline"].append({"url": str(p["url"]), "title": str(p.get("title", p["url"]))[:64]})
+                        have_p.add(p["url"])
+            self._save_locked()
+            return self.get()
 
     def toggle_bookmark(self, url: str, title: str = "") -> Dict[str, Any]:
         u = url.strip()

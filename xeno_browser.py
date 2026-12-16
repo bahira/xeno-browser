@@ -51,6 +51,7 @@ from xeno_adblock import (
     is_ui_chrome_image,
 )
 from xeno_modules import ModuleManager
+from xeno_v5_utils import DownloadManager, decrypt_sync_bundle, encrypt_sync_bundle, extract_pdf_text
 from xl_html_shield import is_native_available as is_xl_shield_available, strip_html_bloat
 from xvm_arena import XVMPageArena, xl_layout_and_cull
 
@@ -453,7 +454,9 @@ def fetch_and_parse(url: str, timeout: float = 10.0) -> Dict[str, Any]:
     text = raw_bytes.decode(charset, errors="replace")
 
     fetch_ms = round((time.perf_counter() - t0) * 1e3, 1)
-    if "json" in ctype.lower() or "text/plain" in ctype.lower():
+    if "application/pdf" in ctype.lower() or final_url.lower().endswith(".pdf"):
+        doc = extract_pdf_text(raw_bytes, final_url)
+    elif "json" in ctype.lower() or "text/plain" in ctype.lower():
         formatted = text
         if "json" in ctype.lower():
             try:
@@ -510,6 +513,7 @@ class XenoBrowserEngine:
         self.recorder = SessionRecorder(logs_root)
         self.prefs = PrefsStore(prefs_path)
         self.modules = ModuleManager([os.path.join(app_root, "modules"), user_mods])
+        self.downloads = DownloadManager()
 
     def prefetch_async(self, raw_url: str) -> bool:
         url = normalize_input_url(raw_url)
@@ -831,7 +835,18 @@ BROWSER_HTML = r"""<!DOCTYPE html>
   .tts-bar.open { display: flex; }
   .tts-progress { color: var(--cyan); font-size: 11px; margin-left: auto; }
 
-  .viewport { flex: 1; overflow-y: auto; padding: 22px 18px 72px; }
+  .viewport-wrap { flex: 1; display: flex; overflow: hidden; min-height: 0; }
+  .viewport { flex: 1; overflow-y: auto; padding: 22px 18px 72px; min-width: 0; }
+  .split-pane {
+    display: none; width: 46%; border-left: 1px solid var(--border);
+    background: #07090e; flex-direction: column;
+  }
+  .split-pane.open { display: flex; }
+  .split-head {
+    display: flex; align-items: center; gap: 6px; padding: 6px 10px;
+    background: #0c0f16; border-bottom: 1px solid var(--border);
+  }
+  .split-frame { flex: 1; width: 100%; border: none; background: #06070a; color-scheme: dark; }
   .find-bar {
     display: none; align-items: center; gap: 8px; padding: 6px 14px;
     background: #0b0e15; border-bottom: 1px solid rgba(56,189,248,0.35);
@@ -949,11 +964,14 @@ BROWSER_HTML = r"""<!DOCTYPE html>
 <body>
   <header class="chrome">
     <div class="tabs-row" id="tabsRow">
-      <span class="brand-chip"><span class="x-sprite i-reactor" style="--sz:20px;"></span> XENO-BROWSER v4.2</span>
+      <span class="brand-chip"><span class="x-sprite i-reactor" style="--sz:20px;"></span> XENO-BROWSER v5.0</span>
       <button class="nbtn" id="newTabBtn" title="New Tab (Ctrl+T)">+ Tab</button>
       <button class="nbtn" id="palBtn" title="Command Palette (Ctrl+K)">⌘ Ctrl+K</button>
       <button class="nbtn" id="jingleBtn" title="Play 5s Tenor Choir XENO Jingle">♫ Jingle</button>
       <button class="nbtn" id="listenBtn" title="Reader-to-Audio Podcast Mode (Web Speech API)">🔊 Listen</button>
+      <button class="nbtn" id="splitBtn" title="Toggle Split-View Dual Pane">◫ Split</button>
+      <button class="nbtn" id="pinBtn" title="Pin / Archive page offline in XVM mmap">📌 Pin</button>
+      <button class="nbtn" id="dlBtn" title="Download current URL / View Downloads">⬇</button>
       <button class="nbtn" id="zoomOutBtn" title="Reader Zoom Out (Ctrl+-)">A-</button>
       <button class="nbtn" id="zoomInBtn" title="Reader Zoom In (Ctrl++)">A+</button>
       <button class="nbtn" id="copyMdBtn" title="Copy Clean Markdown of this article">📋 MD</button>
@@ -973,6 +991,7 @@ BROWSER_HTML = r"""<!DOCTYPE html>
       <button class="nbtn" id="modeXvm"><span class="x-sprite i-xvm" style="--sz:15px;"></span> XVM</button>
       <button class="nbtn" id="modeLogs" title="Session & Bug Telemetry Logs">📋 Logs</button>
       <button class="nbtn" id="modeMods" title="Modular Extensions & Plugins">🧩 Modules</button>
+      <button class="nbtn" id="modeSync" title="Downloads, Offline Pins & E2E Encrypted Sync">🔐 Vault</button>
     </div>
     <div class="bookmarks-row">
       <div class="bm-list" id="bmList">
@@ -1014,12 +1033,23 @@ BROWSER_HTML = r"""<!DOCTYPE html>
     <button class="nbtn" id="findCloseBtn">✕</button>
   </div>
 
-  <main class="viewport" id="viewport">
-    <div class="page-sheet" id="pageSheet">
-      <h1 class="page-h1">XENO-Browser v2 Ready</h1>
-      <p class="page-p">Hyper-accelerated browsing with <b>XL AABB viewport culling</b>, <b>XVM 2 MiB sliding arena</b>, <b>hover speculative prefetching (0ms hits)</b>, <b>ad/tracker shield</b>, and <b>Zero-Bloat Media Theater</b>.</p>
-    </div>
-  </main>
+  <div class="viewport-wrap">
+    <main class="viewport" id="viewport">
+      <div class="page-sheet" id="pageSheet">
+        <h1 class="page-h1">XENO-Browser v5.0 Ready</h1>
+        <p class="page-p">Hyper-accelerated browsing with <b>3x Native C99 Kernels</b>, <b>XVM mmap Vault</b>, <b>Split-View</b>, <b>PDF Reader</b>, <b>Offline Pins</b>, <b>E2E Sync</b>, and <b>Auto-Live WebView2 GPU</b>.</p>
+      </div>
+    </main>
+    <aside class="split-pane" id="splitPane">
+      <div class="split-head">
+        <span style="color:var(--brass-hi);font-size:11px;font-weight:700;">◫ SPLIT</span>
+        <input class="url-input" id="splitUrlInput" value="https://www.youtube-nocookie.com/embed/aircAruvnKk" style="padding:4px 8px;font-size:11px;" />
+        <button class="nbtn" id="splitGoBtn">GO</button>
+        <button class="nbtn" id="splitCloseBtn">✕</button>
+      </div>
+      <iframe class="split-frame" id="splitFrame" src="about:blank" sandbox="allow-scripts allow-same-origin allow-forms allow-popups"></iframe>
+    </aside>
+  </div>
 
   <div class="overlay" id="lightbox"><img class="lightbox-img" id="lightboxImg" src="" alt="preview" /></div>
 
@@ -1388,6 +1418,46 @@ BROWSER_HTML = r"""<!DOCTYPE html>
       return;
     }
 
+    if (viewMode === "sync") {
+      pageSheet.innerHTML = `<h1 class="page-h1">🔐 Offline Pins, Downloads &amp; E2E Sync</h1><p class="page-p">Loading vault state...</p>`;
+      Promise.all([fetch("/api/downloads").then((r) => r.json()), fetch("/api/prefs").then((r) => r.json())]).then(([dl, pr]) => {
+        const dlRows = (dl.items || []).map((x) =>
+          `<tr><td>${esc(x.ts)}</td><td><b>${esc(x.filename)}</b></td><td>${x.size_kb} KB</td><td><code>${esc(x.sha256)}</code></td><td>${esc(x.path)}</td></tr>`
+        ).join("") || `<tr><td colspan="5" style="color:var(--muted);">No downloads yet — click ⬇ on any URL or PDF.</td></tr>`;
+        const pinRows = (pr.pinned_offline || []).map((p) =>
+          `<tr><td><a class="xlink" data-href="${esc(p.url)}">📌 ${esc(p.title)}</a></td><td>${esc(p.url.slice(0, 64))}</td></tr>`
+        ).join("") || `<tr><td colspan="2" style="color:var(--muted);">No offline pinned pages yet — click 📌 Pin on any article.</td></tr>`;
+        pageSheet.innerHTML = `<h1 class="page-h1">🔐 Offline Pins, Downloads &amp; E2E Encrypted Sync</h1>
+          <h2 class="page-h2">📌 Pinned Offline Pages (XVM mmap)</h2>
+          <table class="inspector-table"><thead><tr><th>Title</th><th>URL</th></tr></thead><tbody>${pinRows}</tbody></table>
+          <h2 class="page-h2">⬇ Downloads (${esc(dl.download_dir || "")})</h2>
+          <table class="inspector-table"><thead><tr><th>Time</th><th>File</th><th>Size</th><th>SHA-256</th><th>Path</th></tr></thead><tbody>${dlRows}</tbody></table>
+          <h2 class="page-h2">🔐 E2E Encrypted Sync (PBKDF2 + HMAC-SHA256)</h2>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+            <input id="syncPass" type="password" class="url-input" placeholder="Passphrase (min 4 chars)..." style="max-width:260px;" />
+            <button class="nbtn active" id="syncEncBtn">Export Encrypted Bundle</button>
+            <button class="nbtn" id="syncDecBtn">Import Encrypted Bundle</button>
+          </div>
+          <textarea id="syncBox" rows="4" style="width:100%;background:#06070a;color:var(--cyan);border:1px solid var(--border);border-radius:6px;padding:8px;font-family:inherit;font-size:11px;" placeholder="Encrypted XSYNC1 bundle appears here..."></textarea>`;
+        bindInteractiveMediaAndLinks();
+        document.getElementById("syncEncBtn").onclick = async () => {
+          const pass = document.getElementById("syncPass").value;
+          const r = await fetch("/api/sync/export", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ passphrase: pass }) });
+          const res = await r.json();
+          document.getElementById("syncBox").value = res.bundle || res.error || "";
+        };
+        document.getElementById("syncDecBtn").onclick = async () => {
+          const pass = document.getElementById("syncPass").value;
+          const bundle = document.getElementById("syncBox").value;
+          const r = await fetch("/api/sync/import", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ passphrase: pass, bundle }) });
+          const res = await r.json();
+          if (res.ok) { await loadPrefs(); renderPage(); }
+          else { document.getElementById("syncBox").value = "ERROR: " + (res.error || "failed"); }
+        };
+      });
+      return;
+    }
+
     if (viewMode === "mods") {
       pageSheet.innerHTML = `<h1 class="page-h1">🧩 Modular Extension Engine</h1><p class="page-p">Loading modules...</p>`;
       fetch("/api/modules").then((r) => r.json()).then((m) => {
@@ -1472,7 +1542,7 @@ BROWSER_HTML = r"""<!DOCTYPE html>
 
   function setMode(m) {
     viewMode = m;
-    ["Reader", "Live", "Media", "Xl", "Xvm", "Logs", "Mods"].forEach((k) => {
+    ["Reader", "Live", "Media", "Xl", "Xvm", "Logs", "Mods", "Sync"].forEach((k) => {
       const el = document.getElementById("mode" + k);
       if (el) el.classList.toggle("active", k.toLowerCase() === m);
     });
@@ -1721,6 +1791,40 @@ BROWSER_HTML = r"""<!DOCTYPE html>
       setTimeout(() => { btn.textContent = "📥 Import"; }, 3000);
     } catch (_) { btn.textContent = "📥 Import"; }
   };
+  const splitPane = document.getElementById("splitPane");
+  const splitFrame = document.getElementById("splitFrame");
+  const splitUrlInput = document.getElementById("splitUrlInput");
+  document.getElementById("splitBtn").onclick = () => {
+    const open = splitPane.classList.toggle("open");
+    document.getElementById("splitBtn").classList.toggle("active", open);
+    if (open && splitFrame.src === "about:blank") splitFrame.src = splitUrlInput.value;
+  };
+  document.getElementById("splitGoBtn").onclick = () => { splitFrame.src = splitUrlInput.value; };
+  document.getElementById("splitCloseBtn").onclick = () => {
+    splitPane.classList.remove("open");
+    document.getElementById("splitBtn").classList.remove("active");
+  };
+  document.getElementById("pinBtn").onclick = async () => {
+    const t = curTab();
+    if (!t || !t.url) return;
+    const r = await fetch("/api/prefs/pin", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: t.url, title: t.title || t.url }),
+    });
+    const d = await r.json();
+    document.getElementById("pinBtn").classList.toggle("active", !!d.pinned);
+  };
+  document.getElementById("dlBtn").onclick = async () => {
+    const t = curTab();
+    if (t && t.url) {
+      await fetch("/api/download", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: t.url }),
+      }).catch(() => {});
+    }
+    setMode("sync");
+  };
+  document.getElementById("modeSync").onclick = () => setMode("sync");
   document.getElementById("modeMods").onclick = () => setMode("mods");
   document.getElementById("palBtn").onclick = openPalette;
   document.getElementById("jingleBtn").onclick = playJingle;
@@ -1826,6 +1930,8 @@ class BrowserHandler(BaseHTTPRequestHandler):
                     self._send(HTTPStatus.OK, "audio/wav", fh.read(), {"Cache-Control": "public, max-age=3600"})
             else:
                 self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"jingle missing"}')
+        elif path == "/api/downloads":
+            self._send(HTTPStatus.OK, "application/json", json.dumps({"download_dir": engine.downloads.download_dir, "items": engine.downloads.list_items()}, ensure_ascii=False).encode("utf-8"))
         elif path == "/api/modules":
             self._send(HTTPStatus.OK, "application/json", json.dumps({"profile": engine.profile, "modules": engine.modules.list_modules()}, ensure_ascii=False).encode("utf-8"))
         elif path == "/api/prefs":
@@ -1872,13 +1978,44 @@ class BrowserHandler(BaseHTTPRequestHandler):
                 "application/json",
                 json.dumps({
                     "status": "ok",
-                    "version": "4.1",
+                    "version": "5.0",
                     "profile": engine.profile,
                     "modules_loaded": len(engine.modules.list_modules()),
                     "xeno_media": media_backend,
                     "xl_html_shield": "xl-shield-c99" if is_xl_shield_available() else "py-fallback",
                 }).encode("utf-8"),
             )
+        elif path == "/api/download":
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+                target_url = normalize_input_url(str(payload.get("url", "")))
+                final_u, _, body_b = _HTTP_POOL.get(target_url, headers={"User-Agent": USER_AGENT}, timeout=15.0)
+                item = engine.downloads.save_bytes(final_u, body_b)
+                self._send(HTTPStatus.OK, "application/json", json.dumps(item, ensure_ascii=False).encode("utf-8"))
+            except Exception as exc:
+                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+        elif path == "/api/prefs/pin":
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+                res = engine.prefs.toggle_pin_offline(str(payload.get("url", "")), str(payload.get("title", "")))
+                self._send(HTTPStatus.OK, "application/json", json.dumps(res, ensure_ascii=False).encode("utf-8"))
+            except Exception as exc:
+                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+        elif path == "/api/sync/export":
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+                bundle = encrypt_sync_bundle(engine.prefs.get(), str(payload.get("passphrase", "")))
+                self._send(HTTPStatus.OK, "application/json", json.dumps({"ok": True, "bundle": bundle}).encode("utf-8"))
+            except Exception as exc:
+                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+        elif path == "/api/sync/import":
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+                dec = decrypt_sync_bundle(str(payload.get("bundle", "")), str(payload.get("passphrase", "")))
+                merged = engine.prefs.merge_synced(dec)
+                self._send(HTTPStatus.OK, "application/json", json.dumps({"ok": True, "prefs": merged}, ensure_ascii=False).encode("utf-8"))
+            except Exception as exc:
+                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
         elif path == "/api/modules/toggle":
             try:
                 payload = json.loads(raw.decode("utf-8"))
@@ -1942,6 +2079,37 @@ class BrowserHandler(BaseHTTPRequestHandler):
                 self._send(HTTPStatus.OK, "application/json", json.dumps({"queued": queued}).encode("utf-8"))
             except Exception as exc:
                 self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+        elif path == "/api/download":
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+                target_url = normalize_input_url(str(payload.get("url", "")))
+                final_u, _, body_b = _HTTP_POOL.get(target_url, headers={"User-Agent": USER_AGENT}, timeout=15.0)
+                item = engine.downloads.save_bytes(final_u, body_b)
+                self._send(HTTPStatus.OK, "application/json", json.dumps(item, ensure_ascii=False).encode("utf-8"))
+            except Exception as exc:
+                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+        elif path == "/api/prefs/pin":
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+                res = engine.prefs.toggle_pin_offline(str(payload.get("url", "")), str(payload.get("title", "")))
+                self._send(HTTPStatus.OK, "application/json", json.dumps(res, ensure_ascii=False).encode("utf-8"))
+            except Exception as exc:
+                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+        elif path == "/api/sync/export":
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+                bundle = encrypt_sync_bundle(engine.prefs.get(), str(payload.get("passphrase", "")))
+                self._send(HTTPStatus.OK, "application/json", json.dumps({"ok": True, "bundle": bundle}).encode("utf-8"))
+            except Exception as exc:
+                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+        elif path == "/api/sync/import":
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+                dec = decrypt_sync_bundle(str(payload.get("bundle", "")), str(payload.get("passphrase", "")))
+                merged = engine.prefs.merge_synced(dec)
+                self._send(HTTPStatus.OK, "application/json", json.dumps({"ok": True, "prefs": merged}, ensure_ascii=False).encode("utf-8"))
+            except Exception as exc:
+                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
         elif path == "/api/modules/toggle":
             try:
                 payload = json.loads(raw.decode("utf-8"))

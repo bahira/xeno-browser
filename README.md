@@ -1,19 +1,19 @@
 <div align="center">
 
-# XENO-Browser v4.1
+# XENO-Browser v5.0
 
-**Auto-Hybrid Hyper-Accelerated Desktop & Media Browser — 3 Native C99 Runtimes (`XL` + `XENO-MEDIA v2`) · `XVM mmap` · `XPv4` Semantic Search · Native WebView2 GPU**
+**Auto-Hybrid Hyper-Accelerated Desktop & Media Browser — 3 Native C99 Runtimes (`XL` + `XENO-MEDIA v2`) · `XVM mmap` · Split-View · PDF Reader · Offline Pins · E2E Sync · Windows DWM Dark Mode**
 
 [![CI](https://github.com/bahira/xeno-browser/actions/workflows/ci.yml/badge.svg)](https://github.com/bahira/xeno-browser/actions/workflows/ci.yml)
 [![Release Binaries](https://github.com/bahira/xeno-browser/actions/workflows/release-binaries.yml/badge.svg)](https://github.com/bahira/xeno-browser/releases)
 [![GitHub Pages](https://img.shields.io/badge/Downloads-GitHub%20Pages-e0b05c)](https://bahira.github.io/xeno-browser/)
 [![Native C99](https://img.shields.io/badge/Runtimes-3x%20C99%20(-O3%20-Werror)-38bdf8)](kernels/)
-[![Tests](https://img.shields.io/badge/pytest-17%2F17%20PASS-10b981)](tests/)
+[![Tests](https://img.shields.io/badge/pytest-22%2F22%20PASS-10b981)](tests/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 **[Download Binaries (`bahira.github.io/xeno-browser`)](https://bahira.github.io/xeno-browser/)** · **[Quickstart](#quickstart)** · **[XENO vs Chrome Benchmark](#xeno-browser-v41-vs-chrome--threejs-webgl)** · **[Architecture](#architecture)** · **[Modular Extensions](#modular-extension-system)** · **[Honest Limits](#honest-limits--webgl--threejs)**
 
-![XENO-Browser Live Diagnostics & Telemetry](benchmarks/session_diagnostics_board.png)
+![XENO-Browser v5.0 Animated Showcase](assets/xeno_demo.gif)
 
 </div>
 
