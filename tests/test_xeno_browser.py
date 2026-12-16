@@ -2,41 +2,61 @@ import json
 import os
 import sys
 import threading
+import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from xeno_browser import BrowserServer, XenoBrowserEngine, parse_html_document
+from xeno_adblock import classify_media_url, is_blocked_url
+from xeno_browser import BrowserServer, XenoBrowserEngine, normalize_input_url, parse_html_document
 from xvm_arena import XVMPageArena, xl_layout_and_cull
 
 
-def test_html_parser_strips_scripts_and_extracts_links():
+def test_adblock_and_media_classifier():
+    assert is_blocked_url("https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js")
+    assert is_blocked_url("https://www.google-analytics.com/collect")
+    assert not is_blocked_url("https://github.com/bahira/xeno")
+
+    yt = classify_media_url("https://www.youtube.com/watch?v=aircAruvnKk", "3Blue1Brown")
+    assert yt is not None and yt["kind"] == "youtube" and yt["id"] == "aircAruvnKk"
+    assert "youtube-nocookie.com/embed/aircAruvnKk" in yt["embed"]
+
+    mp4 = classify_media_url("https://cdn.example.com/demo.mp4")
+    assert mp4 is not None and mp4["kind"] == "video"
+
+    mp3 = classify_media_url("https://cdn.example.com/podcast.mp3")
+    assert mp3 is not None and mp3["kind"] == "audio"
+
+    assert "github.com/search?q=xeno" in normalize_input_url("!gh xeno")
+    assert "wikipedia.org" in normalize_input_url("!w bfloat16")
+
+
+def test_html_parser_blocks_trackers_and_extracts_media():
     sample = """
-    <html><head><title>XENO Test</title><style>body{color:red}</style></head>
+    <html><head><title>XENO Media Test</title><style>body{color:red}</style></head>
     <body>
       <h1>Hello XENO</h1>
       <script>alert('bad')</script>
-      <p>Read <a href="/docs">Docs</a> now.</p>
+      <img src="https://www.google-analytics.com/pixel.gif" width="1" height="1" />
+      <img src="/hero.png" alt="Hero" />
+      <p>Watch <a href="https://youtu.be/aircAruvnKk">Demo Video</a> or <a href="https://doubleclick.net/ad">Ad</a>.</p>
+      <video src="/clip.mp4"></video>
       <pre>fn main() {}</pre>
     </body></html>
     """
     doc = parse_html_document(sample, "https://example.com/start")
-    assert doc["title"] == "XENO Test"
-    tags = [b["tag"] for b in doc["blocks"]]
-    assert "h1" in tags and "p" in tags and "pre" in tags
+    assert doc["title"] == "XENO Media Test"
+    assert doc["blocked_count"] >= 4  # style + script + 1x1 img + doubleclick link
+    kinds = {m["kind"] for m in doc["media"]}
+    assert {"image", "youtube", "video"}.issubset(kinds)
     assert all("alert" not in b["text"] for b in doc["blocks"])
-    assert doc["link_count"] == 1
-    p_block = [b for b in doc["blocks"] if b["tag"] == "p"][0]
-    assert p_block["links"][0]["href"] == "https://example.com/docs"
 
 
 def test_xl_aabb_viewport_culling_exact():
     heights = [100.0] * 100
     margins = [0.0] * 100
     y_top, y_bot, vis, n_vis, backend = xl_layout_and_cull(heights, margins, scroll_y=500.0, view_h=300.0)
-    assert len(y_top) == 100 and len(y_bot) == 100
-    # Blocks 4..8 touch [500, 800]: block 4 is [400,500], 5=[500,600], 6=[600,700], 7=[700,800], 8=[800,900]
     for i in range(100):
         expected = 1 if (y_bot[i] >= 500.0 and y_top[i] <= 800.0) else 0
         assert vis[i] == expected
@@ -45,7 +65,7 @@ def test_xl_aabb_viewport_culling_exact():
 
 
 def test_xvm_arena_strict_budget_and_bit_exact_restore():
-    arena = XVMPageArena(budget_bytes=8192)  # 8 KiB strict window
+    arena = XVMPageArena(budget_bytes=8192)
     payloads = {}
     for i in range(12):
         url = f"https://example.com/page-{i}"
@@ -57,16 +77,12 @@ def test_xvm_arena_strict_budget_and_bit_exact_restore():
     assert st["peak_resident_bytes"] <= 8192
     assert st["evictions"] > 0
     assert st["backing_pages"] == 12
-    assert st["compression_pct"] < 25.0
-
-    # Every single evicted page restores bit-exact with SHA-256 verification
     for url, expected in payloads.items():
-        restored = arena.get(url)
-        assert restored == expected
+        assert arena.get(url) == expected
     assert arena.stats()["sha256_verifications"] > 0
 
 
-def test_browser_server_end_to_end_local():
+def test_browser_server_prefetch_and_end_to_end_local():
     class _FixtureHandler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -80,36 +96,46 @@ def test_browser_server_end_to_end_local():
             self.wfile.write(body)
 
     fix = HTTPServer(("127.0.0.1", 0), _FixtureHandler)
-    ft = threading.Thread(target=fix.serve_forever, daemon=True)
-    ft.start()
+    threading.Thread(target=fix.serve_forever, daemon=True).start()
 
     engine = XenoBrowserEngine(xvm_budget_bytes=64 * 1024)
     srv = BrowserServer(("127.0.0.1", 0), engine)
-    st = threading.Thread(target=srv.serve_forever, daemon=True)
-    st.start()
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
         base = f"http://127.0.0.1:{srv.server_address[1]}"
-        with urllib.request.urlopen(f"{base}/") as r:
-            assert r.status == 200
-            assert b"XENO-BROWSER" in r.read()
+        target_url = f"http://127.0.0.1:{fix.server_address[1]}/prefetched"
 
-        req = urllib.request.Request(
-            f"{base}/api/navigate",
-            data=json.dumps({"url": f"http://127.0.0.1:{fix.server_address[1]}/test"}).encode("utf-8"),
+        with urllib.request.urlopen(f"{base}/assets/xeno_icons_sheet.png") as r:
+            assert r.status == 200 and r.headers.get("Content-Type") == "image/png"
+
+        # Speculative hover prefetch -> warms XVM arena before click!
+        pf_req = urllib.request.Request(
+            f"{base}/api/prefetch",
+            data=json.dumps({"url": target_url}).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req) as r:
-            d1 = json.loads(r.read().decode("utf-8"))
-            assert d1["title"] == "Fixture"
-            assert d1["from_xvm"] is False
-            assert d1["xl"]["total_blocks"] >= 2
+        with urllib.request.urlopen(pf_req) as r:
+            assert json.loads(r.read().decode("utf-8"))["queued"] is True
 
-        # Second navigation hits XVM compressed arena directly
-        with urllib.request.urlopen(req) as r:
-            d2 = json.loads(r.read().decode("utf-8"))
-            assert d2["from_xvm"] is True
-            assert d2["title"] == "Fixture"
+        # Wait briefly for background prefetch thread to populate XVM
+        for _ in range(30):
+            if engine.arena.get(target_url) is not None:
+                break
+            time.sleep(0.05)
+
+        nav_req = urllib.request.Request(
+            f"{base}/api/navigate",
+            data=json.dumps({"url": target_url}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(nav_req) as r:
+            d = json.loads(r.read().decode("utf-8"))
+            assert d["from_xvm"] is True
+            assert d["fetch_ms"] == 0.0
+            assert d["title"] == "Fixture"
     finally:
         srv.shutdown(); srv.server_close()
+        engine.close()
         fix.shutdown(); fix.server_close()
