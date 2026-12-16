@@ -728,6 +728,7 @@ BROWSER_HTML = r"""<!DOCTYPE html>
   ::-webkit-scrollbar-corner {
     background: #07090e;
   }
+  html { color-scheme: dark; background: #06070a; }
   body {
     margin: 0;
     background-color: var(--bg);
@@ -831,8 +832,21 @@ BROWSER_HTML = r"""<!DOCTYPE html>
   .tts-progress { color: var(--cyan); font-size: 11px; margin-left: auto; }
 
   .viewport { flex: 1; overflow-y: auto; padding: 22px 18px 72px; }
+  .find-bar {
+    display: none; align-items: center; gap: 8px; padding: 6px 14px;
+    background: #0b0e15; border-bottom: 1px solid rgba(56,189,248,0.35);
+    font-size: 11px;
+  }
+  .find-bar.open { display: flex; }
+  .find-bar input {
+    background: #06070a; border: 1px solid var(--cyan); border-radius: 5px;
+    padding: 4px 9px; color: var(--text); font-family: inherit; font-size: 11px; width: 240px; outline: none;
+  }
+  .bm-x { margin-left: 5px; color: var(--muted); font-weight: 700; }
+  .bm-x:hover { color: var(--rose); }
   .page-sheet {
     max-width: 980px; margin: 0 auto;
+    font-size: var(--reader-zoom, 100%);
     background: linear-gradient(180deg, #0e1118, #0a0c10);
     border: 1px solid var(--border); border-radius: 10px;
     padding: 26px 32px; box-shadow: 0 18px 50px rgba(0,0,0,0.55);
@@ -935,11 +949,14 @@ BROWSER_HTML = r"""<!DOCTYPE html>
 <body>
   <header class="chrome">
     <div class="tabs-row" id="tabsRow">
-      <span class="brand-chip"><span class="x-sprite i-reactor" style="--sz:20px;"></span> XENO-BROWSER v2</span>
+      <span class="brand-chip"><span class="x-sprite i-reactor" style="--sz:20px;"></span> XENO-BROWSER v4.2</span>
       <button class="nbtn" id="newTabBtn" title="New Tab (Ctrl+T)">+ Tab</button>
       <button class="nbtn" id="palBtn" title="Command Palette (Ctrl+K)">⌘ Ctrl+K</button>
       <button class="nbtn" id="jingleBtn" title="Play 5s Tenor Choir XENO Jingle">♫ Jingle</button>
       <button class="nbtn" id="listenBtn" title="Reader-to-Audio Podcast Mode (Web Speech API)">🔊 Listen</button>
+      <button class="nbtn" id="zoomOutBtn" title="Reader Zoom Out (Ctrl+-)">A-</button>
+      <button class="nbtn" id="zoomInBtn" title="Reader Zoom In (Ctrl++)">A+</button>
+      <button class="nbtn" id="copyMdBtn" title="Copy Clean Markdown of this article">📋 MD</button>
     </div>
     <div class="nav-row">
       <button class="nbtn" id="backBtn" title="Back (Alt+Left)">◀</button>
@@ -967,6 +984,7 @@ BROWSER_HTML = r"""<!DOCTYPE html>
       </div>
       <div class="tel-strip">
         <span class="tel-pill brass" id="importBmBtn" style="cursor:pointer;" title="Import Chrome / Edge bookmarks">📥 Import</span>
+        <span class="tel-pill" id="exportBmBtn" style="cursor:pointer;" title="Export bookmarks JSON">📤 Export</span>
         <span class="tel-pill green" id="telUpdate" style="display:none;cursor:pointer;">⬆ Update</span>
         <span class="tel-pill rose" id="telShield">SHIELD: 0 blocked</span>
         <span class="tel-pill brass" id="telXl">XL: idle</span>
@@ -988,6 +1006,13 @@ BROWSER_HTML = r"""<!DOCTYPE html>
       <span class="tts-progress" id="ttsProgress">0 / 0 sentences</span>
     </div>
   </header>
+
+  <div class="find-bar" id="findBar">
+    <span style="color:var(--cyan);">🔍 Find:</span>
+    <input id="findInput" placeholder="Search in page... (Enter / Esc)" />
+    <span id="findCount" style="color:var(--muted);">0 matches</span>
+    <button class="nbtn" id="findCloseBtn">✕</button>
+  </div>
 
   <main class="viewport" id="viewport">
     <div class="page-sheet" id="pageSheet">
@@ -1341,7 +1366,7 @@ BROWSER_HTML = r"""<!DOCTYPE html>
       if (diag.iframe_blocked || diag.requires_live_webview) {
         out += `<div class="page-quote"><b>Auth / SPA Notice:</b> <code>${esc(d.url)}</code> requires a full native Chromium/WebView2 session (cookies, OAuth2, passkeys, or blocked iframe headers). Click <b>Open Native Live Window</b> above to launch it with your persistent XENO-Browser profile (Google, GitHub, Gmail stay signed in!).</div>`;
       } else {
-        out += `<iframe src="${esc(d.url)}" style="width:100%;height:74vh;border:1px solid var(--border);border-radius:8px;background:#fff;" sandbox="allow-scripts allow-same-origin allow-forms allow-popups"></iframe>`;
+        out += `<iframe src="${esc(d.url)}" style="width:100%;height:74vh;border:1px solid var(--border);border-radius:8px;background:#06070a;color-scheme:dark;" sandbox="allow-scripts allow-same-origin allow-forms allow-popups"></iframe>`;
       }
       pageSheet.innerHTML = out;
       const nb = document.getElementById("openNativeLiveBtn");
@@ -1514,13 +1539,99 @@ BROWSER_HTML = r"""<!DOCTYPE html>
   lightbox.addEventListener("click", () => lightbox.classList.remove("open"));
   palOverlay.addEventListener("click", (e) => { if (e.target === palOverlay) palOverlay.classList.remove("open"); });
 
+  const closedTabs = [];
+  let readerZoom = parseInt(localStorage.getItem("xeno_zoom") || "100", 10);
+  function applyZoom(z) {
+    readerZoom = Math.max(75, Math.min(160, z));
+    document.documentElement.style.setProperty("--reader-zoom", readerZoom + "%");
+    try { localStorage.setItem("xeno_zoom", String(readerZoom)); } catch (_) {}
+  }
+  applyZoom(readerZoom);
+
+  function closeActiveTab() {
+    if (tabs.length <= 1) return;
+    stopSpeech(true);
+    const cur = curTab();
+    closedTabs.push(cur);
+    tabs = tabs.filter((x) => x.id !== cur.id);
+    activeId = tabs[tabs.length - 1].id;
+    renderTabs(); renderPage(); syncPrefButtons();
+  }
+  function reopenClosedTab() {
+    if (!closedTabs.length) return;
+    const prev = closedTabs.pop();
+    prev.id = nextId++;
+    tabs.push(prev);
+    activeId = prev.id;
+    renderTabs(); renderPage(); syncPrefButtons();
+  }
+  function copyCleanMarkdown() {
+    const t = curTab();
+    const d = t && t.data;
+    if (!d) return;
+    const lines = [`# ${d.title || d.url}`, `> Source: ${d.url}`, ""];
+    for (const b of (d.blocks || [])) {
+      if (b.tag === "h1") lines.push(`# ${b.text}`);
+      else if (b.tag === "h2") lines.push(`## ${b.text}`);
+      else if (b.tag === "h3" || b.tag === "h4") lines.push(`### ${b.text}`);
+      else if (b.tag === "li") lines.push(`- ${b.text}`);
+      else if (b.tag === "pre") lines.push("```\n" + b.text + "\n```");
+      else if (b.tag === "blockquote") lines.push(`> ${b.text}`);
+      else if (b.text) lines.push(b.text);
+      lines.push("");
+    }
+    const md = lines.join("\n");
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(md).then(() => {
+        const btn = document.getElementById("copyMdBtn");
+        btn.textContent = "✓ Copied";
+        setTimeout(() => { btn.textContent = "📋 MD"; }, 1800);
+      }).catch(() => {});
+    }
+  }
+
+  const findBar = document.getElementById("findBar");
+  const findInput = document.getElementById("findInput");
+  const findCount = document.getElementById("findCount");
+  function runInPageFind() {
+    const q = (findInput.value || "").trim().toLowerCase();
+    if (!q) { findCount.textContent = "0 matches"; return; }
+    const txt = (pageSheet.innerText || "").toLowerCase();
+    let cnt = 0, idx = 0;
+    while ((idx = txt.indexOf(q, idx)) !== -1) { cnt++; idx += q.length; }
+    findCount.textContent = `${cnt} match${cnt === 1 ? "" : "es"}`;
+    if (window.find) { try { window.find(findInput.value, false, false, true); } catch (_) {} }
+  }
+  findInput.addEventListener("input", runInPageFind);
+  findInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); runInPageFind(); }
+    if (e.key === "Escape") { findBar.classList.remove("open"); }
+  });
+  document.getElementById("findCloseBtn").onclick = () => findBar.classList.remove("open");
+  document.getElementById("zoomOutBtn").onclick = () => applyZoom(readerZoom - 10);
+  document.getElementById("zoomInBtn").onclick = () => applyZoom(readerZoom + 10);
+  document.getElementById("copyMdBtn").onclick = copyCleanMarkdown;
+  document.getElementById("exportBmBtn").onclick = () => {
+    const blob = new Blob([JSON.stringify(userPrefs, null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "xeno_browser_bookmarks.json";
+    a.click();
+  };
+
   window.addEventListener("keydown", (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); openPalette(); }
+    else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") { e.preventDefault(); findBar.classList.add("open"); findInput.focus(); findInput.select(); }
     else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "l") { e.preventDefault(); urlInput.focus(); urlInput.select(); }
+    else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "t") { e.preventDefault(); reopenClosedTab(); }
     else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "t") { e.preventDefault(); newTabBtn.click(); }
+    else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "w") { e.preventDefault(); closeActiveTab(); }
+    else if ((e.ctrlKey || e.metaKey) && (e.key === "=" || e.key === "+")) { e.preventDefault(); applyZoom(readerZoom + 10); }
+    else if ((e.ctrlKey || e.metaKey) && e.key === "-") { e.preventDefault(); applyZoom(readerZoom - 10); }
+    else if ((e.ctrlKey || e.metaKey) && e.key === "0") { e.preventDefault(); applyZoom(100); }
     else if (e.altKey && e.key === "ArrowLeft") { e.preventDefault(); document.getElementById("backBtn").click(); }
     else if (e.altKey && e.key === "ArrowRight") { e.preventDefault(); document.getElementById("fwdBtn").click(); }
-    else if (e.key === "Escape") { lightbox.classList.remove("open"); palOverlay.classList.remove("open"); }
+    else if (e.key === "Escape") { lightbox.classList.remove("open"); palOverlay.classList.remove("open"); findBar.classList.remove("open"); }
   });
 
   let userPrefs = { bookmarks: [], always_live: [] };
@@ -1536,10 +1647,23 @@ BROWSER_HTML = r"""<!DOCTYPE html>
     const bmList = document.getElementById("bmList");
     if (!bmList || !userPrefs.bookmarks.length) return;
     bmList.innerHTML = userPrefs.bookmarks.map((b) =>
-      `<span class="bm" data-url="${esc(b.url)}">${esc(b.title)}</span>`
+      `<span class="bm" data-url="${esc(b.url)}">${esc(b.title)}<span class="bm-x" data-rm="${esc(b.url)}" title="Remove">×</span></span>`
     ).join("");
     bmList.querySelectorAll(".bm").forEach((el) => {
-      el.onclick = () => navigate(el.getAttribute("data-url"), true, false);
+      el.onclick = async (e) => {
+        if (e.target.classList.contains("bm-x")) {
+          e.stopPropagation();
+          const r = await fetch("/api/prefs/bookmark", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url: e.target.getAttribute("data-rm") }),
+          });
+          const d = await r.json();
+          userPrefs.bookmarks = d.bookmarks || userPrefs.bookmarks;
+          renderBookmarks(); syncPrefButtons();
+          return;
+        }
+        navigate(el.getAttribute("data-url"), true, false);
+      };
     });
   }
   function syncPrefButtons() {
@@ -1904,8 +2028,60 @@ def _persistent_profile_dir(name: str = "WebView2Profile") -> str:
     return path
 
 
+def _apply_windows_dark_titlebar() -> None:
+    """Apply true Windows 10/11 DWM Immersive Dark Mode + Obsidian #06070a caption bar."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        dwmapi = ctypes.windll.dwmapi
+        pid = os.getpid()
+
+        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+        dark = ctypes.c_int(1)
+        caption_bgr = ctypes.c_int(0x000A0706)
+        text_bgr = ctypes.c_int(0x00E6EFF3)
+
+        def _cb(hwnd: int, _lp: int) -> bool:
+            wpid = ctypes.c_ulong(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
+            if wpid.value == pid:
+                dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark), ctypes.sizeof(dark))
+                dwmapi.DwmSetWindowAttribute(hwnd, 19, ctypes.byref(dark), ctypes.sizeof(dark))
+                dwmapi.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(caption_bgr), ctypes.sizeof(caption_bgr))
+                dwmapi.DwmSetWindowAttribute(hwnd, 36, ctypes.byref(text_bgr), ctypes.sizeof(text_bgr))
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(_cb), 0)
+    except Exception:
+        pass
+
+
+def _install_windows_shortcut() -> str:
+    """Create a native Windows Desktop .lnk shortcut with the XENO Reactor icon."""
+    if sys.platform != "win32":
+        return "Windows shortcut installer is Win32-only."
+    desktop = os.path.join(os.path.expanduser("~"), "Desktop")
+    lnk = os.path.join(desktop, "XENO-Browser.lnk")
+    root = os.path.dirname(os.path.abspath(__file__))
+    exe_candidate = os.path.join(root, "dist", "xeno-browser-windows-x64.exe")
+    target = sys.executable if getattr(sys, "frozen", False) else (exe_candidate if os.path.isfile(exe_candidate) else sys.executable)
+    args = "" if target.lower().endswith("xeno-browser-windows-x64.exe") else f'"{os.path.abspath(__file__)}" --desktop'
+    icon = os.path.join(root, "assets", "xeno_browser.ico")
+    ps = (
+        f'$s=(New-Object -COM WScript.Shell).CreateShortcut("{lnk}");'
+        f'$s.TargetPath="{target}";$s.Arguments=\'{args}\';'
+        f'$s.WorkingDirectory="{root}";'
+        + (f'$s.IconLocation="{icon}";' if os.path.isfile(icon) else "")
+        + "$s.Save()"
+    )
+    subprocess.run(["powershell", "-NoProfile", "-Command", ps], check=False)
+    return lnk
+
+
 def _open_persistent_live_window(url: str) -> bool:
-    """Open a full Chromium/Edge persistent-profile window (Google/OAuth/cookies/passkeys)."""
+    """Open a full Chromium/Edge persistent-profile dark window (Google/OAuth/cookies/WebGL)."""
     browser_bin = _find_app_mode_browser()
     if browser_bin:
         profile_dir = _persistent_profile_dir("LiveProfile")
@@ -1915,6 +2091,7 @@ def _open_persistent_live_window(url: str) -> bool:
                 f"--app={url}",
                 "--window-size=1280,860",
                 f"--user-data-dir={profile_dir}",
+                "--force-dark-mode",
                 "--no-first-run",
                 "--no-default-browser-check",
             ])
@@ -1930,13 +2107,17 @@ class _DesktopBridge:
         try:
             import webview  # type: ignore
 
-            webview.create_window(
+            w = webview.create_window(
                 title=f"XENO Live — {title[:48]}",
                 url=url,
                 width=1280,
                 height=860,
                 background_color="#06070a",
             )
+            try:
+                w.events.shown += lambda: threading.Timer(0.15, _apply_windows_dark_titlebar).start()
+            except Exception:
+                pass
             return True
         except Exception:
             return _open_persistent_live_window(url)
@@ -1944,17 +2125,17 @@ class _DesktopBridge:
 
 def _run_desktop_window(url: str) -> bool:
     """
-    Launch XENO-Browser directly in a standalone native desktop window.
-    Tier 1: pywebview (Windows WebView2 / macOS WKWebView / Linux WebKitGTK) with persistent profile
-    Tier 2: Standalone frameless --app= window (Edge / Chrome / Brave)
+    Launch XENO-Browser directly in a standalone native dark desktop window.
+    Tier 1: pywebview (Windows WebView2 + DWM Immersive Dark Titlebar / macOS WKWebView / Linux WebKitGTK)
+    Tier 2: Standalone frameless --app= --force-dark-mode window (Edge / Chrome / Brave)
     Returns True if a blocking desktop window ran to completion.
     """
     try:
         import webview  # type: ignore
 
         profile = _persistent_profile_dir("WebView2Profile")
-        webview.create_window(
-            title="XENO-Browser v2.1 — XL + XVM",
+        win = webview.create_window(
+            title="XENO-Browser v4.2 — XL + XVM",
             url=url,
             width=1340,
             height=880,
@@ -1963,10 +2144,14 @@ def _run_desktop_window(url: str) -> bool:
             text_select=True,
             js_api=_DesktopBridge(),
         )
+        try:
+            win.events.shown += lambda: threading.Timer(0.15, _apply_windows_dark_titlebar).start()
+        except Exception:
+            pass
         webview.start(private_mode=False, storage_path=profile)
         return True
     except Exception as exc:
-        print(f"[xeno-browser v2] Native webview unavailable ({exc}); trying standalone app window...", flush=True)
+        print(f"[xeno-browser v4.2] Native webview unavailable ({exc}); trying standalone app window...", flush=True)
 
     browser_bin = _find_app_mode_browser()
     if browser_bin:
@@ -2004,7 +2189,12 @@ def main() -> int:
     ap.add_argument("--persist", dest="persist", action="store_true", default=is_frozen, help="Enable persistent XVM mmap disk vault")
     ap.add_argument("--vault-path", default=None, help="Custom path for XVM mmap vault file")
     ap.add_argument("--profile", default="default", help="Isolated user profile name (default, work, personal, ...)")
+    ap.add_argument("--install-shortcut", action="store_true", help="Create a native Windows Desktop shortcut with XENO icon and exit")
     args = ap.parse_args()
+
+    if args.install_shortcut:
+        print(f"[xeno-browser] Shortcut created: {_install_windows_shortcut()}", flush=True)
+        return 0
 
     prof = sanitize_profile_name(args.profile)
     bind_port = args.port if args.port is not None else (0 if args.desktop else DEFAULT_PORT)

@@ -89,3 +89,13 @@ def test_http_403_triggers_clean_human_verification_handoff():
         eng.close()
         srv.shutdown()
         srv.server_close()
+
+
+def test_v42_true_dark_mode_and_power_user_controls():
+    from xeno_browser import BROWSER_HTML, _apply_windows_dark_titlebar
+
+    assert "color-scheme: dark; background: #06070a;" in BROWSER_HTML
+    assert "background:#fff;" not in BROWSER_HTML
+    for token in ("findBar", "zoomOutBtn", "zoomInBtn", "copyMdBtn", "exportBmBtn", "reopenClosedTab", "bm-x"):
+        assert token in BROWSER_HTML
+    assert callable(_apply_windows_dark_titlebar)
