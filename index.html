@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>XENO-Browser // Standalone XL + XVM Accelerated Browser</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&family=Syne:wght@700;800&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg: #06070a; --panel: #0d1017; --text: #f3efe6; --muted: #8b93a7;
+    --brass: #e0b05c; --brass-hi: #f2c97d; --cyan: #38bdf8; --emerald: #10b981;
+    --border: rgba(224,176,92,0.24);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; color: var(--text);
+    background-color: var(--bg);
+    background-image:
+      linear-gradient(rgba(224,176,92,0.035) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(224,176,92,0.035) 1px, transparent 1px);
+    background-size: 36px 36px;
+    font-family: "JetBrains Mono", monospace;
+    line-height: 1.65;
+  }
+  .wrap { max-width: 980px; margin: 0 auto; padding: 48px 20px 80px; }
+  .x-sprite {
+    display: inline-block; width: var(--sz, 28px); height: var(--sz, 28px);
+    background-image: url("assets/xeno_icons_sheet.png");
+    background-size: 400% 200%; background-repeat: no-repeat; vertical-align: middle;
+  }
+  .i-reactor { background-position: 0% 0%; }
+  .i-xvm     { background-position: 33.333% 0%; }
+  .i-vault   { background-position: 66.666% 0%; }
+  .i-ci      { background-position: 0% 100%; }
+  .i-prism   { background-position: 100% 100%; }
+
+  .hero {
+    background: linear-gradient(180deg, #111520, #0a0c10);
+    border: 1px solid var(--border); border-radius: 12px;
+    padding: 34px 32px; position: relative; overflow: hidden;
+    box-shadow: 0 24px 64px rgba(0,0,0,0.6);
+  }
+  .hero::before {
+    content: ""; position: absolute; top: 0; left: 0; right: 0; height: 3px;
+    background: linear-gradient(90deg, var(--brass), var(--cyan), var(--emerald));
+  }
+  .kicker {
+    display: inline-flex; align-items: center; gap: 8px;
+    font-size: 11px; letter-spacing: 0.1em; text-transform: uppercase;
+    color: var(--cyan); margin-bottom: 12px;
+  }
+  h1 {
+    font-family: "Syne", sans-serif; font-size: clamp(28px, 5vw, 44px);
+    margin: 0 0 12px; color: var(--brass-hi); line-height: 1.1;
+  }
+  .lead { font-size: 14px; color: #d5cfc2; max-width: 720px; margin: 0 0 26px; }
+  .dl-grid {
+    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px;
+  }
+  .dl-card {
+    display: flex; flex-direction: column; gap: 6px; text-decoration: none;
+    background: #07090e; border: 1px solid rgba(224,176,92,0.34);
+    border-radius: 8px; padding: 16px; color: var(--text);
+    transition: transform 0.14s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+  }
+  .dl-card:hover {
+    transform: translateY(-2px); border-color: var(--cyan);
+    box-shadow: 0 10px 26px rgba(0,0,0,0.5), 0 0 18px rgba(56,189,248,0.18);
+  }
+  .dl-os { font-family: "Syne", sans-serif; font-size: 17px; color: var(--brass-hi); font-weight: 800; }
+  .dl-file { font-size: 11px; color: var(--cyan); }
+  .dl-meta { font-size: 10px; color: var(--muted); }
+  .feat-grid {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px; margin-top: 26px;
+  }
+  .feat {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 10px; padding: 18px;
+  }
+  .feat h2 {
+    font-family: "Syne", sans-serif; font-size: 16px; margin: 0 0 8px;
+    color: var(--text); display: flex; align-items: center; gap: 9px;
+  }
+  .feat p { font-size: 12px; color: var(--muted); margin: 0; }
+  .foot {
+    margin-top: 28px; display: flex; justify-content: space-between;
+    flex-wrap: wrap; gap: 12px; font-size: 12px; color: var(--muted);
+  }
+  .foot a { color: var(--cyan); text-decoration: none; }
+  @media (max-width: 760px) {
+    .dl-grid, .feat-grid { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <section class="hero">
+      <div class="kicker"><span class="x-sprite i-reactor" style="--sz:24px;"></span> XENO-2765 Ecosystem · XL + XVM Native Binaries</div>
+      <h1>XENO-Browser v2.0</h1>
+      <p class="lead">
+        Zero-bloat, hyper-accelerated web &amp; media browser powered by native compiled <b>XL (xeno-lang)</b> AABB viewport culling kernels, an <b>XVM 2 MiB</b> compressed sliding-window page arena, speculative hover prefetching (<b>0.0 ms</b> XVM hits), built-in ad/tracker shielding, and a privacy-enhanced <b>Media Theater</b>.
+      </p>
+      <div class="dl-grid">
+        <a class="dl-card" href="https://github.com/bahira/xeno-browser/releases/latest/download/xeno-browser-windows-x64.exe">
+          <span class="dl-os">Windows x64</span>
+          <span class="dl-file">xeno-browser-windows-x64.exe</span>
+          <span class="dl-meta">Standalone · Bundles native xl_browser.dll · Double-click to run</span>
+        </a>
+        <a class="dl-card" href="https://github.com/bahira/xeno-browser/releases/latest/download/xeno-browser-linux-x64">
+          <span class="dl-os">Linux x86_64</span>
+          <span class="dl-file">xeno-browser-linux-x64</span>
+          <span class="dl-meta">Standalone ELF · Bundles libxl_browser.so · chmod +x &amp; run</span>
+        </a>
+        <a class="dl-card" href="https://github.com/bahira/xeno-browser/releases/latest/download/xeno-browser-macos-arm64">
+          <span class="dl-os">macOS Apple Silicon</span>
+          <span class="dl-file">xeno-browser-macos-arm64</span>
+          <span class="dl-meta">Standalone arm64 · Bundles libxl_browser.dylib</span>
+        </a>
+      </div>
+    </section>
+
+    <section class="feat-grid">
+      <div class="feat">
+        <h2><span class="x-sprite i-ci" style="--sz:24px;"></span> Compiled XL AABB Culling</h2>
+        <p>Genuine <code>layout_cull.xl</code> &amp; <code>xvm_evict.xl</code> kernels compiled with <code>-O3 -Wall -Wextra -Werror</code> eliminate off-screen DOM blocks with 0 false negatives.</p>
+      </div>
+      <div class="feat">
+        <h2><span class="x-sprite i-xvm" style="--sz:24px;"></span> XVM 2 MiB Sliding Arena + 0ms Prefetch</h2>
+        <p>Hovering any link speculatively prefetches and compresses it into a strict 2 MiB RAM sliding window with SHA-256 bit-exact restoration on click.</p>
+      </div>
+      <div class="feat">
+        <h2><span class="x-sprite i-prism" style="--sz:24px;"></span> Zero-Bloat Media Theater</h2>
+        <p>Privacy-enhanced YouTube/Vimeo embeds (bypassing 10 MB JS bundles), HTML5 video/audio speed controls (0.5&times;&ndash;2.5&times;), and click-to-zoom Image Lightbox.</p>
+      </div>
+      <div class="feat">
+        <h2><span class="x-sprite i-vault" style="--sz:24px;"></span> Ad/Tracker Shield + Ctrl+K Palette</h2>
+        <p>Strips ad networks, analytics beacons, tracking pixels, and heavy scripts before RAM allocation. Jump anywhere with <code>Ctrl+K</code> and <code>!yt / !gh / !w / !hn</code> bangs.</p>
+      </div>
+    </section>
+
+    <footer class="foot">
+      <span>Verified SHA-256 checksums published on every release.</span>
+      <span>
+        <a href="https://github.com/bahira/xeno-browser">GitHub Repo</a> &middot;
+        <a href="https://github.com/bahira/xeno-browser/releases">All Releases</a> &middot;
+        <a href="https://bahira.github.io/xeno/">XENO Core Hub</a>
+      </span>
+    </footer>
+  </div>
+</body>
+</html>

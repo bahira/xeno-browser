@@ -14,6 +14,7 @@ import ctypes
 import hashlib
 import json
 import os
+import sys
 import threading
 import time
 import zlib
@@ -21,8 +22,12 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 
+def _resource_root() -> str:
+    return getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+
+
 def _load_xl_lib() -> Optional[ctypes.CDLL]:
-    kdir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
+    kdir = os.path.join(_resource_root(), "kernels")
     for name in ("libxl_browser.so", "xl_browser.dll", "libxl_browser.dylib"):
         p = os.path.join(kdir, name)
         if os.path.isfile(p):

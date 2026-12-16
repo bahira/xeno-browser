@@ -24,6 +24,7 @@ import os
 import re
 import signal
 import ssl
+import sys
 import threading
 import time
 import urllib.error
@@ -1090,7 +1091,8 @@ class BrowserHandler(BaseHTTPRequestHandler):
         if path in ("/", "/index.html"):
             self._send(HTTPStatus.OK, "text/html; charset=utf-8", BROWSER_HTML.encode("utf-8"))
         elif path == "/assets/xeno_icons_sheet.png":
-            p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "xeno_icons_sheet.png")
+            root = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+            p = os.path.join(root, "assets", "xeno_icons_sheet.png")
             if os.path.isfile(p):
                 with open(p, "rb") as fh:
                     self._send(HTTPStatus.OK, "image/png", fh.read(), {"Cache-Control": "public, max-age=3600"})
@@ -1148,7 +1150,7 @@ def main() -> int:
     ap.add_argument("--host", default=DEFAULT_HOST)
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--xvm-budget-kb", type=int, default=2048, help="XVM live RAM window in KiB (default: 2048)")
-    ap.add_argument("--open", dest="open_browser", action="store_true")
+    ap.add_argument("--open", dest="open_browser", action="store_true", default=bool(getattr(sys, "frozen", False)))
     args = ap.parse_args()
 
     engine = XenoBrowserEngine(xvm_budget_bytes=args.xvm_budget_kb * 1024)
