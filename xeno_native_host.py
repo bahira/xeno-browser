@@ -819,11 +819,9 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         env_waiters[ws_id] = [on_ready]
         ws_dir = workspace_profile_dir(profile_dir, ws_id)
         os.makedirs(ws_dir, exist_ok=True)
-        try:
-            env_opts = CoreWebView2EnvironmentOptions(WEBVIEW2_GPU_PERF_ARGS)
-        except Exception:
-            env_opts = None
-        env_task = CoreWebView2Environment.CreateAsync(None, ws_dir, env_opts)
+        # Set GPU/WebGL perf flags via native WebView2 env var (avoids pythonnet COM ICoreWebView2EnvironmentOptions cast bug)
+        os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = WEBVIEW2_GPU_PERF_ARGS
+        env_task = CoreWebView2Environment.CreateAsync(None, ws_dir, None)
 
         def _after_env(t_env: Any) -> None:
             try:
