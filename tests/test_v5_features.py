@@ -33,9 +33,12 @@ def test_e2e_sync_bundle_roundtrip_and_tamper_rejection():
     with pytest.raises(ValueError):
         decrypt_sync_bundle(bundle, "wrong-password")
 
-    # Tamper 1 char in base64 payload -> HMAC must reject!
-    bad = bundle[:-2] + ("A" if bundle[-2] != "A" else "B") + bundle[-1]
-    with pytest.raises(Exception):
+    # Flip 1 bit in decoded ciphertext -> HMAC-SHA256 must ALWAYS reject!
+    import base64
+    raw_b = bytearray(base64.b64decode(bundle))
+    raw_b[-1] ^= 0x01
+    bad = base64.b64encode(bytes(raw_b)).decode("ascii")
+    with pytest.raises(ValueError):
         decrypt_sync_bundle(bad, "super-secret-2765")
 
 
