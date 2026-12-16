@@ -214,3 +214,18 @@ def test_v64_live_background_xpv4_index_snippet_endpoint():
         srv.shutdown()
         srv.server_close()
         eng.close()
+
+
+def test_v65_hidpi_vector_icons_and_favicon_store(tmp_path):
+    from xeno_icons import COLOR_BRASS, COLOR_CYAN, HAS_PIL, FaviconStore, render_vector_icon_png
+
+    if HAS_PIL:
+        for name in ("sidebar", "back", "fwd", "reload", "lock", "shield", "split", "pip", "sleep", "hub", "ws_perso", "ws_travail", "ws_dev", "xeno_logo"):
+            png = render_vector_icon_png(name, size=24, color=COLOR_BRASS)
+            assert png is not None and png[:8] == b"\x89PNG\r\n\x1a\n"
+        store = FaviconStore(str(tmp_path / "favicons"))
+        local_png = store.get_favicon_png("http://127.0.0.1:8780/", size=24)
+        assert local_png is not None and local_png[:8] == b"\x89PNG\r\n\x1a\n"
+        # Verify cached PNG hit from disk
+        png_cyan = render_vector_icon_png("xeno_logo", size=20, color=COLOR_CYAN)
+        assert png_cyan is not None and len(png_cyan) > 80

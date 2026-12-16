@@ -414,7 +414,8 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
     """Runs inside a dedicated .NET STA thread."""
     try:
         import System  # type: ignore
-        from System.Drawing import Color, ContentAlignment, Font, FontStyle, Icon, Size  # type: ignore
+        from System.Drawing import Bitmap, Color, ContentAlignment, Font, FontStyle, Icon, Size  # type: ignore
+        from System.IO import MemoryStream  # type: ignore
         from System.Windows.Forms import (  # type: ignore
             Application,
             AutoScaleMode,
@@ -434,8 +435,11 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
             Orientation,
             Padding,
             Panel,
+            PictureBox,
+            PictureBoxSizeMode,
             SplitContainer,
             TextBox,
+            TextImageRelation,
             Timer,
         )
         from Microsoft.Web.WebView2.Core import (  # type: ignore
@@ -473,22 +477,60 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         pass
 
     form = Form()
-    form.AutoScaleMode = AutoScaleMode.Dpi
+    form.AutoScaleMode = getattr(AutoScaleMode, "None")
     dpi_scale = 1.0
     try:
-        dpi_scale = max(1.0, float(form.DeviceDpi) / 96.0)
+        sys_dpi = int(ctypes.windll.user32.GetDpiForSystem())
+        if sys_dpi >= 96:
+            dpi_scale = float(sys_dpi) / 96.0
     except Exception:
-        dpi_scale = 1.0
+        try:
+            dpi_scale = max(1.0, float(form.DeviceDpi) / 96.0)
+        except Exception:
+            dpi_scale = 1.0
+    print(f"[xeno-host] DPI scale = {dpi_scale:.2f}x", flush=True)
 
     def px(v: int) -> int:
         return int(round(v * dpi_scale))
 
-    form.Text = f"XENO-Browser v6.4.2 — Razor-Sharp HiDPI · GPU WebGL · C99 Shield · XPv4 · Arc Workspaces [{profile_name}]"
+    form.Text = f"XENO-Browser v6.5 — Razor-Sharp HiDPI · Vector Icons & Live Favicons · C99 Shield · Arc Workspaces [{profile_name}]"
     form.Size = Size(px(1440), px(900))
     form.MinimumSize = Size(px(900), px(580))
     form.BackColor = c_bg
     form.ForeColor = c_text
     form.KeyPreview = True
+
+    from xeno_icons import (
+        COLOR_AMBER,
+        COLOR_BRASS,
+        COLOR_CYAN,
+        COLOR_EMERALD,
+        COLOR_MUTED,
+        COLOR_TEXT,
+        FaviconStore,
+        render_vector_icon_png,
+    )
+
+    fav_store = FaviconStore(os.path.join(profile_dir, "favicons"))
+    _bmp_cache: Dict[str, Any] = {}
+
+    def _png_to_bmp(png_bytes: Optional[bytes]) -> Any:
+        if not png_bytes:
+            return None
+        try:
+            ms = MemoryStream(png_bytes)
+            return Bitmap(ms)
+        except Exception:
+            return None
+
+    def _vec_bmp(name: str, rgb: Tuple[int, int, int] = COLOR_TEXT, sz: int = 16) -> Any:
+        key = f"vec:{name}:{rgb}:{sz}"
+        if key in _bmp_cache:
+            return _bmp_cache[key]
+        bmp = _png_to_bmp(render_vector_icon_png(name, size=px(sz), color=rgb))
+        if bmp is not None:
+            _bmp_cache[key] = bmp
+        return bmp
 
     root = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
     ico_path = os.path.join(root, "assets", "xeno_browser.ico")
@@ -503,9 +545,10 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         width: int = 72,
         fg: Any = None,
         bg: Any = None,
-        height: int = 28,
+        height: int = 32,
         font: Any = None,
         align: Any = None,
+        icon: Any = None,
     ) -> Any:
         b = Button()
         b.Text = text
@@ -517,20 +560,32 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         b.BackColor = bg or c_btn
         b.ForeColor = fg or c_text
         b.Font = font or f_ui
-        b.Margin = Padding(px(2), px(2), px(2), px(2))
-        if align is not None:
+        b.UseCompatibleTextRendering = False
+        b.AutoEllipsis = True
+        b.Margin = Padding(px(2), px(3), px(2), px(3))
+        if icon is not None:
+            b.Image = icon
+            if text:
+                b.ImageAlign = ContentAlignment.MiddleLeft
+                b.TextImageRelation = TextImageRelation.ImageBeforeText
+                b.TextAlign = align or ContentAlignment.MiddleLeft
+                b.Padding = Padding(px(5), 0, px(3), 0)
+            else:
+                b.ImageAlign = ContentAlignment.MiddleCenter
+                b.Padding = Padding(0, 0, 0, 0)
+        elif align is not None:
             b.TextAlign = align
         return b
 
     # --- Top Bar (Nav + Bookmarks + 2px Progress) ---
     top_panel = Panel()
     top_panel.Dock = DockStyle.Top
-    top_panel.Height = px(72)
+    top_panel.Height = px(84)
     top_panel.BackColor = c_bar
 
     nav_bar = FlowLayoutPanel()
     nav_bar.Dock = DockStyle.Top
-    nav_bar.Height = px(38)
+    nav_bar.Height = px(44)
     nav_bar.BackColor = c_bar
     nav_bar.FlowDirection = FlowDirection.LeftToRight
     nav_bar.WrapContents = False
@@ -538,52 +593,51 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
 
     bm_strip = FlowLayoutPanel()
     bm_strip.Dock = DockStyle.Top
-    bm_strip.Height = px(32)
+    bm_strip.Height = px(38)
     bm_strip.BackColor = c_side
     bm_strip.FlowDirection = FlowDirection.LeftToRight
     bm_strip.WrapContents = False
-    bm_strip.Padding = Padding(px(8), px(2), px(8), px(2))
+    bm_strip.Padding = Padding(px(8), px(3), px(8), px(3))
 
     load_bar = Panel()
     load_bar.Dock = DockStyle.Top
     load_bar.Height = max(2, px(2))
     load_bar.BackColor = c_bar
 
-    btn_sidebar = make_btn("☰", 34, fg=c_brass)
-    btn_back = make_btn("◀", 30)
-    btn_fwd = make_btn("▶", 30)
-    btn_reload = make_btn("↻", 30)
+    btn_sidebar = make_btn("", 34, fg=c_brass, height=32, icon=_vec_bmp("sidebar", COLOR_BRASS, 15))
+    btn_back = make_btn("", 32, height=32, icon=_vec_bmp("back", COLOR_TEXT, 14))
+    btn_fwd = make_btn("", 32, height=32, icon=_vec_bmp("fwd", COLOR_TEXT, 14))
+    btn_reload = make_btn("", 32, height=32, icon=_vec_bmp("reload", COLOR_TEXT, 14))
 
-    lock_lbl = Label()
-    lock_lbl.Text = "🔒"
-    lock_lbl.Width = px(24)
-    lock_lbl.Height = px(26)
-    lock_lbl.ForeColor = c_emerald
-    lock_lbl.Font = f_ui
-    lock_lbl.Margin = Padding(px(2), px(6), 0, 0)
+    lock_pic = PictureBox()
+    lock_pic.Width = px(24)
+    lock_pic.Height = px(30)
+    lock_pic.SizeMode = PictureBoxSizeMode.CenterImage
+    lock_pic.Margin = Padding(px(3), px(4), px(1), 0)
+    lock_pic.Image = _vec_bmp("lock", COLOR_EMERALD, 15)
 
     url_box = TextBox()
     url_box.Width = px(520)
-    url_box.Height = px(26)
+    url_box.Height = px(30)
     url_box.BackColor = c_bg
     url_box.ForeColor = c_text
     url_box.BorderStyle = BorderStyle.FixedSingle
     url_box.Font = f_mono
-    url_box.Margin = Padding(px(2), px(4), px(3), px(3))
+    url_box.Margin = Padding(px(2), px(6), px(4), px(3))
 
-    btn_star = make_btn("★", 30, fg=c_brass)
-    btn_go = make_btn("GO", 38, fg=c_brass)
-    btn_cmdk = make_btn("⌘K", 38, fg=c_brass)
-    btn_shield = make_btn("🛡 0", 54, fg=c_emerald)
-    btn_split = make_btn("◫ Split", 64, fg=c_cyan)
-    btn_pip = make_btn("📺 PiP", 60, fg=c_emerald)
-    btn_extract = make_btn("⚡ XL", 54, fg=c_cyan)
-    btn_sleep = make_btn("💤", 32, fg=c_muted)
-    btn_hub = make_btn("⚙ Hub", 56, fg=c_brass)
-    btn_jingle = make_btn("♫", 28, fg=c_brass)
+    btn_star = make_btn("", 32, fg=c_brass, height=32, icon=_vec_bmp("star", COLOR_BRASS, 14))
+    btn_go = make_btn("GO", 42, fg=c_brass, height=32)
+    btn_cmdk = make_btn(" K", 48, fg=c_brass, height=32, icon=_vec_bmp("cmdk", COLOR_BRASS, 13))
+    btn_shield = make_btn(" 0", 58, fg=c_emerald, height=32, icon=_vec_bmp("shield", COLOR_EMERALD, 14))
+    btn_split = make_btn(" Split", 68, fg=c_cyan, height=32, icon=_vec_bmp("split", COLOR_CYAN, 14))
+    btn_pip = make_btn(" PiP", 62, fg=c_emerald, height=32, icon=_vec_bmp("pip", COLOR_EMERALD, 14))
+    btn_extract = make_btn(" XL", 56, fg=c_cyan, height=32, icon=_vec_bmp("bolt", COLOR_CYAN, 14))
+    btn_sleep = make_btn("", 34, fg=c_muted, height=32, icon=_vec_bmp("sleep", COLOR_MUTED, 14))
+    btn_hub = make_btn(" Hub", 62, fg=c_brass, height=32, icon=_vec_bmp("hub", COLOR_BRASS, 14))
+    btn_jingle = make_btn("", 32, fg=c_brass, height=32, icon=_vec_bmp("music", COLOR_BRASS, 14))
 
     for ctrl in (
-        btn_sidebar, btn_back, btn_fwd, btn_reload, lock_lbl,
+        btn_sidebar, btn_back, btn_fwd, btn_reload, lock_pic,
         url_box, btn_star, btn_go, btn_cmdk, btn_shield, btn_split, btn_pip,
         btn_extract, btn_sleep, btn_hub, btn_jingle,
     ):
@@ -596,23 +650,24 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
     # --- Collapsible Arc-Style Vertical Sidebar ---
     sidebar_panel = Panel()
     sidebar_panel.Dock = DockStyle.Left
-    sidebar_panel.Width = px(236)
+    sidebar_panel.Width = px(256)
     sidebar_panel.BackColor = c_side
     sidebar_panel.Padding = Padding(px(6), px(6), px(6), px(6))
     sidebar_panel.Visible = bool(host_prefs.get("sidebar_visible", True))
 
     ws_bar = FlowLayoutPanel()
     ws_bar.Dock = DockStyle.Top
-    ws_bar.Height = px(36)
+    ws_bar.Height = px(40)
     ws_bar.BackColor = c_side
     ws_bar.FlowDirection = FlowDirection.LeftToRight
     ws_bar.WrapContents = False
 
     ws_header = Label()
     ws_header.Dock = DockStyle.Top
-    ws_header.Height = px(22)
+    ws_header.Height = px(26)
     ws_header.ForeColor = c_brass
     ws_header.Font = f_small
+    ws_header.TextAlign = ContentAlignment.MiddleLeft
     ws_header.Text = "WORKSPACE · PERSO"
 
     sidebar_tabs_panel = FlowLayoutPanel()
@@ -624,13 +679,14 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
 
     sidebar_footer = Panel()
     sidebar_footer.Dock = DockStyle.Bottom
-    sidebar_footer.Height = px(68)
+    sidebar_footer.Height = px(82)
     sidebar_footer.BackColor = c_side
+    sidebar_footer.Padding = Padding(0, px(4), 0, px(4))
 
-    btn_new_tab_side = make_btn("+ Nouvel onglet  (Ctrl+T)", 210, fg=c_brass, bg=c_btn, height=28)
+    btn_new_tab_side = make_btn(" Nouvel onglet (Ctrl+T)", 238, fg=c_brass, bg=c_btn, height=34, icon=_vec_bmp("plus", COLOR_BRASS, 13))
     btn_new_tab_side.Dock = DockStyle.Top
 
-    btn_autosleep = make_btn("💤 Auto-Sleep: 10m", 210, fg=c_cyan, bg=Color.FromArgb(16, 20, 30), height=28, font=f_small)
+    btn_autosleep = make_btn(" Auto-Sleep: 10m", 238, fg=c_cyan, bg=Color.FromArgb(16, 20, 30), height=34, font=f_small, icon=_vec_bmp("sleep", COLOR_CYAN, 13))
     btn_autosleep.Dock = DockStyle.Bottom
 
     sidebar_footer.Controls.Add(btn_new_tab_side)
@@ -724,27 +780,26 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
 
     def _update_lock(u: str) -> None:
         if (u or "").startswith("https://"):
-            lock_lbl.Text = "🔒"
-            lock_lbl.ForeColor = c_emerald
+            lock_pic.Image = _vec_bmp("lock", COLOR_EMERALD, 15)
         elif (u or "").startswith("http://127.0.0.1"):
-            lock_lbl.Text = "⚡"
-            lock_lbl.ForeColor = c_brass
+            lock_pic.Image = _vec_bmp("bolt", COLOR_BRASS, 15)
         else:
-            lock_lbl.Text = "⚠"
-            lock_lbl.ForeColor = c_muted
+            lock_pic.Image = _vec_bmp("warn", COLOR_AMBER, 15)
 
     def _resize_url_box(_s: Any = None, _e: Any = None) -> None:
-        url_box.Width = max(px(160), form.ClientSize.Width - px(710))
+        url_box.Width = max(px(180), form.ClientSize.Width - px(745))
         if not split_container.Panel2Collapsed:
-            split_url_box.Width = max(px(140), split_container.Panel2.Width - px(96))
+            split_url_box.Width = max(px(140), split_container.Panel2.Width - px(104))
 
     def _update_shield_btn() -> None:
         if shield_enabled[0]:
-            btn_shield.Text = f"🛡 {shield_blocked[0]}"
+            btn_shield.Text = f" {shield_blocked[0]}"
             btn_shield.ForeColor = c_emerald
+            btn_shield.Image = _vec_bmp("shield", COLOR_EMERALD, 14)
         else:
-            btn_shield.Text = "🛡 OFF"
+            btn_shield.Text = " OFF"
             btn_shield.ForeColor = c_muted
+            btn_shield.Image = _vec_bmp("shield", COLOR_MUTED, 14)
 
     def toggle_shield(_s: Any = None, _e: Any = None) -> None:
         shield_enabled[0] = not shield_enabled[0]
@@ -788,6 +843,41 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
             btn_autosleep.Text = f"💤 Auto: {mins}m ({sleeping_total}/{total_tabs} XVM)"
             btn_autosleep.ForeColor = c_cyan
 
+    def _get_cached_fav_bmp(url: str, favicon_uri: str = "") -> Any:
+        host = FaviconStore._host_key(url)
+        key = f"fav:{host}"
+        if key in _bmp_cache:
+            return _bmp_cache[key]
+        return _vec_bmp("xeno_logo", COLOR_BRASS, 15)
+
+    def _fetch_favicon_async(url: str, favicon_uri: str = "", on_loaded: Any = None) -> None:
+        host = FaviconStore._host_key(url)
+        key = f"fav:{host}"
+        if key in _bmp_cache:
+            if on_loaded:
+                on_loaded(_bmp_cache[key])
+            return
+
+        def _worker() -> None:
+            png = fav_store.get_favicon_png(url, favicon_uri=favicon_uri, size=px(16))
+            if not png:
+                return
+
+            def _apply() -> None:
+                bmp = _png_to_bmp(png)
+                if bmp is not None:
+                    _bmp_cache[key] = bmp
+                    if on_loaded:
+                        try:
+                            on_loaded(bmp)
+                        except Exception:
+                            pass
+
+            if not form.IsDisposed:
+                form.BeginInvoke(System.Action(_apply))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def refresh_workspace_bookmarks() -> None:
         ws_id = current_ws[0]
         accent = _ws_accent_color(ws_id)
@@ -797,21 +887,23 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
             u = str(b.get("url", ""))
             t = str(b.get("title", u))[:18]
             bb = make_btn(
-                t,
-                max(70, min(140, len(t) * 8 + 16)),
+                " " + t,
+                max(94, min(170, len(t) * 8 + 42)),
                 fg=accent,
                 bg=Color.FromArgb(18, 20, 28),
-                height=22,
+                height=28,
                 font=f_small,
+                icon=_get_cached_fav_bmp(u),
             )
             bb.Click += (lambda target: (lambda _s, _e: navigate_active(target)))(u)
             bm_strip.Controls.Add(bb)
+            _fetch_favicon_async(u, on_loaded=(lambda btn: (lambda bmp: setattr(btn, "Image", bmp) if not btn.IsDisposed else None))(bb))
 
     def refresh_sidebar_tabs() -> None:
         ws_id = current_ws[0]
         accent = _ws_accent_color(ws_id)
         ws_def = get_workspace_def(ws_id)
-        ws_header.Text = f"{ws_def['label'].upper()}  ·  {len(_cur_tabs())} ONGLETS"
+        ws_header.Text = f"{ws_def['id'].upper()}  ·  {len(_cur_tabs())} ONGLETS"
         ws_header.ForeColor = accent
 
         for wid, wbtn in ws_buttons.items():
@@ -824,23 +916,24 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         aidx = _cur_idx()
         for idx, t in enumerate(tlist):
             is_cur = (idx == aidx)
-            prefix = "💤 " if t.get("sleeping") else ("● " if is_cur else "○ ")
-            lbl = (prefix + (t["title"] or t["url"] or "Tab"))[:23]
+            lbl = " " + (t["title"] or t["url"] or "Tab")[:20]
             if len(tlist) > 1:
-                lbl += "   ×"
+                lbl += "  ×"
+            tab_icon = _vec_bmp("sleep", COLOR_MUTED, 15) if t.get("sleeping") else _get_cached_fav_bmp(t["url"], t.get("favicon_uri", ""))
             tb = make_btn(
                 lbl,
-                206,
+                234,
                 fg=accent if is_cur else c_muted,
                 bg=c_active if is_cur else c_btn,
-                height=30,
+                height=34,
                 font=f_ui if is_cur else f_small,
                 align=ContentAlignment.MiddleLeft,
+                icon=tab_icon,
             )
 
             def _make_click(i: int):
                 def _on_click(sender: Any, _ev: Any) -> None:
-                    if len(_cur_tabs()) > 1 and sender.PointToClient(Form.MousePosition).X > sender.Width - 26:
+                    if len(_cur_tabs()) > 1 and sender.PointToClient(Form.MousePosition).X > sender.Width - px(26):
                         close_tab(i)
                     else:
                         switch_tab(i)
@@ -848,6 +941,12 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
 
             tb.Click += _make_click(idx)
             sidebar_tabs_panel.Controls.Add(tb)
+            if not t.get("sleeping"):
+                _fetch_favicon_async(
+                    t["url"],
+                    favicon_uri=t.get("favicon_uri", ""),
+                    on_loaded=(lambda btn: (lambda bmp: setattr(btn, "Image", bmp) if not btn.IsDisposed else None))(tb),
+                )
         _update_autosleep_label()
 
     def _get_or_create_env(ws_id: str, on_ready: Any) -> None:
@@ -1000,13 +1099,30 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
                             except Exception:
                                 pass
 
+                        def _on_favicon(_s: Any, _e: Any) -> None:
+                            try:
+                                furi = str(core.FaviconUri or "")
+                                if furi:
+                                    tab["favicon_uri"] = furi
+                                    _fetch_favicon_async(
+                                        tab["url"],
+                                        favicon_uri=furi,
+                                        on_loaded=lambda _bmp: refresh_sidebar_tabs() if current_ws[0] == ws_id else None,
+                                    )
+                            except Exception:
+                                pass
+
                         # Keep strong Python references so GC never collects event handlers
-                        tab["_handlers"] = (_on_start, _on_done, _on_nav, _on_title, _on_new_win)
+                        tab["_handlers"] = (_on_start, _on_done, _on_nav, _on_title, _on_new_win, _on_favicon)
                         core.NavigationStarting += _on_start
                         core.NavigationCompleted += _on_done
                         core.SourceChanged += _on_nav
                         core.DocumentTitleChanged += _on_title
                         core.NewWindowRequested += _on_new_win
+                        try:
+                            core.FaviconChanged += _on_favicon
+                        except Exception:
+                            pass
                         _attach_network_shield(core, env)
                         core.Navigate(initial_url)
                     except Exception as exc:
@@ -1381,7 +1497,7 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
     def toggle_bookmarks_bar() -> None:
         bm_visible[0] = not bm_visible[0]
         bm_strip.Visible = bm_visible[0]
-        top_panel.Height = px(72) if bm_visible[0] else px(40)
+        top_panel.Height = px(84) if bm_visible[0] else px(46)
 
     def cycle_autosleep(_s: Any = None, _e: Any = None) -> None:
         host_prefs["auto_sleep_minutes"] = next_auto_sleep_minutes(int(host_prefs.get("auto_sleep_minutes", 10)))
@@ -1508,10 +1624,20 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         pal.Shown += lambda _s2, _e2: (_render_list(), qbox.Focus())
         pal.ShowDialog(form)
 
-    # Build Workspace Switcher Buttons
+    # Build Workspace Switcher Buttons with crisp vector icons
+    _ws_icon_map = {"perso": "ws_perso", "travail": "ws_travail", "dev": "ws_dev"}
+    _ws_short_name = {"perso": " Perso", "travail": " Travail", "dev": " Dev"}
     for wdef in WORKSPACE_DEFS:
         wid = wdef["id"]
-        wb = make_btn(wdef["label"], 68, fg=_ws_accent_color(wid), bg=c_btn, height=28, font=f_small)
+        wb = make_btn(
+            _ws_short_name.get(wid, wid),
+            76,
+            fg=_ws_accent_color(wid),
+            bg=c_btn,
+            height=32,
+            font=f_small,
+            icon=_vec_bmp(_ws_icon_map.get(wid, "xeno_logo"), wdef["accent_rgb"], 14),
+        )
         wb.Click += (lambda target_ws: (lambda _s, _e: switch_workspace(target_ws)))(wid)
         ws_buttons[wid] = wb
         ws_bar.Controls.Add(wb)
