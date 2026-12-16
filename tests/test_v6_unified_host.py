@@ -74,3 +74,53 @@ def test_session_tabs_save_and_restore(tmp_path):
     )
     restored = load_session_tabs(sf)
     assert restored == ["https://x.com/home", "https://www.google.com/", "https://threejs.org/"]
+
+
+def test_v62_intelligent_auto_sleep_selection_and_cycle():
+    from xeno_native_host import find_idle_tabs_to_sleep, next_auto_sleep_minutes
+
+    now = 10_000.0
+    tabs = [
+        {"url": "http://127.0.0.1:8780/", "sleeping": False, "pinned": False, "last_active_ts": now - 9999},  # local protected
+        {"url": "https://x.com/home", "sleeping": False, "pinned": False, "last_active_ts": now - 900},        # active -> protected
+        {"url": "https://news.ycombinator.com/", "sleeping": False, "pinned": False, "last_active_ts": now - 650},  # idle > 10m -> SLEEP
+        {"url": "https://github.com/bahira/xeno", "sleeping": False, "pinned": True, "last_active_ts": now - 900},  # pinned -> protected
+        {"url": "https://threejs.org/", "sleeping": False, "pinned": False, "last_active_ts": now - 120},      # recent -> keep
+        {"url": "https://youtube.com/", "sleeping": True, "pinned": False, "last_active_ts": now - 2000},      # already sleeping
+    ]
+    due = find_idle_tabs_to_sleep(tabs, active_idx=1, now_ts=now, idle_minutes=10, protected_urls_prefix="http://127.0.0.1:8780")
+    assert due == [2]
+    assert find_idle_tabs_to_sleep(tabs, active_idx=1, now_ts=now, idle_minutes=0) == []
+
+    assert next_auto_sleep_minutes(5) == 10
+    assert next_auto_sleep_minutes(30) == 0
+    assert next_auto_sleep_minutes(0) == 5
+
+
+def test_v62_workspaces_isolation_bookmarks_and_host_prefs(tmp_path):
+    from xeno_native_host import (
+        load_host_prefs,
+        load_workspace_bookmarks,
+        save_host_prefs,
+        save_workspace_bookmarks,
+        workspace_profile_dir,
+    )
+
+    base = str(tmp_path)
+    p_perso = workspace_profile_dir(base, "perso")
+    p_travail = workspace_profile_dir(base, "Travail")
+    p_dev = workspace_profile_dir(base, "dev/../../evil")
+    assert p_perso != p_travail
+    assert os.path.basename(p_dev) == "devevil"
+
+    # Isolated bookmarks per workspace
+    save_workspace_bookmarks(base, "travail", [{"title": "Sprint Board", "url": "https://linear.app/"}])
+    bm_travail = load_workspace_bookmarks(base, "travail")
+    bm_perso = load_workspace_bookmarks(base, "perso")
+    assert bm_travail[0]["title"] == "Sprint Board"
+    assert all(b["title"] != "Sprint Board" for b in bm_perso)
+
+    # Host prefs persistence (sidebar + auto-sleep + active workspace)
+    save_host_prefs(base, {"auto_sleep_minutes": 15, "sidebar_visible": False, "active_workspace": "dev"})
+    loaded = load_host_prefs(base)
+    assert loaded == {"auto_sleep_minutes": 15, "sidebar_visible": False, "active_workspace": "dev"}

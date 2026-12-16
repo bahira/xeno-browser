@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """
-XENO-Browser v6.1 — Unified Native Win32 / WebView2 Multi-Tab Host.
+XENO-Browser v6.2 — Unified Native Win32 / WebView2 Power-User Host.
 
 Features:
   - ONE single native dark Obsidian Windows window (DWM Immersive Dark Titlebar #06070a)
-  - Shared CoreWebView2Environment across ALL tabs (persistent cookies on x.com, Google, Gmail, GitHub)
-  - Global native shortcuts: Ctrl+T, Ctrl+W, Ctrl+L, Ctrl+Tab, F5, F11 (fullscreen), Ctrl+Shift+B (bookmarks)
-  - Automatic tab session restore across restarts (session_tabs.json)
-  - Tab Hibernation (💤 Sleep -> captures DOM to XVM mmap & frees WebView2 RAM; wakes on click!)
-  - Slim 2px Cyan/Brass loading indicator + 🔒 HTTPS status badge + 1-click native Bookmarks bar
+  - Collapsible Arc-Style Vertical Sidebar (Ctrl+B / ☰) + Hot-Switchable Workspaces
+    (Perso / Travail / Dev), each with isolated CoreWebView2Environment cookies & bookmarks
+  - Intelligent Auto-Sleep (configurable 5m / 10m / 15m / 30m / Off): automatically captures
+    idle tabs' DOM to XVM mmap and disposes WebView2 controls to keep RAM < 150 MB
+  - Native Side-by-Side Split-View (◫ Split / Ctrl+\) with 2 live WebView2 panes sharing workspace cookies
+  - Floating Always-on-Top Picture-in-Picture (📺 PiP / Ctrl+Shift+P) with workspace cookies & opacity toggle
+  - Global native shortcuts: Ctrl+T, Ctrl+W, Ctrl+L, Ctrl+Tab, Ctrl+B, Ctrl+\, Ctrl+Shift+P, F5, F11, Ctrl+Shift+B
 """
 
 from __future__ import annotations
@@ -16,11 +18,52 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import re
 import sys
 import threading
+import time
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+
+
+AUTO_SLEEP_CHOICES: Tuple[int, ...] = (5, 10, 15, 30, 0)  # 0 = Off
+
+WORKSPACE_DEFS: List[Dict[str, Any]] = [
+    {
+        "id": "perso",
+        "label": "🏠 Perso",
+        "accent_rgb": (242, 201, 125),  # Brass
+        "default_bookmarks": [
+            {"title": "Google", "url": "https://www.google.com/"},
+            {"title": "X / Twitter", "url": "https://x.com/"},
+            {"title": "YouTube", "url": "https://www.youtube.com/"},
+            {"title": "Gmail", "url": "https://mail.google.com/"},
+        ],
+    },
+    {
+        "id": "travail",
+        "label": "💼 Travail",
+        "accent_rgb": (56, 189, 248),  # Cyan
+        "default_bookmarks": [
+            {"title": "GitHub", "url": "https://github.com/"},
+            {"title": "Google Docs", "url": "https://docs.google.com/"},
+            {"title": "Calendar", "url": "https://calendar.google.com/"},
+            {"title": "Notion", "url": "https://www.notion.so/"},
+        ],
+    },
+    {
+        "id": "dev",
+        "label": "⚡ Dev",
+        "accent_rgb": (52, 211, 153),  # Emerald
+        "default_bookmarks": [
+            {"title": "bahira/xeno", "url": "https://github.com/bahira/xeno"},
+            {"title": "xeno-browser", "url": "https://github.com/bahira/xeno-browser"},
+            {"title": "Hacker News", "url": "https://news.ycombinator.com/"},
+            {"title": "MDN Docs", "url": "https://developer.mozilla.org/"},
+        ],
+    },
+]
 
 
 def _apply_dwm_dark_to_hwnd(hwnd: int) -> None:
@@ -51,6 +94,111 @@ def _normalize_nav_url(raw: str) -> str:
     return "https://www.google.com/search?q=" + urllib.parse.quote_plus(s)
 
 
+def sanitize_workspace_id(ws_id: str) -> str:
+    clean = re.sub(r"[^a-z0-9_-]", "", (ws_id or "perso").strip().lower())
+    return clean or "perso"
+
+
+def workspace_profile_dir(base_profile_dir: str, workspace_id: str) -> str:
+    ws = sanitize_workspace_id(workspace_id)
+    return os.path.join(base_profile_dir, "workspaces", ws)
+
+
+def get_workspace_def(workspace_id: str) -> Dict[str, Any]:
+    ws = sanitize_workspace_id(workspace_id)
+    for item in WORKSPACE_DEFS:
+        if item["id"] == ws:
+            return item
+    return WORKSPACE_DEFS[0]
+
+
+def load_host_prefs(base_profile_dir: str) -> Dict[str, Any]:
+    path = os.path.join(base_profile_dir, "host_prefs.json")
+    defaults = {
+        "auto_sleep_minutes": 10,
+        "sidebar_visible": True,
+        "active_workspace": "perso",
+    }
+    if not os.path.isfile(path):
+        return dict(defaults)
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        out = dict(defaults)
+        if isinstance(data.get("auto_sleep_minutes"), int) and data["auto_sleep_minutes"] >= 0:
+            out["auto_sleep_minutes"] = data["auto_sleep_minutes"]
+        if isinstance(data.get("sidebar_visible"), bool):
+            out["sidebar_visible"] = data["sidebar_visible"]
+        if isinstance(data.get("active_workspace"), str):
+            out["active_workspace"] = sanitize_workspace_id(data["active_workspace"])
+        return out
+    except Exception:
+        return dict(defaults)
+
+
+def save_host_prefs(base_profile_dir: str, prefs: Dict[str, Any]) -> None:
+    os.makedirs(base_profile_dir, exist_ok=True)
+    path = os.path.join(base_profile_dir, "host_prefs.json")
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(prefs, fh, indent=2)
+
+
+def load_workspace_bookmarks(base_profile_dir: str, workspace_id: str) -> List[Dict[str, str]]:
+    ws_dir = workspace_profile_dir(base_profile_dir, workspace_id)
+    path = os.path.join(ws_dir, "bookmarks.json")
+    if os.path.isfile(path):
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, list) and data:
+                return [{"title": str(b.get("title", "")), "url": str(b.get("url", ""))} for b in data if b.get("url")]
+        except Exception:
+            pass
+    return [dict(b) for b in get_workspace_def(workspace_id)["default_bookmarks"]]
+
+
+def save_workspace_bookmarks(base_profile_dir: str, workspace_id: str, bookmarks: List[Dict[str, str]]) -> None:
+    ws_dir = workspace_profile_dir(base_profile_dir, workspace_id)
+    os.makedirs(ws_dir, exist_ok=True)
+    path = os.path.join(ws_dir, "bookmarks.json")
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(bookmarks[:24], fh, indent=2)
+
+
+def find_idle_tabs_to_sleep(
+    tabs: List[Dict[str, Any]],
+    active_idx: int,
+    now_ts: float,
+    idle_minutes: int,
+    protected_urls_prefix: str = "",
+) -> List[int]:
+    """Return tab indices eligible for automatic XVM mmap hibernation."""
+    if idle_minutes <= 0:
+        return []
+    threshold_sec = float(idle_minutes) * 60.0
+    due: List[int] = []
+    for idx, t in enumerate(tabs):
+        if idx == active_idx:
+            continue
+        if t.get("sleeping") or t.get("pinned"):
+            continue
+        url = str(t.get("url") or "")
+        if protected_urls_prefix and url.startswith(protected_urls_prefix):
+            continue
+        last_ts = float(t.get("last_active_ts", now_ts))
+        if (now_ts - last_ts) >= threshold_sec:
+            due.append(idx)
+    return due
+
+
+def next_auto_sleep_minutes(current: int) -> int:
+    try:
+        i = AUTO_SLEEP_CHOICES.index(current)
+        return AUTO_SLEEP_CHOICES[(i + 1) % len(AUTO_SLEEP_CHOICES)]
+    except ValueError:
+        return AUTO_SLEEP_CHOICES[0]
+
+
 def save_session_tabs(path: str, urls: List[str], active_idx: int, local_prefix: str = "") -> None:
     cleaned = [u for u in urls if u and (not local_prefix or not u.startswith(local_prefix))]
     parent = os.path.dirname(os.path.abspath(path))
@@ -73,7 +221,7 @@ def load_session_tabs(path: str) -> List[str]:
 
 
 def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name: str = "default") -> bool:
-    """Launch the unified multi-tab native Win32 + WebView2 host."""
+    """Launch the unified multi-workspace native Win32 + WebView2 host (v6.2)."""
     if sys.platform != "win32":
         return False
     try:
@@ -97,6 +245,7 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
             Application,
             BorderStyle,
             Button,
+            ContentAlignment,
             DockStyle,
             FlatStyle,
             FlowDirection,
@@ -106,20 +255,25 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
             FormWindowState,
             Keys,
             Label,
+            Orientation,
             Padding,
             Panel,
+            SplitContainer,
             TextBox,
+            Timer,
         )
         from Microsoft.Web.WebView2.Core import CoreWebView2Environment  # type: ignore
         from Microsoft.Web.WebView2.WinForms import WebView2  # type: ignore
     except Exception as exc:
-        print(f"[xeno-host v6.1] Native WinForms/WebView2 host unavailable ({exc})", flush=True)
+        print(f"[xeno-host v6.2] Native WinForms/WebView2 host unavailable ({exc})", flush=True)
         return False
 
     os.makedirs(profile_dir, exist_ok=True)
-    session_file = os.path.join(profile_dir, "session_tabs.json")
+    host_prefs = load_host_prefs(profile_dir)
+
     c_bg = Color.FromArgb(6, 7, 10)
     c_bar = Color.FromArgb(13, 16, 23)
+    c_side = Color.FromArgb(9, 11, 16)
     c_btn = Color.FromArgb(22, 26, 36)
     c_active = Color.FromArgb(36, 30, 18)
     c_brass = Color.FromArgb(242, 201, 125)
@@ -133,9 +287,9 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
     f_mono = Font("Consolas", 10.0, FontStyle.Regular)
 
     form = Form()
-    form.Text = f"XENO-Browser v6.1 — Unified Native WebView2 + XL/XVM [{profile_name}]"
-    form.Size = Size(1380, 880)
-    form.MinimumSize = Size(860, 560)
+    form.Text = f"XENO-Browser v6.2 — Arc Sidebar · Workspaces · Auto-Sleep · Split · PiP [{profile_name}]"
+    form.Size = Size(1440, 900)
+    form.MinimumSize = Size(900, 580)
     form.BackColor = c_bg
     form.ForeColor = c_text
     form.KeyPreview = True
@@ -148,102 +302,224 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
         except Exception:
             pass
 
-    def make_btn(text: str, width: int = 72, fg: Any = None, bg: Any = None, height: int = 28, font: Any = None) -> Any:
+    def make_btn(
+        text: str,
+        width: int = 72,
+        fg: Any = None,
+        bg: Any = None,
+        height: int = 28,
+        font: Any = None,
+        align: Any = None,
+    ) -> Any:
         b = Button()
         b.Text = text
         b.Width = width
         b.Height = height
         b.FlatStyle = FlatStyle.Flat
         b.FlatAppearance.BorderSize = 1
-        b.FlatAppearance.BorderColor = Color.FromArgb(58, 48, 32)
+        b.FlatAppearance.BorderColor = Color.FromArgb(52, 46, 36)
         b.BackColor = bg or c_btn
         b.ForeColor = fg or c_text
         b.Font = font or f_ui
         b.Margin = Padding(2, 2, 2, 2)
+        if align is not None:
+            b.TextAlign = align
         return b
 
+    # --- Top Bar (Nav + Bookmarks + 2px Progress) ---
     top_panel = Panel()
     top_panel.Dock = DockStyle.Top
-    top_panel.Height = 104
+    top_panel.Height = 70
     top_panel.BackColor = c_bar
-
-    tab_strip = FlowLayoutPanel()
-    tab_strip.Dock = DockStyle.Top
-    tab_strip.Height = 34
-    tab_strip.BackColor = c_bg
-    tab_strip.FlowDirection = FlowDirection.LeftToRight
-    tab_strip.WrapContents = False
-    tab_strip.Padding = Padding(6, 2, 6, 0)
 
     nav_bar = FlowLayoutPanel()
     nav_bar.Dock = DockStyle.Top
-    nav_bar.Height = 36
+    nav_bar.Height = 38
     nav_bar.BackColor = c_bar
     nav_bar.FlowDirection = FlowDirection.LeftToRight
     nav_bar.WrapContents = False
-    nav_bar.Padding = Padding(6, 3, 6, 2)
+    nav_bar.Padding = Padding(6, 4, 6, 2)
 
     bm_strip = FlowLayoutPanel()
     bm_strip.Dock = DockStyle.Top
     bm_strip.Height = 30
-    bm_strip.BackColor = Color.FromArgb(9, 11, 16)
+    bm_strip.BackColor = c_side
     bm_strip.FlowDirection = FlowDirection.LeftToRight
     bm_strip.WrapContents = False
     bm_strip.Padding = Padding(8, 2, 8, 2)
 
-    # Slim 2px loading indicator bar
     load_bar = Panel()
     load_bar.Dock = DockStyle.Top
     load_bar.Height = 2
     load_bar.BackColor = c_bar
 
-    content_host = Panel()
-    content_host.Dock = DockStyle.Fill
-    content_host.BackColor = c_bg
+    btn_sidebar = make_btn("☰", 34, fg=c_brass)
+    btn_back = make_btn("◀", 30)
+    btn_fwd = make_btn("▶", 30)
+    btn_reload = make_btn("↻", 30)
 
-    btn_back = make_btn("◀", 32)
-    btn_fwd = make_btn("▶", 32)
-    btn_reload = make_btn("↻", 32)
     lock_lbl = Label()
     lock_lbl.Text = "🔒"
-    lock_lbl.Width = 24
+    lock_lbl.Width = 22
     lock_lbl.Height = 26
     lock_lbl.ForeColor = c_emerald
     lock_lbl.Font = f_ui
-    lock_lbl.Margin = Padding(3, 6, 0, 0)
+    lock_lbl.Margin = Padding(2, 6, 0, 0)
 
     url_box = TextBox()
-    url_box.Width = 600
+    url_box.Width = 520
     url_box.Height = 26
     url_box.BackColor = c_bg
     url_box.ForeColor = c_text
     url_box.BorderStyle = BorderStyle.FixedSingle
     url_box.Font = f_mono
-    url_box.Margin = Padding(2, 4, 4, 3)
+    url_box.Margin = Padding(2, 4, 3, 3)
 
-    btn_go = make_btn("GO", 44, fg=c_brass)
-    btn_extract = make_btn("⚡ XL+XVM", 84, fg=c_cyan)
-    btn_sleep = make_btn("💤 Sleep", 74, fg=c_muted)
-    btn_hub = make_btn("⚙ Hub", 64, fg=c_brass)
-    btn_jingle = make_btn("♫", 32, fg=c_brass)
+    btn_star = make_btn("★", 30, fg=c_brass)
+    btn_go = make_btn("GO", 40, fg=c_brass)
+    btn_split = make_btn("◫ Split", 68, fg=c_cyan)
+    btn_pip = make_btn("📺 PiP", 64, fg=c_emerald)
+    btn_extract = make_btn("⚡ XL+XVM", 82, fg=c_cyan)
+    btn_sleep = make_btn("💤 Sleep", 72, fg=c_muted)
+    btn_hub = make_btn("⚙ Hub", 58, fg=c_brass)
+    btn_jingle = make_btn("♫", 30, fg=c_brass)
 
-    for ctrl in (btn_back, btn_fwd, btn_reload, lock_lbl, url_box, btn_go, btn_extract, btn_sleep, btn_hub, btn_jingle):
+    for ctrl in (
+        btn_sidebar, btn_back, btn_fwd, btn_reload, lock_lbl,
+        url_box, btn_star, btn_go, btn_split, btn_pip,
+        btn_extract, btn_sleep, btn_hub, btn_jingle,
+    ):
         nav_bar.Controls.Add(ctrl)
 
     top_panel.Controls.Add(load_bar)
     top_panel.Controls.Add(bm_strip)
     top_panel.Controls.Add(nav_bar)
-    top_panel.Controls.Add(tab_strip)
-    form.Controls.Add(content_host)
+
+    # --- Collapsible Arc-Style Vertical Sidebar ---
+    sidebar_panel = Panel()
+    sidebar_panel.Dock = DockStyle.Left
+    sidebar_panel.Width = 228
+    sidebar_panel.BackColor = c_side
+    sidebar_panel.Padding = Padding(6, 6, 6, 6)
+    sidebar_panel.Visible = bool(host_prefs.get("sidebar_visible", True))
+
+    ws_bar = FlowLayoutPanel()
+    ws_bar.Dock = DockStyle.Top
+    ws_bar.Height = 36
+    ws_bar.BackColor = c_side
+    ws_bar.FlowDirection = FlowDirection.LeftToRight
+    ws_bar.WrapContents = False
+
+    ws_header = Label()
+    ws_header.Dock = DockStyle.Top
+    ws_header.Height = 22
+    ws_header.ForeColor = c_brass
+    ws_header.Font = f_small
+    ws_header.Text = "WORKSPACE · PERSO"
+
+    sidebar_tabs_panel = FlowLayoutPanel()
+    sidebar_tabs_panel.Dock = DockStyle.Fill
+    sidebar_tabs_panel.BackColor = c_side
+    sidebar_tabs_panel.FlowDirection = FlowDirection.TopDown
+    sidebar_tabs_panel.WrapContents = False
+    sidebar_tabs_panel.AutoScroll = True
+
+    sidebar_footer = Panel()
+    sidebar_footer.Dock = DockStyle.Bottom
+    sidebar_footer.Height = 68
+    sidebar_footer.BackColor = c_side
+
+    btn_new_tab_side = make_btn("+ Nouvel onglet  (Ctrl+T)", 210, fg=c_brass, bg=c_btn, height=28)
+    btn_new_tab_side.Dock = DockStyle.Top
+
+    btn_autosleep = make_btn("💤 Auto-Sleep: 10m", 210, fg=c_cyan, bg=Color.FromArgb(16, 20, 30), height=28, font=f_small)
+    btn_autosleep.Dock = DockStyle.Bottom
+
+    sidebar_footer.Controls.Add(btn_new_tab_side)
+    sidebar_footer.Controls.Add(btn_autosleep)
+
+    sidebar_panel.Controls.Add(sidebar_tabs_panel)
+    sidebar_panel.Controls.Add(ws_header)
+    sidebar_panel.Controls.Add(ws_bar)
+    sidebar_panel.Controls.Add(sidebar_footer)
+
+    # --- Main SplitContainer (Primary Pane + Native Split-View Pane) ---
+    split_container = SplitContainer()
+    split_container.Dock = DockStyle.Fill
+    split_container.Orientation = Orientation.Vertical
+    split_container.BackColor = Color.FromArgb(42, 48, 64)
+    split_container.SplitterWidth = 4
+    split_container.Panel1.BackColor = c_bg
+    split_container.Panel2.BackColor = c_bg
+    split_container.Panel2Collapsed = True
+
+    primary_host = Panel()
+    primary_host.Dock = DockStyle.Fill
+    primary_host.BackColor = c_bg
+    split_container.Panel1.Controls.Add(primary_host)
+
+    # Secondary Split-View Chrome + WebView2 container
+    split_top = FlowLayoutPanel()
+    split_top.Dock = DockStyle.Top
+    split_top.Height = 32
+    split_top.BackColor = c_bar
+    split_top.FlowDirection = FlowDirection.LeftToRight
+    split_top.WrapContents = False
+    split_top.Padding = Padding(4, 2, 4, 2)
+
+    split_url_box = TextBox()
+    split_url_box.Width = 320
+    split_url_box.Height = 24
+    split_url_box.BackColor = c_bg
+    split_url_box.ForeColor = c_text
+    split_url_box.BorderStyle = BorderStyle.FixedSingle
+    split_url_box.Font = f_mono
+    split_url_box.Text = "https://x.com/"
+
+    btn_split_go = make_btn("GO", 38, fg=c_cyan, height=24)
+    btn_split_close = make_btn("×", 28, fg=c_muted, height=24)
+    split_top.Controls.Add(split_url_box)
+    split_top.Controls.Add(btn_split_go)
+    split_top.Controls.Add(btn_split_close)
+
+    split_wv_host = Panel()
+    split_wv_host.Dock = DockStyle.Fill
+    split_wv_host.BackColor = c_bg
+    split_container.Panel2.Controls.Add(split_wv_host)
+    split_container.Panel2.Controls.Add(split_top)
+
+    # Add to form in proper Dock order
+    form.Controls.Add(split_container)
+    form.Controls.Add(sidebar_panel)
     form.Controls.Add(top_panel)
 
-    env_holder: Dict[str, Any] = {"env": None}
-    tabs: List[Dict[str, Any]] = []
-    active_idx = [0]
+    # --- Runtime State ---
+    env_cache: Dict[str, Any] = {}
+    workspace_tabs: Dict[str, List[Dict[str, Any]]] = {w["id"]: [] for w in WORKSPACE_DEFS}
+    workspace_active: Dict[str, int] = {w["id"]: 0 for w in WORKSPACE_DEFS}
+    current_ws = [host_prefs.get("active_workspace", "perso")]
+    if current_ws[0] not in workspace_tabs:
+        current_ws[0] = "perso"
+
     is_fullscreen = [False]
     bm_visible = [True]
+    split_open = [False]
+    split_wv_holder: Dict[str, Any] = {"wv": None, "ws": None}
+    pip_forms: List[Any] = []
+    ws_buttons: Dict[str, Any] = {}
 
-    btn_new_tab = make_btn("+ Tab", 56, fg=c_brass)
+    def _cur_tabs() -> List[Dict[str, Any]]:
+        return workspace_tabs[current_ws[0]]
+
+    def _cur_idx() -> int:
+        return workspace_active[current_ws[0]]
+
+    def _set_cur_idx(val: int) -> None:
+        workspace_active[current_ws[0]] = val
+
+    def _ws_accent_color(ws_id: str) -> Any:
+        r, g, b = get_workspace_def(ws_id)["accent_rgb"]
+        return Color.FromArgb(r, g, b)
 
     def _update_lock(u: str) -> None:
         if (u or "").startswith("https://"):
@@ -257,59 +533,107 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
             lock_lbl.ForeColor = c_muted
 
     def _resize_url_box(_s: Any = None, _e: Any = None) -> None:
-        url_box.Width = max(220, form.ClientSize.Width - 470)
+        url_box.Width = max(180, form.ClientSize.Width - 650)
+        if not split_container.Panel2Collapsed:
+            split_url_box.Width = max(140, split_container.Panel2.Width - 96)
 
     form.Resize += _resize_url_box
 
-    def load_native_bookmarks() -> None:
-        def _job() -> None:
-            try:
-                with urllib.request.urlopen(local_server_url.rstrip("/") + "/api/prefs", timeout=3.0) as r:
-                    data = json.loads(r.read().decode("utf-8"))
-                bms = data.get("bookmarks") or []
+    def _update_autosleep_label() -> None:
+        mins = int(host_prefs.get("auto_sleep_minutes", 10))
+        sleeping_total = sum(1 for ws_list in workspace_tabs.values() for t in ws_list if t.get("sleeping"))
+        total_tabs = sum(len(ws_list) for ws_list in workspace_tabs.values())
+        if mins <= 0:
+            btn_autosleep.Text = f"💤 Auto-Sleep: Off ({sleeping_total}/{total_tabs})"
+            btn_autosleep.ForeColor = c_muted
+        else:
+            btn_autosleep.Text = f"💤 Auto: {mins}m ({sleeping_total}/{total_tabs} XVM)"
+            btn_autosleep.ForeColor = c_cyan
 
-                def _ui() -> None:
-                    bm_strip.Controls.Clear()
-                    for b in bms[:12]:
-                        u = str(b.get("url", ""))
-                        t = str(b.get("title", u))[:18]
-                        bb = make_btn(t, max(74, min(140, len(t) * 8 + 18)), fg=c_brass, bg=Color.FromArgb(18, 20, 28), height=22, font=f_small)
-                        bb.Click += (lambda target: (lambda _s, _e: navigate_active(target)))(u)
-                        bm_strip.Controls.Add(bb)
+    def refresh_workspace_bookmarks() -> None:
+        ws_id = current_ws[0]
+        accent = _ws_accent_color(ws_id)
+        bms = load_workspace_bookmarks(profile_dir, ws_id)
+        bm_strip.Controls.Clear()
+        for b in bms[:14]:
+            u = str(b.get("url", ""))
+            t = str(b.get("title", u))[:18]
+            bb = make_btn(
+                t,
+                max(70, min(140, len(t) * 8 + 16)),
+                fg=accent,
+                bg=Color.FromArgb(18, 20, 28),
+                height=22,
+                font=f_small,
+            )
+            bb.Click += (lambda target: (lambda _s, _e: navigate_active(target)))(u)
+            bm_strip.Controls.Add(bb)
 
-                form.BeginInvoke(System.Action(_ui))
-            except Exception:
-                pass
-        threading.Thread(target=_job, daemon=True).start()
+    def refresh_sidebar_tabs() -> None:
+        ws_id = current_ws[0]
+        accent = _ws_accent_color(ws_id)
+        ws_def = get_workspace_def(ws_id)
+        ws_header.Text = f"{ws_def['label'].upper()}  ·  {len(_cur_tabs())} ONGLETS"
+        ws_header.ForeColor = accent
 
-    def refresh_tab_strip() -> None:
-        tab_strip.Controls.Clear()
-        for idx, t in enumerate(tabs):
-            is_cur = (idx == active_idx[0])
-            prefix = "💤 " if t.get("sleeping") else ""
-            lbl = (prefix + (t["title"] or t["url"] or "Tab"))[:22]
-            if len(tabs) > 1:
-                lbl += "  ×"
-            tb = make_btn(lbl, 164, fg=c_brass if is_cur else c_muted, bg=c_active if is_cur else c_btn)
+        for wid, wbtn in ws_buttons.items():
+            is_sel = (wid == ws_id)
+            wbtn.BackColor = c_active if is_sel else c_btn
+            wbtn.ForeColor = _ws_accent_color(wid) if is_sel else c_muted
+
+        sidebar_tabs_panel.Controls.Clear()
+        tlist = _cur_tabs()
+        aidx = _cur_idx()
+        for idx, t in enumerate(tlist):
+            is_cur = (idx == aidx)
+            prefix = "💤 " if t.get("sleeping") else ("● " if is_cur else "○ ")
+            lbl = (prefix + (t["title"] or t["url"] or "Tab"))[:23]
+            if len(tlist) > 1:
+                lbl += "   ×"
+            tb = make_btn(
+                lbl,
+                206,
+                fg=accent if is_cur else c_muted,
+                bg=c_active if is_cur else c_btn,
+                height=30,
+                font=f_ui if is_cur else f_small,
+                align=ContentAlignment.MiddleLeft,
+            )
 
             def _make_click(i: int):
                 def _on_click(sender: Any, _ev: Any) -> None:
-                    if len(tabs) > 1 and sender.PointToClient(Form.MousePosition).X > sender.Width - 26:
+                    if len(_cur_tabs()) > 1 and sender.PointToClient(Form.MousePosition).X > sender.Width - 26:
                         close_tab(i)
                     else:
                         switch_tab(i)
                 return _on_click
 
             tb.Click += _make_click(idx)
-            tab_strip.Controls.Add(tb)
-        tab_strip.Controls.Add(btn_new_tab)
+            sidebar_tabs_panel.Controls.Add(tb)
+        _update_autosleep_label()
 
-    def _init_tab_webview(tab: Dict[str, Any], initial_url: str) -> None:
+    def _get_or_create_env(ws_id: str, on_ready: Any) -> None:
+        if ws_id in env_cache and env_cache[ws_id] is not None:
+            on_ready(env_cache[ws_id])
+            return
+        ws_dir = workspace_profile_dir(profile_dir, ws_id)
+        os.makedirs(ws_dir, exist_ok=True)
+        env_task = CoreWebView2Environment.CreateAsync(None, ws_dir, None)
+
+        def _after_env(t_env: Any) -> None:
+            try:
+                env = t_env.Result
+                env_cache[ws_id] = env
+                on_ready(env)
+            except Exception:
+                pass
+
+        env_task.ContinueWith(System.Action[System.Threading.Tasks.Task[CoreWebView2Environment]](_after_env))
+
+    def _init_tab_webview(tab: Dict[str, Any], initial_url: str, ws_id: str) -> None:
         wv = tab["wv"]
 
-        def _after_env(task_env: Any) -> None:
-            env = task_env.Result
-            env_holder["env"] = env
+        def _with_env(env: Any) -> None:
             init_task = wv.EnsureCoreWebView2Async(env)
 
             def _after_init(_t: Any) -> None:
@@ -329,7 +653,7 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
                             pass
 
                         def _on_start(_s: Any, _e: Any) -> None:
-                            load_bar.BackColor = c_cyan
+                            load_bar.BackColor = _ws_accent_color(current_ws[0])
 
                         def _on_done(_s: Any, _e: Any) -> None:
                             load_bar.BackColor = c_bar
@@ -337,20 +661,22 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
                         def _on_nav(_s: Any, _e: Any) -> None:
                             u = str(core.Source or "")
                             tab["url"] = u
-                            if tabs and active_idx[0] < len(tabs) and tabs[active_idx[0]] is tab:
+                            tab["last_active_ts"] = time.time()
+                            if current_ws[0] == ws_id and _cur_tabs() and _cur_idx() < len(_cur_tabs()) and _cur_tabs()[_cur_idx()] is tab:
                                 url_box.Text = u
                                 _update_lock(u)
 
                         def _on_title(_s: Any, _e: Any) -> None:
                             tab["title"] = str(core.DocumentTitle or tab["url"])
-                            refresh_tab_strip()
+                            if current_ws[0] == ws_id:
+                                refresh_sidebar_tabs()
 
                         def _on_new_win(_s: Any, e: Any) -> None:
                             try:
                                 uri = str(e.Uri or "")
                                 if uri:
                                     e.Handled = True
-                                    add_tab(uri, switch=True)
+                                    add_tab(uri, switch=True, ws_id=ws_id)
                             except Exception:
                                 pass
 
@@ -367,42 +693,38 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
 
             init_task.ContinueWith(System.Action[System.Threading.Tasks.Task](_after_init))
 
-        if env_holder["env"] is not None:
-            class _FakeTask:
-                Result = env_holder["env"]
-            _after_env(_FakeTask())
-        else:
-            env_task = CoreWebView2Environment.CreateAsync(None, profile_dir, None)
-            env_task.ContinueWith(System.Action[System.Threading.Tasks.Task[CoreWebView2Environment]](_after_env))
+        _get_or_create_env(ws_id, _with_env)
 
-    def wake_tab(tab: Dict[str, Any]) -> None:
+    def wake_tab(tab: Dict[str, Any], ws_id: str) -> None:
         if not tab.get("sleeping"):
             return
         wv = WebView2()
         wv.Dock = DockStyle.Fill
         wv.DefaultBackgroundColor = c_bg
-        content_host.Controls.Add(wv)
+        primary_host.Controls.Add(wv)
         tab["wv"] = wv
         tab["sleeping"] = False
-        _init_tab_webview(tab, tab["url"])
+        tab["last_active_ts"] = time.time()
+        _init_tab_webview(tab, tab["url"], ws_id)
 
-    def sleep_active_tab(_s: Any = None, _e: Any = None) -> None:
-        if not tabs:
+    def sleep_tab(idx: int, ws_id: Optional[str] = None) -> None:
+        target_ws = ws_id or current_ws[0]
+        tlist = workspace_tabs[target_ws]
+        if idx < 0 or idx >= len(tlist):
             return
-        cur = tabs[active_idx[0]]
-        if cur.get("sleeping") or cur["wv"] is None:
+        tab = tlist[idx]
+        if tab.get("sleeping") or tab["wv"] is None:
             return
-        # Save live DOM to XVM mmap before freeing WebView2 memory!
-        core = cur["wv"].CoreWebView2
+        core = tab["wv"].CoreWebView2
         if core is not None:
             try:
-                cur_url = str(core.Source or cur["url"])
+                cur_url = str(core.Source or tab["url"])
                 cur_title = str(core.DocumentTitle or cur_url)
-                t = core.ExecuteScriptAsync("document.documentElement.outerHTML")
+                tk = core.ExecuteScriptAsync("document.documentElement.outerHTML")
 
-                def _save(tk: Any) -> None:
+                def _save(task_res: Any) -> None:
                     try:
-                        html = json.loads(str(tk.Result or '""'))
+                        html = json.loads(str(task_res.Result or '""'))
                         if isinstance(html, str) and html:
                             req = urllib.request.Request(
                                 local_server_url.rstrip("/") + "/api/ingest-dom",
@@ -413,69 +735,116 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
                             urllib.request.urlopen(req, timeout=5.0).read()
                     except Exception:
                         pass
-                t.ContinueWith(System.Action[System.Threading.Tasks.Task[System.String]](_save))
+
+                tk.ContinueWith(System.Action[System.Threading.Tasks.Task[System.String]](_save))
             except Exception:
                 pass
         try:
-            content_host.Controls.Remove(cur["wv"])
-            cur["wv"].Dispose()
+            primary_host.Controls.Remove(tab["wv"])
+            tab["wv"].Dispose()
         except Exception:
             pass
-        cur["wv"] = None
-        cur["sleeping"] = True
-        refresh_tab_strip()
+        tab["wv"] = None
+        tab["sleeping"] = True
+        refresh_sidebar_tabs()
+
+    def sleep_active_tab(_s: Any = None, _e: Any = None) -> None:
+        sleep_tab(_cur_idx(), current_ws[0])
+
+    def _hide_all_primary_webviews() -> None:
+        for ws_list in workspace_tabs.values():
+            for t in ws_list:
+                if t["wv"] is not None:
+                    t["wv"].Visible = False
 
     def switch_tab(idx: int) -> None:
-        if not tabs:
+        tlist = _cur_tabs()
+        if not tlist:
             return
-        idx = max(0, min(len(tabs) - 1, idx))
-        active_idx[0] = idx
-        cur = tabs[idx]
+        idx = max(0, min(len(tlist) - 1, idx))
+        _set_cur_idx(idx)
+        cur = tlist[idx]
+        cur["last_active_ts"] = time.time()
         if cur.get("sleeping"):
-            wake_tab(cur)
-        for i, t in enumerate(tabs):
-            if t["wv"] is not None:
-                t["wv"].Visible = (i == idx)
+            wake_tab(cur, current_ws[0])
+        _hide_all_primary_webviews()
+        if cur["wv"] is not None:
+            cur["wv"].Visible = True
         url_box.Text = cur["url"]
         _update_lock(cur["url"])
-        refresh_tab_strip()
+        refresh_sidebar_tabs()
 
     def close_tab(idx: int) -> None:
-        if len(tabs) <= 1:
+        tlist = _cur_tabs()
+        if len(tlist) <= 1:
             return
-        t = tabs.pop(idx)
+        t = tlist.pop(idx)
         try:
             if t["wv"] is not None:
-                content_host.Controls.Remove(t["wv"])
+                primary_host.Controls.Remove(t["wv"])
                 t["wv"].Dispose()
         except Exception:
             pass
-        if active_idx[0] >= len(tabs):
-            active_idx[0] = len(tabs) - 1
-        switch_tab(active_idx[0])
+        if _cur_idx() >= len(tlist):
+            _set_cur_idx(len(tlist) - 1)
+        switch_tab(_cur_idx())
 
-    def add_tab(url: str, switch: bool = True) -> None:
+    def add_tab(url: str, switch: bool = True, ws_id: Optional[str] = None) -> None:
+        target_ws = ws_id or current_ws[0]
         wv = WebView2()
         wv.Dock = DockStyle.Fill
         wv.DefaultBackgroundColor = c_bg
         wv.Visible = False
-        content_host.Controls.Add(wv)
-        tab = {"wv": wv, "url": url, "title": urllib.parse.urlparse(url).hostname or "XENO", "sleeping": False}
-        tabs.append(tab)
-        if switch:
-            switch_tab(len(tabs) - 1)
+        primary_host.Controls.Add(wv)
+        tab = {
+            "wv": wv,
+            "url": url,
+            "title": urllib.parse.urlparse(url).hostname or "XENO",
+            "sleeping": False,
+            "pinned": False,
+            "last_active_ts": time.time(),
+        }
+        workspace_tabs[target_ws].append(tab)
+        if target_ws == current_ws[0]:
+            if switch:
+                switch_tab(len(workspace_tabs[target_ws]) - 1)
+            else:
+                refresh_sidebar_tabs()
+        _init_tab_webview(tab, url, target_ws)
+
+    def switch_workspace(ws_id: str) -> None:
+        ws_id = sanitize_workspace_id(ws_id)
+        if ws_id not in workspace_tabs:
+            return
+        current_ws[0] = ws_id
+        host_prefs["active_workspace"] = ws_id
+        save_host_prefs(profile_dir, host_prefs)
+
+        if not workspace_tabs[ws_id]:
+            ws_session = os.path.join(workspace_profile_dir(profile_dir, ws_id), "session_tabs.json")
+            saved = load_session_tabs(ws_session)
+            if saved:
+                for i, u in enumerate(saved[:8]):
+                    add_tab(u, switch=(i == 0), ws_id=ws_id)
+            else:
+                bms = load_workspace_bookmarks(profile_dir, ws_id)
+                first_url = bms[0]["url"] if bms else "https://www.google.com/"
+                add_tab(first_url, switch=True, ws_id=ws_id)
         else:
-            refresh_tab_strip()
-        _init_tab_webview(tab, url)
+            switch_tab(_cur_idx())
+        refresh_workspace_bookmarks()
+        refresh_sidebar_tabs()
 
     def navigate_active(raw: str) -> None:
-        if not tabs:
+        tlist = _cur_tabs()
+        if not tlist:
             return
         u = _normalize_nav_url(raw)
-        cur = tabs[active_idx[0]]
+        cur = tlist[_cur_idx()]
+        cur["last_active_ts"] = time.time()
         if cur.get("sleeping"):
             cur["url"] = u
-            wake_tab(cur)
+            wake_tab(cur, current_ws[0])
             return
         cur["url"] = u
         url_box.Text = u
@@ -486,10 +855,159 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
         except Exception:
             pass
 
-    def extract_live_dom_to_xeno(_s: Any = None, _e: Any = None) -> None:
-        if not tabs:
+    def bookmark_active_tab(_s: Any = None, _e: Any = None) -> None:
+        tlist = _cur_tabs()
+        if not tlist:
             return
-        cur = tabs[active_idx[0]]
+        cur = tlist[_cur_idx()]
+        ws_id = current_ws[0]
+        bms = load_workspace_bookmarks(profile_dir, ws_id)
+        if not any(b.get("url") == cur["url"] for b in bms):
+            bms.insert(0, {"title": (cur["title"] or cur["url"])[:20], "url": cur["url"]})
+            save_workspace_bookmarks(profile_dir, ws_id, bms)
+            refresh_workspace_bookmarks()
+
+    # --- Native Split-View (2 live WebView2 panes side-by-side) ---
+    def _ensure_split_webview(initial_url: str) -> None:
+        ws_id = current_ws[0]
+        if split_wv_holder["wv"] is not None and split_wv_holder["ws"] == ws_id:
+            try:
+                if split_wv_holder["wv"].CoreWebView2 is not None:
+                    split_wv_holder["wv"].CoreWebView2.Navigate(initial_url)
+            except Exception:
+                pass
+            return
+        if split_wv_holder["wv"] is not None:
+            try:
+                split_wv_host.Controls.Remove(split_wv_holder["wv"])
+                split_wv_holder["wv"].Dispose()
+            except Exception:
+                pass
+        swv = WebView2()
+        swv.Dock = DockStyle.Fill
+        swv.DefaultBackgroundColor = c_bg
+        split_wv_host.Controls.Add(swv)
+        split_wv_holder["wv"] = swv
+        split_wv_holder["ws"] = ws_id
+
+        def _with_env(env: Any) -> None:
+            t_init = swv.EnsureCoreWebView2Async(env)
+
+            def _ready(_t: Any) -> None:
+                def _ui() -> None:
+                    try:
+                        swv.DefaultBackgroundColor = c_bg
+                        core = swv.CoreWebView2
+                        if core is not None:
+                            core.SourceChanged += lambda _s, _e: setattr(split_url_box, "Text", str(core.Source or ""))
+                            core.Navigate(initial_url)
+                    except Exception:
+                        pass
+                form.BeginInvoke(System.Action(_ui))
+
+            t_init.ContinueWith(System.Action[System.Threading.Tasks.Task](_ready))
+
+        _get_or_create_env(ws_id, _with_env)
+
+    def toggle_split_view(_s: Any = None, _e: Any = None) -> None:
+        split_open[0] = not split_open[0]
+        split_container.Panel2Collapsed = not split_open[0]
+        btn_split.BackColor = c_active if split_open[0] else c_btn
+        if split_open[0]:
+            try:
+                split_container.SplitterDistance = max(320, split_container.Width // 2)
+            except Exception:
+                pass
+            _ensure_split_webview(_normalize_nav_url(split_url_box.Text))
+            _resize_url_box()
+
+    # --- Floating Always-on-Top Picture-in-Picture (PiP) ---
+    def open_floating_pip(_s: Any = None, _e: Any = None) -> None:
+        tlist = _cur_tabs()
+        if not tlist:
+            return
+        cur = tlist[_cur_idx()]
+        pip_url = cur["url"]
+        ws_id = current_ws[0]
+
+        pf = Form()
+        pf.Text = f"📺 XENO PiP — {(cur['title'] or pip_url)[:36]}"
+        pf.Size = Size(540, 330)
+        pf.MinimumSize = Size(320, 200)
+        pf.BackColor = c_bg
+        pf.ForeColor = c_text
+        pf.TopMost = True
+
+        pbar = FlowLayoutPanel()
+        pbar.Dock = DockStyle.Top
+        pbar.Height = 28
+        pbar.BackColor = c_bar
+        pbar.FlowDirection = FlowDirection.LeftToRight
+        pbar.WrapContents = False
+
+        btn_pin = make_btn("📌 TopMost: ON", 104, fg=c_emerald, height=22, font=f_small)
+        btn_alpha = make_btn("◐ 100%", 60, fg=c_cyan, height=22, font=f_small)
+        btn_ret = make_btn("↩ Retour onglet", 102, fg=c_brass, height=22, font=f_small)
+
+        def _toggle_top(_s2: Any, _e2: Any) -> None:
+            pf.TopMost = not pf.TopMost
+            btn_pin.Text = "📌 TopMost: ON" if pf.TopMost else "📌 TopMost: OFF"
+            btn_pin.ForeColor = c_emerald if pf.TopMost else c_muted
+
+        def _toggle_alpha(_s2: Any, _e2: Any) -> None:
+            pf.Opacity = 0.85 if pf.Opacity > 0.95 else 1.0
+            btn_alpha.Text = "◐ 85%" if pf.Opacity < 0.95 else "◐ 100%"
+
+        def _return_tab(_s2: Any, _e2: Any) -> None:
+            try:
+                u_now = str(pwv.CoreWebView2.Source or pip_url) if pwv.CoreWebView2 is not None else pip_url
+                add_tab(u_now, switch=True, ws_id=ws_id)
+                pf.Close()
+            except Exception:
+                pass
+
+        btn_pin.Click += _toggle_top
+        btn_alpha.Click += _toggle_alpha
+        btn_ret.Click += _return_tab
+        pbar.Controls.Add(btn_pin)
+        pbar.Controls.Add(btn_alpha)
+        pbar.Controls.Add(btn_ret)
+
+        pwv = WebView2()
+        pwv.Dock = DockStyle.Fill
+        pwv.DefaultBackgroundColor = c_bg
+        pf.Controls.Add(pwv)
+        pf.Controls.Add(pbar)
+
+        def _pip_shown(_s2: Any, _e2: Any) -> None:
+            _apply_dwm_dark_to_hwnd(int(pf.Handle.ToInt64()))
+
+            def _with_env(env: Any) -> None:
+                ti = pwv.EnsureCoreWebView2Async(env)
+
+                def _done(_t: Any) -> None:
+                    def _ui() -> None:
+                        try:
+                            pwv.DefaultBackgroundColor = c_bg
+                            if pwv.CoreWebView2 is not None:
+                                pwv.CoreWebView2.Navigate(pip_url)
+                        except Exception:
+                            pass
+                    pf.BeginInvoke(System.Action(_ui))
+
+                ti.ContinueWith(System.Action[System.Threading.Tasks.Task](_done))
+
+            _get_or_create_env(ws_id, _with_env)
+
+        pf.Shown += _pip_shown
+        pip_forms.append(pf)
+        pf.Show()
+
+    def extract_live_dom_to_xeno(_s: Any = None, _e: Any = None) -> None:
+        tlist = _cur_tabs()
+        if not tlist:
+            return
+        cur = tlist[_cur_idx()]
         if cur["wv"] is None or cur["wv"].CoreWebView2 is None:
             return
         core = cur["wv"].CoreWebView2
@@ -515,27 +1033,56 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
 
         task.ContinueWith(System.Action[System.Threading.Tasks.Task[System.String]](_done))
 
+    def toggle_sidebar(_s: Any = None, _e: Any = None) -> None:
+        sidebar_panel.Visible = not sidebar_panel.Visible
+        host_prefs["sidebar_visible"] = bool(sidebar_panel.Visible)
+        save_host_prefs(profile_dir, host_prefs)
+        _resize_url_box()
+
     def toggle_fullscreen() -> None:
         is_fullscreen[0] = not is_fullscreen[0]
         if is_fullscreen[0]:
             top_panel.Visible = False
+            sidebar_panel.Visible = False
             form.FormBorderStyle = getattr(FormBorderStyle, "None")
             form.WindowState = FormWindowState.Maximized
         else:
             top_panel.Visible = True
+            sidebar_panel.Visible = bool(host_prefs.get("sidebar_visible", True))
             form.FormBorderStyle = FormBorderStyle.Sizable
             form.WindowState = FormWindowState.Normal
 
     def toggle_bookmarks_bar() -> None:
         bm_visible[0] = not bm_visible[0]
         bm_strip.Visible = bm_visible[0]
-        top_panel.Height = 104 if bm_visible[0] else 74
+        top_panel.Height = 70 if bm_visible[0] else 40
 
-    btn_new_tab.Click += lambda _s, _e: add_tab("https://www.google.com/", switch=True)
+    def cycle_autosleep(_s: Any = None, _e: Any = None) -> None:
+        host_prefs["auto_sleep_minutes"] = next_auto_sleep_minutes(int(host_prefs.get("auto_sleep_minutes", 10)))
+        save_host_prefs(profile_dir, host_prefs)
+        _update_autosleep_label()
+
+    # Build Workspace Switcher Buttons
+    for wdef in WORKSPACE_DEFS:
+        wid = wdef["id"]
+        wb = make_btn(wdef["label"], 68, fg=_ws_accent_color(wid), bg=c_btn, height=28, font=f_small)
+        wb.Click += (lambda target_ws: (lambda _s, _e: switch_workspace(target_ws)))(wid)
+        ws_buttons[wid] = wb
+        ws_bar.Controls.Add(wb)
+
+    # Wire Events
+    btn_sidebar.Click += toggle_sidebar
+    btn_new_tab_side.Click += lambda _s, _e: add_tab("https://www.google.com/", switch=True)
+    btn_autosleep.Click += cycle_autosleep
+    btn_star.Click += bookmark_active_tab
     btn_go.Click += lambda _s, _e: navigate_active(url_box.Text)
-    btn_back.Click += lambda _s, _e: tabs[active_idx[0]]["wv"].GoBack() if tabs and tabs[active_idx[0]]["wv"] and tabs[active_idx[0]]["wv"].CanGoBack else None
-    btn_fwd.Click += lambda _s, _e: tabs[active_idx[0]]["wv"].GoForward() if tabs and tabs[active_idx[0]]["wv"] and tabs[active_idx[0]]["wv"].CanGoForward else None
-    btn_reload.Click += lambda _s, _e: tabs[active_idx[0]]["wv"].Reload() if tabs and tabs[active_idx[0]]["wv"] else None
+    btn_back.Click += lambda _s, _e: _cur_tabs()[_cur_idx()]["wv"].GoBack() if _cur_tabs() and _cur_tabs()[_cur_idx()]["wv"] and _cur_tabs()[_cur_idx()]["wv"].CanGoBack else None
+    btn_fwd.Click += lambda _s, _e: _cur_tabs()[_cur_idx()]["wv"].GoForward() if _cur_tabs() and _cur_tabs()[_cur_idx()]["wv"] and _cur_tabs()[_cur_idx()]["wv"].CanGoForward else None
+    btn_reload.Click += lambda _s, _e: _cur_tabs()[_cur_idx()]["wv"].Reload() if _cur_tabs() and _cur_tabs()[_cur_idx()]["wv"] else None
+    btn_split.Click += toggle_split_view
+    btn_split_go.Click += lambda _s, _e: _ensure_split_webview(_normalize_nav_url(split_url_box.Text))
+    btn_split_close.Click += toggle_split_view
+    btn_pip.Click += open_floating_pip
     btn_extract.Click += extract_live_dom_to_xeno
     btn_sleep.Click += sleep_active_tab
     btn_hub.Click += lambda _s, _e: add_tab(local_server_url, switch=True)
@@ -544,58 +1091,90 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
         daemon=True,
     ).start()
 
-    def _url_keydown(_s: Any, e: Any) -> None:
-        if e.KeyCode == Keys.Enter:
-            e.SuppressKeyPress = True
-            navigate_active(url_box.Text)
-
-    url_box.KeyDown += _url_keydown
+    url_box.KeyDown += lambda _s, e: (setattr(e, "SuppressKeyPress", True), navigate_active(url_box.Text)) if e.KeyCode == Keys.Enter else None
+    split_url_box.KeyDown += lambda _s, e: (setattr(e, "SuppressKeyPress", True), _ensure_split_webview(_normalize_nav_url(split_url_box.Text))) if e.KeyCode == Keys.Enter else None
 
     def _global_keydown(_s: Any, e: Any) -> None:
         if e.Control and e.Shift and e.KeyCode == Keys.B:
             e.SuppressKeyPress = True
             toggle_bookmarks_bar()
+        elif e.Control and e.Shift and e.KeyCode == Keys.P:
+            e.SuppressKeyPress = True
+            open_floating_pip()
+        elif e.Control and e.KeyCode == Keys.B:
+            e.SuppressKeyPress = True
+            toggle_sidebar()
+        elif e.Control and e.KeyCode == Keys.OemPipe:
+            e.SuppressKeyPress = True
+            toggle_split_view()
         elif e.Control and e.KeyCode == Keys.T:
             e.SuppressKeyPress = True
             add_tab("https://www.google.com/", switch=True)
         elif e.Control and e.KeyCode == Keys.W:
             e.SuppressKeyPress = True
-            close_tab(active_idx[0])
+            close_tab(_cur_idx())
         elif e.Control and e.KeyCode == Keys.L:
             e.SuppressKeyPress = True
             url_box.Focus()
             url_box.SelectAll()
         elif e.Control and e.KeyCode == Keys.Tab:
             e.SuppressKeyPress = True
-            if tabs:
-                switch_tab((active_idx[0] + 1) % len(tabs))
+            if _cur_tabs():
+                switch_tab((_cur_idx() + 1) % len(_cur_tabs()))
         elif e.KeyCode == Keys.F5:
             e.SuppressKeyPress = True
-            if tabs and tabs[active_idx[0]]["wv"]:
-                tabs[active_idx[0]]["wv"].Reload()
+            if _cur_tabs() and _cur_tabs()[_cur_idx()]["wv"]:
+                _cur_tabs()[_cur_idx()]["wv"].Reload()
         elif e.KeyCode == Keys.F11:
             e.SuppressKeyPress = True
             toggle_fullscreen()
 
     form.KeyDown += _global_keydown
 
+    # Intelligent Auto-Sleep Timer (checks every 15s across ALL workspaces!)
+    auto_sleep_timer = Timer()
+    auto_sleep_timer.Interval = 15_000
+
+    def _on_autosleep_tick(_s: Any, _e: Any) -> None:
+        mins = int(host_prefs.get("auto_sleep_minutes", 10))
+        if mins <= 0:
+            return
+        now_ts = time.time()
+        local_pref = local_server_url.rstrip("/")
+        for wid, tlist in workspace_tabs.items():
+            aidx = workspace_active[wid] if wid == current_ws[0] else -1
+            due = find_idle_tabs_to_sleep(tlist, aidx, now_ts, mins, protected_urls_prefix=local_pref)
+            for idx in due:
+                sleep_tab(idx, ws_id=wid)
+
+    auto_sleep_timer.Tick += _on_autosleep_tick
+    auto_sleep_timer.Start()
+
     def _on_closing(_s: Any, _e: Any) -> None:
         try:
-            save_session_tabs(session_file, [t["url"] for t in tabs], active_idx[0], local_prefix=local_server_url.rstrip("/"))
+            auto_sleep_timer.Stop()
+            for wid, tlist in workspace_tabs.items():
+                if tlist:
+                    ws_sess = os.path.join(workspace_profile_dir(profile_dir, wid), "session_tabs.json")
+                    save_session_tabs(ws_sess, [t["url"] for t in tlist], workspace_active[wid], local_prefix=local_server_url.rstrip("/"))
+            save_host_prefs(profile_dir, host_prefs)
         except Exception:
             pass
 
     def _on_shown(_s: Any, _e: Any) -> None:
         _apply_dwm_dark_to_hwnd(int(form.Handle.ToInt64()))
         _resize_url_box()
-        load_native_bookmarks()
-        add_tab(local_server_url, switch=True)
-        saved = load_session_tabs(session_file)
+        ws_id = current_ws[0]
+        add_tab(local_server_url, switch=True, ws_id=ws_id)
+        ws_sess = os.path.join(workspace_profile_dir(profile_dir, ws_id), "session_tabs.json")
+        saved = load_session_tabs(ws_sess)
         if saved:
             for u in saved[:8]:
-                add_tab(u, switch=False)
+                add_tab(u, switch=False, ws_id=ws_id)
         else:
-            add_tab("https://www.google.com/", switch=False)
+            add_tab("https://www.google.com/", switch=False, ws_id=ws_id)
+        refresh_workspace_bookmarks()
+        refresh_sidebar_tabs()
 
     form.FormClosing += _on_closing
     form.Shown += _on_shown
