@@ -21,10 +21,22 @@ DEFAULT_BOOKMARKS: List[Dict[str, str]] = [
 ]
 
 DEFAULT_ALWAYS_LIVE: List[str] = [
+    "google.com",
+    "www.google.com",
+    "www.google.fr",
+    "gemini.google.com",
     "accounts.google.com",
     "mail.google.com",
     "docs.google.com",
     "drive.google.com",
+    "threejs.org",
+    "shadertoy.com",
+    "codepen.io",
+    "figma.com",
+    "chatgpt.com",
+    "claude.ai",
+    "discord.com",
+    "x.com",
 ]
 
 

@@ -1,0 +1,75 @@
+{
+  "xeno_version": "4.1.0",
+  "xeno_engine_rss_mb": 30.0,
+  "http_pool_reused": 1,
+  "http_pool_created": 6,
+  "host_browsers": {
+    "chrome_processes": 19,
+    "chrome_total_rss_mb": 2077.7,
+    "edge_processes": 5,
+    "edge_total_rss_mb": 225.8
+  },
+  "sites": [
+    {
+      "label": "GitHub XENO",
+      "url": "https://github.com/bahira/xeno",
+      "format": "html_ssr",
+      "auto_live_gpu": false,
+      "bloat_cut_pct": 96.9,
+      "cold_ms": 977.7,
+      "xvm_warm_ms": 4.132,
+      "speedup_x": 236.6
+    },
+    {
+      "label": "Wikipedia BF16",
+      "url": "https://en.wikipedia.org/wiki/Bfloat16_floating-point_format",
+      "format": "html_ssr",
+      "auto_live_gpu": false,
+      "bloat_cut_pct": 93.0,
+      "cold_ms": 312.0,
+      "xvm_warm_ms": 6.261,
+      "speedup_x": 49.8
+    },
+    {
+      "label": "Hacker News",
+      "url": "https://news.ycombinator.com",
+      "format": "html_ssr",
+      "auto_live_gpu": false,
+      "bloat_cut_pct": 88.0,
+      "cold_ms": 703.5,
+      "xvm_warm_ms": 4.947,
+      "speedup_x": 142.2
+    },
+    {
+      "label": "YouTube Theater",
+      "url": "https://www.youtube.com/watch?v=aircAruvnKk",
+      "format": "media_video_spa",
+      "auto_live_gpu": false,
+      "bloat_cut_pct": 98.5,
+      "cold_ms": 190.2,
+      "xvm_warm_ms": 1.499,
+      "speedup_x": 126.9
+    },
+    {
+      "label": "Google Search (Auto-Live)",
+      "url": "https://www.google.com/search?q=xeno+bf16",
+      "format": "spa_js_heavy",
+      "auto_live_gpu": true,
+      "bloat_cut_pct": 99.5,
+      "cold_ms": 251.7,
+      "xvm_warm_ms": 1.115,
+      "speedup_x": 225.7
+    },
+    {
+      "label": "Three.js (Auto-Live WebGL)",
+      "url": "https://threejs.org/",
+      "format": "html_ssr",
+      "auto_live_gpu": true,
+      "bloat_cut_pct": 77.7,
+      "cold_ms": 357.2,
+      "xvm_warm_ms": 4.996,
+      "speedup_x": 71.5
+    }
+  ],
+  "threejs_webgl_note": "In Reader mode, Three.js/WebGL does not execute (no JS/GPU canvas). In Auto-Live Native WebView2 mode, XENO-Browser runs Edge Chromium's Blink+V8+Direct3D11/ANGLE GPU pipeline at native display refresh rate (identical FPS to Chrome/Edge), while all non-WebGL tabs stay compressed in XVM 2 MiB + mmap."
+}

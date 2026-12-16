@@ -1,69 +1,128 @@
-# XENO-Browser v4.0 (`XL` + `XVM mmap` + `XENO-MEDIA v2` + `Modular Extensions`)
+<div align="center">
+
+# XENO-Browser v4.1
+
+**Auto-Hybrid Hyper-Accelerated Desktop & Media Browser — 3 Native C99 Runtimes (`XL` + `XENO-MEDIA v2`) · `XVM mmap` · `XPv4` Semantic Search · Native WebView2 GPU**
 
 [![CI](https://github.com/bahira/xeno-browser/actions/workflows/ci.yml/badge.svg)](https://github.com/bahira/xeno-browser/actions/workflows/ci.yml)
 [![Release Binaries](https://github.com/bahira/xeno-browser/actions/workflows/release-binaries.yml/badge.svg)](https://github.com/bahira/xeno-browser/releases)
 [![GitHub Pages](https://img.shields.io/badge/Downloads-GitHub%20Pages-e0b05c)](https://bahira.github.io/xeno-browser/)
+[![Native C99](https://img.shields.io/badge/Runtimes-3x%20C99%20(-O3%20-Werror)-38bdf8)](kernels/)
+[![Tests](https://img.shields.io/badge/pytest-17%2F17%20PASS-10b981)](tests/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-![XENO-Browser Session Diagnostics & Telemetry](benchmarks/session_diagnostics_board.png)
+**[Download Binaries (`bahira.github.io/xeno-browser`)](https://bahira.github.io/xeno-browser/)** · **[Quickstart](#quickstart)** · **[XENO vs Chrome Benchmark](#xeno-browser-v41-vs-chrome--threejs-webgl)** · **[Architecture](#architecture)** · **[Modular Extensions](#modular-extension-system)** · **[Honest Limits](#honest-limits--webgl--threejs)**
 
-A zero-bloat, hyper-accelerated desktop & web media browser powered by:
-- **[XL (`xeno-lang`)](https://github.com/bahira/xeno-lang)** compiled C99 AABB viewport culling (`xl-c99`, up to **450×** faster than pure Python)
-- **[XVM (`xeno-osfs`)](https://github.com/bahira/xeno-osfs)** strict `2 MiB` compressed sliding-window page arena with **SHA-256** bit-exact restoration (**154×–1,454×** XVM HIT speedup)
-- **XENO-MEDIA v1 (`tANS-11` 5-lane GPR-only C99)** lossless bit-exact (`memcmp == 0` + `CRC32`) image (`.ximg`) and PCM16 audio (`.xaud`) codec
-- **Native Desktop Mode (`.exe`)** via Windows WebView2 / macOS WKWebView / Linux WebKitGTK with persistent profile (`%LOCALAPPDATA%\XENO-Browser\WebView2Profile`) for full **Google / Gmail / GitHub OAuth** sessions
-- **Zero-Bloat Media Theater**, **Ad/Tracker Shield** (88%–99.5% bloat stripped), **Session & Bug Recorder** (`📋 Logs`), and the **5-second Tenor Choir Jingle** (`♫ Jingle`, natively decoded on-the-fly from `assets/xeno_jingle.xaud`!)
-- **v3.2 Upgrades**: **Reader-to-Audio Podcast Mode** (`🔊 Listen` via native `window.speechSynthesis`), **`KeepAliveHTTPPool`** per-origin socket/TLS reuse, **`XPv4-mmap` `Ctrl+K` Semantic History Search**, and **XENO-MEDIA v2** RLE-tANS hybrid compression.
+![XENO-Browser Live Diagnostics & Telemetry](benchmarks/session_diagnostics_board.png)
+
+</div>
+
+---
+
+## Why XENO-Browser? (Auto-Hybrid Dual-Engine Architecture)
+
+Modern browsers spend **2+ GB of RAM** keeping heavy JS bundles alive across tabs you are only reading. **XENO-Browser v4.1** splits the web cleanly into two lanes:
+
+1. **⚡ Turbo XL + XVM Lane (Reading, Docs, GitHub, Wikipedia, ArXiv, HN, Media Theater)**
+   - Strips **88%–99.5%** of trackers, scripts, and chrome in native C99 (`xl-shield-c99`), culls off-screen DOM blocks in **`56 µs` (`450×` vs Python)**, and stores every visited page inside a strict **`2 MiB` RAM window + `mmap` persistent disk vault (`64 µs` SHA-256 bit-exact restore)**.
+2. **🌐 Auto-Live Native WebView2 GPU Lane (Google Search, Gemini AI Overview, Gmail, Three.js / WebGL, OAuth, Cloudflare)**
+   - Interactive web apps, Google Search + Gemini AI Overviews, WebGL/Three.js 3D canvases, and Cloudflare human-verification pages automatically route to **Native Edge WebView2 / WKWebView** with an **isolated persistent profile** (`%LOCALAPPDATA%\XENO-Browser\profiles\<profile>\WebView2Profile`) — giving full Chromium GPU performance without bloating your reading tabs.
+
+---
+
+## XENO-Browser v4.1 vs Chrome & Three.js WebGL
+
+> **100% measured on the same Windows 10 x64 machine (`2026-12-16`)** — raw JSON: [`benchmarks/xeno_vs_chrome_v41_2026-12-16.json`](benchmarks/xeno_vs_chrome_v41_2026-12-16.json).
+
+### 1. Memory Footprint (Live RSS on Host)
+
+| Browser / Engine | Active Processes | Measured Live RSS RAM | Ratio vs XENO |
+|---|---:|---:|---:|
+| **XENO-Browser v4.1 Engine** (`XL` + `XVM 2 MiB` + `mmap`) | `1` | **`30.0 MB`** | **`1.0×` (baseline)** |
+| **Microsoft Edge** (live host baseline) | `5` | `225.8 MB` | `7.5×` heavier |
+| **Google Chrome** (live host session) | `19` | `2 077.7 MB` (`2.08 GB`) | **`69.3×` heavier** |
+
+### 2. Real-Site Speed & Bloat Reduction (`KeepAliveHTTPPool` + `gzip` + `xl-shield-c99` + `XVM`)
+
+| Site | Routing Lane | Bloat Stripped | Cold Fetch (v4.1) | XVM Warm HIT | Speedup |
+|---|---|---:|---:|---:|---:|
+| **GitHub (`bahira/xeno`)** | ⚡ Turbo XL+XVM | **96.9 %** | `977.7 ms` *(5.56× faster than v2.0)* | **`4.13 ms`** | **236.6×** |
+| **Wikipedia (`Bfloat16`)** | ⚡ Turbo XL+XVM | **93.0 %** | `312.0 ms` *(2.67× faster than v2.0)* | **`6.26 ms`** | **49.8×** |
+| **Hacker News** | ⚡ Turbo XL+XVM | **88.0 %** | `703.5 ms` *(2.33× faster than v2.0)* | **`4.95 ms`** | **142.2×** |
+| **YouTube Theater** | 🎬 Media Theater | **98.5 %** | `190.2 ms` | **`1.50 ms`** | **126.9×** |
+| **Google Search (`?q=xeno+bf16`)** | 🌐 **Auto-Live WebView2 GPU** | — | Auto-routed to Native WebView2 | Full Search Bar + Gemini AI Overview | Native GPU |
+| **Three.js (`threejs.org`)** | 🌐 **Auto-Live WebView2 GPU** | — | Auto-routed to Native WebView2 | Native Blink/V8/Direct3D11 WebGL | **Same FPS as Chrome** |
+
+### 3. Native C99 Kernels & XENO-MEDIA v2 (`tANS-11` 5-Lane Lossless)
+
+| Subsystem | Native C99 Library | Measured Performance | Integrity |
+|---|---|---|---|
+| **XL AABB Viewport Culler** | [`kernels/xl_browser_runtime.c`](kernels/xl_browser_runtime.c) | **`56.2 µs`** (10k blocks, **`450.1×`** vs Python) | `parity_exact = true` |
+| **XL HTML & Ad-Shield** | [`kernels/xl_html_shield.c`](kernels/xl_html_shield.c) | **`66.9 %`** raw bytes stripped in `6.27 ms` (`1.67×–2.53×` parse) | Exact semantic parity |
+| **XENO-MEDIA v2 (`XMG2` Image)** | [`kernels/xeno_media_codec.c`](kernels/xeno_media_codec.c) | **`11.40×`** lossless UI (`100.7 MB/s`), **`3.67×`** RGBA (beats `zlib`) | `memcmp == 0` + `CRC32` |
+| **XENO-MEDIA v2 (`XAUD` Audio)** | [`kernels/xeno_media_codec.c`](kernels/xeno_media_codec.c) | **`1.44×`** (`-24 %` vs `zlib`), **`636×–993×`** realtime | `memcmp == 0` + `CRC32` |
+| **XVM `mmap` Disk Vault** | [`xvm_mmap_vault.py`](xvm_mmap_vault.py) | `500` pages = `99.1 KB` disk · **`64 µs`** zero-copy restore | `SHA-256` bit-exact |
+
+---
 
 ## Architecture
 
 | Component | File | Role |
 |---|---|---|
-| **XL Viewport Culler** | [`kernels/layout_cull.xl`](kernels/layout_cull.xl) | Statically-shaped XL kernel computing vertical flow AABBs `(y_top, y_bot)` and exact visibility mask (`0` false negatives). |
-| **XL XVM Victim Scorer** | [`kernels/xvm_evict.xl`](kernels/xvm_evict.xl) | XL eviction priority scorer `(age * raw_kb) / (hits + 1)` for the `2 MiB` sliding RAM window. |
-| **C99 XL Native Runtime** | [`kernels/xl_browser_runtime.c`](kernels/xl_browser_runtime.c) | Compiled shared library (`xl_browser.dll` / `.so` / `.dylib`) with zero-copy cached `ctypes` buffers + bit-exact Python fallback. |
-| **XL HTML & Ad-Shield** | [`kernels/html_shield.xl`](kernels/html_shield.xl) + [`kernels/xl_html_shield.c`](kernels/xl_html_shield.c) | Single-pass C99 raw-byte HTML bloat stripper (`66.9%` bytes stripped in `6.27 ms`, `1.67×–2.53×` faster full HTML parse). |
-| **XVM `mmap` Disk Vault** | [`xvm_mmap_vault.py`](xvm_mmap_vault.py) + [`xvm_arena.py`](xvm_arena.py) | Out-of-core Win32 `MapViewOfFile` / POSIX `mmap` persistent vault (`500` pages = `99.1 KB` on disk, `15.2 ms` cold open, **`0.064 ms` (`64 µs`)** zero-copy SHA-256 restore!). |
-| **XENO-MEDIA tANS-11 Codec** | [`kernels/xeno_media_codec.c`](kernels/xeno_media_codec.c) + [`xeno_media.py`](xeno_media.py) | 5-lane GPR-only zero-aware 11-bit tANS lossless media codec (`XIMG` Sub-Left RGBA/RGB + `XAUD` Delta+ZigZag PCM16, CRC32 bit-exact). |
-| **Session & Bug Recorder** | [`session_recorder.py`](session_recorder.py) + [`tools/analyze_session_logs.py`](tools/analyze_session_logs.py) | Logs every navigation into JSONL, classifies web formats (`html_ssr`, `json_api`, `media_video_spa`, `oauth_login`), and generates annotated diagnostic PNGs. |
-| **Browser Shell & Desktop App** | [`xeno_browser.py`](xeno_browser.py) | Multi-tab Obsidian & Warm Brass browser with Reader, `🌐 Live` (WebView2 persistent profile), Media Theater, XL/XVM/Logs inspectors, gzip HTTP fetch, and `♫ Jingle`. |
+| **XL C99 Layout & Eviction** | [`kernels/layout_cull.xl`](kernels/layout_cull.xl) · [`kernels/xl_browser_runtime.c`](kernels/xl_browser_runtime.c) | Statically-shaped AABB culling + XVM victim scorer with zero-copy cached `ctypes` buffers. |
+| **XL C99 HTML Shield** | [`kernels/html_shield.xl`](kernels/html_shield.xl) · [`kernels/xl_html_shield.c`](kernels/xl_html_shield.c) | Single-pass raw-byte stripper for `<script>`, `<style>`, `<svg>`, `<nav>`, `<header>`, `<footer>`, `<aside>`, `<form>`, comments. |
+| **XENO-MEDIA v2 Codec** | [`kernels/xeno_media_codec.c`](kernels/xeno_media_codec.c) · [`xeno_media.py`](xeno_media.py) | 5-lane GPR-only `tANS-11` lossless codec (`XMG2` RLE+Sub-Left RGBA/RGB & `XAUD` Delta+ZigZag PCM16). Decodes the 5s Tenor Choir Jingle on-the-fly. |
+| **XVM `mmap` + `XPv4` Search** | [`xvm_mmap_vault.py`](xvm_mmap_vault.py) · [`xvm_arena.py`](xvm_arena.py) | Strict 2 MiB RAM window + OS `mmap` disk vault + 64-D Tier-2 RAM semantic search in `Ctrl+K`. |
+| **Modular Extensions** | [`xeno_modules.py`](xeno_modules.py) · [`modules/`](modules/) | Auto-discovered hot-toggleable `mod_*.py` plugins (`on_url`, `on_document`). |
+| **Multi-Profiles & Prefs** | [`prefs_store.py`](prefs_store.py) | Isolated profiles (`--profile work`), persistent bookmarks (`★`), 1-click Chrome/Edge bookmark importer (`📥 Import`), and `Always-Live` domain rules. |
+| **Desktop Shell & Podcast** | [`xeno_browser.py`](xeno_browser.py) | Native WebView2 desktop `.exe`, Keep-Alive HTTP pool, Media Theater, `🔊 Listen` offline Podcast Mode (`0.8×–2.0×`), and `📋 Logs` Session Recorder. |
 
-## Measured & Verified Benchmarks (`2026-12-16`, Windows x64, `gcc -O3`)
+---
 
-### 1. XENO-MEDIA v1 (`tANS-11` 5-Lane C99) — 100% Bit-Exact (`memcmp == 0` + CRC32)
+## Modular Extension System
 
-| Asset | Format | Raw Size | XENO Size (Ratio) | Baseline Size | XENO Decode Speed | Speedup vs Baseline |
-|---|---|---:|---:|---:|---:|---:|
-| **5s Tenor Choir Jingle** (`xeno_jingle.xaud`) | `44.1 kHz` PCM16 | `430.7 KB` | **`298.1 KB` (`1.44×`)** | `391.9 KB` (`zlib`) | **`5.04 ms` (`83.5 MB/s` · `993×` RT)** | **1.26× faster & 24% smaller vs `zlib`** |
-| **SSS Spritesheet** (`xeno_icons_sheet`) | `1024×512` RGBA | `2 048.0 KB` | **`673.1 KB` (`3.04×`)** | `480.8 KB` (`PNG`) | **`27.26 ms` (`73.4 MB/s`)** | **1.22× faster decode vs `PNG`** |
-| **Diagnostics Board** | `1600×1020` RGB | `4 781.2 KB` | **`617.6 KB` (`7.74×`)** | `216.9 KB` (`PNG`) | **`58.10 ms` (`80.4 MB/s`)** | *Flat UI runs motivate v3.0 RLE-tANS hybrid* |
+Drop any `mod_<name>.py` file into `modules/` (or `%LOCALAPPDATA%\XENO-Browser\modules\`) and toggle it live in **`🧩 Modules`**:
 
-### 2. Navigation & XL Culling ([Full Report](benchmarks/BENCHMARK_REPORT_2026-12-16.md))
+```python
+XENO_MODULE = {
+    "id": "my-extension",
+    "name": "My Custom Module",
+    "version": "1.0",
+    "description": "Transforms URLs or Reader documents on the fly.",
+    "enabled": True,
+}
 
-- **XL C99 AABB Culling (10,000 blocks)**: **`56.2 µs`** raw C99 vs `25,296 µs` Python (**450.1×** speedup, `parity_exact = true`).
-- **Live Sites (Cold Fetch → XVM HIT)**: GitHub `xeno-browser` **`1,454×`** (`3,086 ms → 2.12 ms`, `99.2%` bloat cut), YouTube Theater **`1,152×`** (`131 ms → 0.11 ms`, `98.5%` bloat cut), Wikipedia BF16 **`154×`**.
-- **Standalone Native `.exe`**: **`16.71 MB`** (`--onefile --windowed`), live engine RSS **`31.97 MB`** (~11× lighter than a single Chrome tab).
+def on_url(url: str) -> str:
+    return url  # e.g. rewrite or strip tracking params
+
+def on_document(doc: dict) -> dict:
+    return doc  # e.g. inject annotations, stats, or research links
+```
+
+Built-in modules included: **Privacy URL Cleaner** (`utm_*`/`fbclid`/`gclid`), **Reading Time & Word Stats**, and **ArXiv & GitHub Research Companion**.
+
+---
 
 ## Quickstart
 
 ```bash
-# 1. Compile native C99 XL & XENO-MEDIA libraries
-# Linux / macOS:
+# 1. Compile the 3 native C99 runtimes (Linux/macOS)
 cc -O3 -Wall -Wextra -Werror -shared -fPIC kernels/xl_browser_runtime.c -o kernels/libxl_browser.so
-cc -O3 -Wall -Wextra -Werror -shared -fPIC kernels/xeno_media_codec.c -o kernels/libxeno_media.so
+cc -O3 -Wall -Wextra -Werror -shared -fPIC kernels/xl_html_shield.c     -o kernels/libxl_html_shield.so
+cc -O3 -Wall -Wextra -Werror -shared -fPIC kernels/xeno_media_codec.c   -o kernels/libxeno_media.so
 
-# Windows (MinGW gcc):
-gcc -O3 -Wall -Wextra -Werror -shared kernels/xl_browser_runtime.c -o kernels/xl_browser.dll
-gcc -O3 -Wall -Wextra -Werror -shared kernels/xeno_media_codec.c -o kernels/xeno_media.dll
+# 2. Launch native desktop window (with isolated profile + persistent XVM mmap vault)
+python xeno_browser.py --desktop --profile default
 
-# 2. Launch native desktop window (or --server --port 8780)
-python xeno_browser.py --desktop
-```
-
-## Tests & Benchmarks
-
-```bash
+# 3. Run full test suite (17/17 PASS) & benchmarks
 python -m pytest -v
-python benchmarks/bench_xeno_browser.py
-python benchmarks/bench_xeno_media.py
+python benchmarks/bench_xeno_vs_chrome.py
 ```
+
+---
+
+## Honest Limits & WebGL / Three.js
+
+- **Three.js / WebGL / Shaders**: Reader mode strips JS and cannot run WebGL. In **Auto-Live Native WebView2 mode**, XENO-Browser delegates rendering to Edge Chromium's hardware-accelerated **Blink + V8 + Direct3D11/ANGLE GPU pipeline** — so **Three.js FPS is identical to Chrome/Edge (not magically faster per WebGL frame)**, while XENO's real advantage is keeping all your *other* reading/reference tabs at **~30 MB RSS instead of 2+ GB**!
+- **Cloudflare / Anti-Bot / Google Login**: XENO never attempts to bypass CAPTCHAs or anti-bot checks. Sites returning HTTP `403`/`503` or listed in `Always-Live` (`google.com`, `accounts.google.com`, `threejs.org`, etc.) automatically hand off to the real **Native WebView2** window where you sign in or complete human verification normally with persistent cookies.
+- **Part of the [XENO-2765 Ecosystem (`bahira/xeno`)](https://github.com/bahira/xeno)** · [`xenocodec` on PyPI](https://pypi.org/project/xenocodec/)

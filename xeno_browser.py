@@ -280,6 +280,8 @@ def normalize_input_url(raw: str) -> str:
         return "https://github.com/bahira/xeno"
     # Power-user !bang shortcuts
     low = s.lower()
+    if low.startswith("!g "):
+        return "https://www.google.com/search?q=" + urllib.parse.quote_plus(s[3:].strip())
     if low.startswith("!gh "):
         return "https://github.com/search?q=" + urllib.parse.quote_plus(s[4:].strip())
     if low.startswith("!w "):
@@ -619,6 +621,7 @@ class XenoBrowserEngine:
         )
         if doc.get("human_verification_required") or self.prefs.is_always_live(doc["url"]):
             diag["requires_live_webview"] = True
+            diag["auto_live"] = self.prefs.is_always_live(doc["url"])
         if doc.get("human_verification_required"):
             diag["format"] = "human_verification"
         self.recorder.record({
@@ -1199,7 +1202,15 @@ BROWSER_HTML = r"""<!DOCTYPE html>
       urlInput.value = d.url;
       updateTelemetry(d);
       renderTabs();
-      renderPage();
+      if (d.diagnostics && (d.diagnostics.auto_live || d.diagnostics.format === "human_verification")) {
+        setMode("live");
+        if (window.pywebview && window.pywebview.api && window.pywebview.api.open_live_window) {
+          openNativeLive(d.url, d.title || d.url);
+        }
+      } else {
+        renderPage();
+      }
+      syncPrefButtons();
       viewport.scrollTop = 0;
     } catch (err) {
       pageSheet.innerHTML = `<h1 class="page-h1">Fetch Failed</h1><pre class="page-pre">${esc(err)}</pre>`;
@@ -1737,7 +1748,7 @@ class BrowserHandler(BaseHTTPRequestHandler):
                 "application/json",
                 json.dumps({
                     "status": "ok",
-                    "version": "4.0",
+                    "version": "4.1",
                     "profile": engine.profile,
                     "modules_loaded": len(engine.modules.list_modules()),
                     "xeno_media": media_backend,
