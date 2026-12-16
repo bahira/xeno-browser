@@ -197,3 +197,20 @@ def test_reader_to_audio_podcast_ui_served():
     finally:
         srv.shutdown(); srv.server_close()
         engine.close()
+
+
+def test_prefs_bookmarks_and_always_live_persistence(tmp_path):
+    from prefs_store import PrefsStore
+
+    p = str(tmp_path / "prefs.json")
+    s1 = PrefsStore(p)
+    assert s1.is_always_live("https://accounts.google.com/v3/signin") is True
+    r1 = s1.toggle_bookmark("https://arxiv.org/abs/2501.00001", "ArXiv Paper")
+    assert r1["starred"] is True
+    r2 = s1.toggle_always_live("https://github.com/bahira/xeno")
+    assert r2["enabled"] is True and r2["domain"] == "github.com"
+
+    # Reload from disk -> must persist!
+    s2 = PrefsStore(p)
+    assert any(b["url"] == "https://arxiv.org/abs/2501.00001" for b in s2.get()["bookmarks"])
+    assert s2.is_always_live("https://github.com/bahira/xeno") is True

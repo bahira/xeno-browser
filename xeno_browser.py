@@ -42,6 +42,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from prefs_store import PrefsStore
 from session_recorder import SessionRecorder, classify_site_format
 from xeno_adblock import (
     classify_media_url,
@@ -489,9 +490,12 @@ class XenoBrowserEngine:
         self.total_blocked = 0
         if getattr(sys, "frozen", False):
             logs_root = os.path.join(os.environ.get("LOCALAPPDATA", tempfile.gettempdir()), "XENO-Browser", "sessions")
+            prefs_path = os.path.join(os.environ.get("LOCALAPPDATA", tempfile.gettempdir()), "XENO-Browser", "prefs.json")
         else:
             logs_root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "sessions")
+            prefs_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "prefs.json")
         self.recorder = SessionRecorder(logs_root)
+        self.prefs = PrefsStore(prefs_path)
 
     def prefetch_async(self, raw_url: str) -> bool:
         url = normalize_input_url(raw_url)
@@ -894,6 +898,8 @@ BROWSER_HTML = r"""<!DOCTYPE html>
       <button class="nbtn" id="reloadBtn" title="Reload (bypass XVM)">↻</button>
       <input class="url-input" id="urlInput" placeholder="URL, YouTube link, Google Login, or !yt / !gh / !w / !hn search..." />
       <button class="nbtn" id="goBtn">GO</button>
+      <button class="nbtn" id="starBtn" title="Bookmark / Unbookmark this page (★)">★</button>
+      <button class="nbtn" id="autoLiveBtn" title="Toggle Always-Live Native mode for this domain">⚡ Live-Rule</button>
       <button class="nbtn active" id="modeReader"><span class="x-sprite i-pulse" style="--sz:15px;"></span> Reader</button>
       <button class="nbtn" id="modeLive" title="Full Interactive Web / Google Login (Native WebView2)">🌐 Live</button>
       <button class="nbtn" id="modeMedia"><span class="x-sprite i-prism" style="--sz:15px;"></span> Theater <span id="mediaCount">(0)</span></button>
@@ -902,15 +908,15 @@ BROWSER_HTML = r"""<!DOCTYPE html>
       <button class="nbtn" id="modeLogs" title="Session & Bug Telemetry Logs">📋 Logs</button>
     </div>
     <div class="bookmarks-row">
-      <div class="bm-list">
+      <div class="bm-list" id="bmList">
         <span class="bm" data-url="https://github.com/bahira/xeno">XENO Core</span>
         <span class="bm" data-url="https://github.com/bahira/xeno-browser">xeno-browser</span>
         <span class="bm" data-url="https://news.ycombinator.com">Hacker News</span>
         <span class="bm" data-url="https://en.wikipedia.org/wiki/Bfloat16_floating-point_format">Wiki BF16</span>
         <span class="bm" data-url="https://www.youtube.com/watch?v=aircAruvnKk">YT Theater Demo</span>
-        <span class="bm" data-url="http://127.0.0.1:8765/api/health">Observatory :8765</span>
       </div>
       <div class="tel-strip">
+        <span class="tel-pill green" id="telUpdate" style="display:none;cursor:pointer;">⬆ Update</span>
         <span class="tel-pill rose" id="telShield">SHIELD: 0 blocked</span>
         <span class="tel-pill brass" id="telXl">XL: idle</span>
         <span class="tel-pill" id="telXvm">XVM: 0 / 2048 KB</span>
@@ -1435,6 +1441,68 @@ BROWSER_HTML = r"""<!DOCTYPE html>
     else if (e.key === "Escape") { lightbox.classList.remove("open"); palOverlay.classList.remove("open"); }
   });
 
+  let userPrefs = { bookmarks: [], always_live: [] };
+  async function loadPrefs() {
+    try {
+      const r = await fetch("/api/prefs");
+      userPrefs = await r.json();
+      renderBookmarks();
+      syncPrefButtons();
+    } catch (_) {}
+  }
+  function renderBookmarks() {
+    const bmList = document.getElementById("bmList");
+    if (!bmList || !userPrefs.bookmarks.length) return;
+    bmList.innerHTML = userPrefs.bookmarks.map((b) =>
+      `<span class="bm" data-url="${esc(b.url)}">${esc(b.title)}</span>`
+    ).join("");
+    bmList.querySelectorAll(".bm").forEach((el) => {
+      el.onclick = () => navigate(el.getAttribute("data-url"), true, false);
+    });
+  }
+  function syncPrefButtons() {
+    const t = curTab();
+    const u = (t && t.url) || "";
+    let host = "";
+    try { host = new URL(u).hostname.toLowerCase(); } catch (_) {}
+    const sb = document.getElementById("starBtn");
+    const ab = document.getElementById("autoLiveBtn");
+    if (sb) sb.classList.toggle("active", userPrefs.bookmarks.some((b) => b.url === u));
+    if (ab) ab.classList.toggle("active", host && userPrefs.always_live.includes(host));
+  }
+  document.getElementById("starBtn").onclick = async () => {
+    const t = curTab();
+    if (!t || !t.url) return;
+    const r = await fetch("/api/prefs/bookmark", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: t.url, title: t.title || t.url }),
+    });
+    const d = await r.json();
+    userPrefs.bookmarks = d.bookmarks || userPrefs.bookmarks;
+    renderBookmarks();
+    syncPrefButtons();
+  };
+  document.getElementById("autoLiveBtn").onclick = async () => {
+    const t = curTab();
+    if (!t || !t.url) return;
+    const r = await fetch("/api/prefs/always-live", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: t.url }),
+    });
+    const d = await r.json();
+    userPrefs.always_live = d.always_live || userPrefs.always_live;
+    syncPrefButtons();
+  };
+  fetch("/api/update-check").then((r) => r.json()).then((u) => {
+    const el = document.getElementById("telUpdate");
+    if (el && u.update_available && u.latest_tag) {
+      el.textContent = `⬆ ${u.latest_tag} available`;
+      el.style.display = "inline-block";
+      el.onclick = () => openNativeLive(u.release_url || "https://github.com/bahira/xeno-browser/releases", "XENO-Browser Releases");
+    }
+  }).catch(() => {});
+  loadPrefs();
+
   document.getElementById("palBtn").onclick = openPalette;
   document.getElementById("jingleBtn").onclick = playJingle;
   listenBtn.onclick = toggleListen;
@@ -1539,6 +1607,25 @@ class BrowserHandler(BaseHTTPRequestHandler):
                     self._send(HTTPStatus.OK, "audio/wav", fh.read(), {"Cache-Control": "public, max-age=3600"})
             else:
                 self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"jingle missing"}')
+        elif path == "/api/prefs":
+            self._send(HTTPStatus.OK, "application/json", json.dumps(engine.prefs.get(), ensure_ascii=False).encode("utf-8"))
+        elif path == "/api/update-check":
+            current = "v3.3.0"
+            info: Dict[str, Any] = {"current": current, "latest_tag": current, "update_available": False, "release_url": "https://github.com/bahira/xeno-browser/releases"}
+            try:
+                _, _, raw_u = _HTTP_POOL.get(
+                    "https://api.github.com/repos/bahira/xeno-browser/releases/latest",
+                    headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"},
+                    timeout=3.0,
+                )
+                rel = json.loads(raw_u.decode("utf-8", errors="replace"))
+                tag = str(rel.get("tag_name", current))
+                info["latest_tag"] = tag
+                info["release_url"] = str(rel.get("html_url", info["release_url"]))
+                info["update_available"] = (tag != current and tag.startswith("v"))
+            except Exception:
+                pass
+            self._send(HTTPStatus.OK, "application/json", json.dumps(info).encode("utf-8"))
         elif path == "/api/search":
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             q = (qs.get("q") or [""])[0]
@@ -1569,6 +1656,20 @@ class BrowserHandler(BaseHTTPRequestHandler):
                     "xl_html_shield": "xl-shield-c99" if is_xl_shield_available() else "py-fallback",
                 }).encode("utf-8"),
             )
+        elif path == "/api/prefs/bookmark":
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+                res = engine.prefs.toggle_bookmark(str(payload.get("url", "")), str(payload.get("title", "")))
+                self._send(HTTPStatus.OK, "application/json", json.dumps(res, ensure_ascii=False).encode("utf-8"))
+            except Exception as exc:
+                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+        elif path == "/api/prefs/always-live":
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+                res = engine.prefs.toggle_always_live(str(payload.get("url", "")))
+                self._send(HTTPStatus.OK, "application/json", json.dumps(res, ensure_ascii=False).encode("utf-8"))
+            except Exception as exc:
+                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
         elif path == "/api/open-native":
             try:
                 payload = json.loads(raw.decode("utf-8"))
@@ -1603,6 +1704,20 @@ class BrowserHandler(BaseHTTPRequestHandler):
                 payload = json.loads(raw.decode("utf-8"))
                 queued = engine.prefetch_async(str(payload.get("url", "")))
                 self._send(HTTPStatus.OK, "application/json", json.dumps({"queued": queued}).encode("utf-8"))
+            except Exception as exc:
+                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+        elif path == "/api/prefs/bookmark":
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+                res = engine.prefs.toggle_bookmark(str(payload.get("url", "")), str(payload.get("title", "")))
+                self._send(HTTPStatus.OK, "application/json", json.dumps(res, ensure_ascii=False).encode("utf-8"))
+            except Exception as exc:
+                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+        elif path == "/api/prefs/always-live":
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+                res = engine.prefs.toggle_always_live(str(payload.get("url", "")))
+                self._send(HTTPStatus.OK, "application/json", json.dumps(res, ensure_ascii=False).encode("utf-8"))
             except Exception as exc:
                 self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
         elif path == "/api/open-native":

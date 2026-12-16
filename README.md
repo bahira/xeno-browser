@@ -1,9 +1,11 @@
-# XENO-Browser v3.0 (`XL` + `XVM mmap` + `XENO-MEDIA tANS-11`)
+# XENO-Browser v3.3 (`XL` + `XVM mmap` + `XENO-MEDIA v2 tANS-11`)
 
 [![CI](https://github.com/bahira/xeno-browser/actions/workflows/ci.yml/badge.svg)](https://github.com/bahira/xeno-browser/actions/workflows/ci.yml)
 [![Release Binaries](https://github.com/bahira/xeno-browser/actions/workflows/release-binaries.yml/badge.svg)](https://github.com/bahira/xeno-browser/releases)
 [![GitHub Pages](https://img.shields.io/badge/Downloads-GitHub%20Pages-e0b05c)](https://bahira.github.io/xeno-browser/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+![XENO-Browser Session Diagnostics & Telemetry](benchmarks/session_diagnostics_board.png)
 
 A zero-bloat, hyper-accelerated desktop & web media browser powered by:
 - **[XL (`xeno-lang`)](https://github.com/bahira/xeno-lang)** compiled C99 AABB viewport culling (`xl-c99`, up to **450×** faster than pure Python)
