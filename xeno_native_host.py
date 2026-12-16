@@ -327,7 +327,7 @@ def load_session_tabs(path: str) -> List[str]:
 
 
 def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name: str = "default") -> bool:
-    """Launch the unified multi-workspace native Win32 + WebView2 host (v6.2)."""
+    """Launch the unified multi-workspace native Win32 + WebView2 host on a dedicated .NET STA thread."""
     if sys.platform != "win32":
         return False
     try:
@@ -344,7 +344,30 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
         clr.AddReference("System.Drawing")
         clr.AddReference(core_dll)
         clr.AddReference(wf_dll)
+        import System  # type: ignore
+    except Exception as exc:
+        print(f"[xeno-host v6.3] Native WinForms/WebView2 host unavailable ({exc})", flush=True)
+        return False
 
+    result = [False]
+
+    def _sta_entry() -> None:
+        try:
+            result[0] = _run_unified_win32_host_sta(local_server_url, profile_dir, profile_name)
+        except Exception as exc:
+            print(f"[xeno-host v6.3] STA host crashed: {exc}", flush=True)
+
+    # WebView2 CoreWebView2Environment.CreateAsync REQUIRES an STA COM apartment (prevents RPC_E_CHANGED_MODE).
+    sta = System.Threading.Thread(System.Threading.ThreadStart(_sta_entry))
+    sta.SetApartmentState(System.Threading.ApartmentState.STA)
+    sta.Start()
+    sta.Join()
+    return result[0]
+
+
+def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile_name: str = "default") -> bool:
+    """Runs inside a dedicated .NET STA thread."""
+    try:
         import System  # type: ignore
         from System.Drawing import Color, ContentAlignment, Font, FontStyle, Icon, Size  # type: ignore
         from System.Windows.Forms import (  # type: ignore
@@ -375,7 +398,7 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
         )
         from Microsoft.Web.WebView2.WinForms import WebView2  # type: ignore
     except Exception as exc:
-        print(f"[xeno-host v6.3] Native WinForms/WebView2 host unavailable ({exc})", flush=True)
+        print(f"[xeno-host v6.3] STA import failed ({exc})", flush=True)
         return False
 
     os.makedirs(profile_dir, exist_ok=True)
@@ -607,6 +630,7 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
 
     # --- Runtime State ---
     env_cache: Dict[str, Any] = {}
+    env_waiters: Dict[str, List[Any]] = {}
     workspace_tabs: Dict[str, List[Dict[str, Any]]] = {w["id"]: [] for w in WORKSPACE_DEFS}
     workspace_active: Dict[str, int] = {w["id"]: 0 for w in WORKSPACE_DEFS}
     current_ws = [host_prefs.get("active_workspace", "perso")]
@@ -663,6 +687,8 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
         shield_enabled[0] = not shield_enabled[0]
         _update_shield_btn()
 
+    shield_handlers: List[Any] = []
+
     def _attach_network_shield(core: Any, env: Any) -> None:
         try:
             core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All)
@@ -676,13 +702,15 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
                         args.Response = env.CreateWebResourceResponse(None, 403, "Blocked by XENO Shield", "")
                         shield_blocked[0] += 1
                         if shield_blocked[0] <= 20 or shield_blocked[0] % 5 == 0:
-                            form.BeginInvoke(System.Action(_update_shield_btn))
-                except Exception:
-                    pass
+                            if not form.IsDisposed:
+                                form.BeginInvoke(System.Action(_update_shield_btn))
+                except Exception as exc:
+                    print(f"[xeno-host] shield req error: {exc}", flush=True)
 
+            shield_handlers.append(_on_req)
             core.WebResourceRequested += _on_req
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[xeno-host] attach shield error: {exc}", flush=True)
 
     form.Resize += _resize_url_box
 
@@ -760,20 +788,45 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
         _update_autosleep_label()
 
     def _get_or_create_env(ws_id: str, on_ready: Any) -> None:
+        """Create ONE CoreWebView2Environment per workspace and ALWAYS invoke on_ready on the UI STA thread."""
         if ws_id in env_cache and env_cache[ws_id] is not None:
-            on_ready(env_cache[ws_id])
+            if form.InvokeRequired:
+                form.BeginInvoke(System.Action(lambda: on_ready(env_cache[ws_id])))
+            else:
+                on_ready(env_cache[ws_id])
             return
+
+        if ws_id in env_waiters:
+            env_waiters[ws_id].append(on_ready)
+            return
+
+        env_waiters[ws_id] = [on_ready]
         ws_dir = workspace_profile_dir(profile_dir, ws_id)
         os.makedirs(ws_dir, exist_ok=True)
         env_task = CoreWebView2Environment.CreateAsync(None, ws_dir, None)
 
         def _after_env(t_env: Any) -> None:
             try:
+                if t_env.IsFaulted:
+                    print(f"[xeno-host] CreateAsync faulted for {ws_id}: {t_env.Exception}", flush=True)
+                    env_waiters.pop(ws_id, None)
+                    return
                 env = t_env.Result
                 env_cache[ws_id] = env
-                on_ready(env)
-            except Exception:
-                pass
+
+                def _dispatch_on_ui() -> None:
+                    cbs = env_waiters.pop(ws_id, [])
+                    for cb in cbs:
+                        try:
+                            cb(env)
+                        except Exception as cb_exc:
+                            print(f"[xeno-host] env callback error ({ws_id}): {cb_exc}", flush=True)
+
+                if not form.IsDisposed:
+                    form.BeginInvoke(System.Action(_dispatch_on_ui))
+            except Exception as exc:
+                print(f"[xeno-host] _after_env error ({ws_id}): {exc}", flush=True)
+                env_waiters.pop(ws_id, None)
 
         env_task.ContinueWith(System.Action[System.Threading.Tasks.Task[CoreWebView2Environment]](_after_env))
 
@@ -781,14 +834,28 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
         wv = tab["wv"]
 
         def _with_env(env: Any) -> None:
-            init_task = wv.EnsureCoreWebView2Async(env)
+            # Always runs on WinForms STA UI thread!
+            try:
+                if wv.IsDisposed:
+                    return
+                init_task = wv.EnsureCoreWebView2Async(env)
+            except Exception as exc:
+                print(f"[xeno-host] EnsureCoreWebView2Async error ({initial_url}): {exc}", flush=True)
+                return
 
-            def _after_init(_t: Any) -> None:
+            def _after_init(t_init: Any) -> None:
+                if t_init.IsFaulted:
+                    print(f"[xeno-host] EnsureCoreWebView2Async faulted: {t_init.Exception}", flush=True)
+                    return
+
                 def _ui_ready() -> None:
                     try:
+                        if wv.IsDisposed:
+                            return
                         wv.DefaultBackgroundColor = c_bg
                         core = wv.CoreWebView2
                         if core is None:
+                            print(f"[xeno-host] CoreWebView2 is None for {initial_url}", flush=True)
                             return
                         core.Settings.AreDefaultContextMenusEnabled = True
                         core.Settings.AreDevToolsEnabled = True
@@ -802,8 +869,14 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
                         def _on_start(_s: Any, _e: Any) -> None:
                             load_bar.BackColor = _ws_accent_color(current_ws[0])
 
-                        def _on_done(_s: Any, _e: Any) -> None:
+                        def _on_done(_s: Any, e: Any) -> None:
                             load_bar.BackColor = c_bar
+                            try:
+                                ok = bool(e.IsSuccess)
+                                u_now = str(core.Source or tab["url"])
+                                print(f"[xeno-host] NAV {'OK' if ok else 'ERR'} ({ws_id}): {u_now}", flush=True)
+                            except Exception:
+                                pass
 
                         def _on_nav(_s: Any, _e: Any) -> None:
                             u = str(core.Source or "")
@@ -827,6 +900,8 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
                             except Exception:
                                 pass
 
+                        # Keep strong Python references so GC never collects event handlers
+                        tab["_handlers"] = (_on_start, _on_done, _on_nav, _on_title, _on_new_win)
                         core.NavigationStarting += _on_start
                         core.NavigationCompleted += _on_done
                         core.SourceChanged += _on_nav
@@ -834,10 +909,11 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
                         core.NewWindowRequested += _on_new_win
                         _attach_network_shield(core, env)
                         core.Navigate(initial_url)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        print(f"[xeno-host] _ui_ready error ({initial_url}): {exc}", flush=True)
 
-                form.BeginInvoke(System.Action(_ui_ready))
+                if not form.IsDisposed:
+                    form.BeginInvoke(System.Action(_ui_ready))
 
             init_task.ContinueWith(System.Action[System.Threading.Tasks.Task](_after_init))
 
