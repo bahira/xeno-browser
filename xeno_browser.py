@@ -1885,7 +1885,8 @@ BROWSER_HTML = r"""<!DOCTYPE html>
   });
 
   renderTabs();
-  navigate("https://github.com/bahira/xeno", true, false);
+  const initOpen = new URLSearchParams(window.location.search).get("open");
+  navigate(initOpen || "https://github.com/bahira/xeno", true, false);
 })();
 </script>
 </body>
@@ -1987,6 +1988,24 @@ class BrowserHandler(BaseHTTPRequestHandler):
                     "xl_html_shield": "xl-shield-c99" if is_xl_shield_available() else "py-fallback",
                 }).encode("utf-8"),
             )
+        elif path == "/api/ingest-dom":
+            try:
+                raw_big = raw
+                if length > len(raw):
+                    raw_big = raw + self.rfile.read(min(length - len(raw), 2 * 1024 * 1024))
+                payload = json.loads(raw_big.decode("utf-8", errors="replace"))
+                u = normalize_input_url(str(payload.get("url", "https://live.local")))
+                html_txt = str(payload.get("html", ""))
+                doc = parse_html_document(html_txt, u)
+                if payload.get("title"):
+                    doc["title"] = str(payload["title"])[:160]
+                doc["fetch_ms"] = 0.0
+                doc["content_type"] = "text/html"
+                doc = engine.modules.apply_document_hooks(doc)
+                meta = engine.arena.put(u, doc)
+                self._send(HTTPStatus.OK, "application/json", json.dumps({"ingested": True, "url": u, "blocks": len(doc["blocks"]), "pack_meta": meta}).encode("utf-8"))
+            except Exception as exc:
+                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
         elif path == "/api/update-apply":
             try:
                 res = apply_self_update(current_version=CURRENT_VERSION, relaunch=True)
@@ -2087,6 +2106,24 @@ class BrowserHandler(BaseHTTPRequestHandler):
                 payload = json.loads(raw.decode("utf-8"))
                 queued = engine.prefetch_async(str(payload.get("url", "")))
                 self._send(HTTPStatus.OK, "application/json", json.dumps({"queued": queued}).encode("utf-8"))
+            except Exception as exc:
+                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+        elif path == "/api/ingest-dom":
+            try:
+                raw_big = raw
+                if length > len(raw):
+                    raw_big = raw + self.rfile.read(min(length - len(raw), 2 * 1024 * 1024))
+                payload = json.loads(raw_big.decode("utf-8", errors="replace"))
+                u = normalize_input_url(str(payload.get("url", "https://live.local")))
+                html_txt = str(payload.get("html", ""))
+                doc = parse_html_document(html_txt, u)
+                if payload.get("title"):
+                    doc["title"] = str(payload["title"])[:160]
+                doc["fetch_ms"] = 0.0
+                doc["content_type"] = "text/html"
+                doc = engine.modules.apply_document_hooks(doc)
+                meta = engine.arena.put(u, doc)
+                self._send(HTTPStatus.OK, "application/json", json.dumps({"ingested": True, "url": u, "blocks": len(doc["blocks"]), "pack_meta": meta}).encode("utf-8"))
             except Exception as exc:
                 self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
         elif path == "/api/update-apply":
@@ -2309,19 +2346,29 @@ class _DesktopBridge:
             return _open_persistent_live_window(url)
 
 
-def _run_desktop_window(url: str) -> bool:
+def _run_desktop_window(url: str, profile_name: str = "default") -> bool:
     """
-    Launch XENO-Browser directly in a standalone native dark desktop window.
-    Tier 1: pywebview (Windows WebView2 + DWM Immersive Dark Titlebar / macOS WKWebView / Linux WebKitGTK)
-    Tier 2: Standalone frameless --app= --force-dark-mode window (Edge / Chrome / Brave)
-    Returns True if a blocking desktop window ran to completion.
+    Launch XENO-Browser directly in a standalone unified native dark desktop window.
+    Tier 1 (Windows): Unified Multi-Tab Win32 + Shared CoreWebView2Environment host (xeno_native_host.py)
+                      — shared cookies across ALL tabs (x.com, Google, Gmail, GitHub) + live DOM -> XL+XVM!
+    Tier 2: pywebview single-window WebView2 / WKWebView / WebKitGTK
+    Tier 3: Standalone frameless --app= --force-dark-mode window (Edge / Chrome / Brave)
     """
+    profile = _persistent_profile_dir(os.path.join("profiles", profile_name, "WebView2Profile"))
+    if sys.platform == "win32":
+        try:
+            from xeno_native_host import run_unified_win32_host
+
+            if run_unified_win32_host(url, profile_dir=profile, profile_name=profile_name):
+                return True
+        except Exception as exc:
+            print(f"[xeno-browser v6.0] Unified Win32 host fallback ({exc})", flush=True)
+
     try:
         import webview  # type: ignore
 
-        profile = _persistent_profile_dir("WebView2Profile")
         win = webview.create_window(
-            title="XENO-Browser v4.2 — XL + XVM",
+            title=f"XENO-Browser v6.0 — XL + XVM [{profile_name}]",
             url=url,
             width=1340,
             height=880,
@@ -2337,7 +2384,7 @@ def _run_desktop_window(url: str) -> bool:
         webview.start(private_mode=False, storage_path=profile)
         return True
     except Exception as exc:
-        print(f"[xeno-browser v4.2] Native webview unavailable ({exc}); trying standalone app window...", flush=True)
+        print(f"[xeno-browser v6.0] Native webview unavailable ({exc}); trying standalone app window...", flush=True)
 
     browser_bin = _find_app_mode_browser()
     if browser_bin:
@@ -2408,7 +2455,7 @@ def main() -> int:
         srv_thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.25}, daemon=True)
         srv_thread.start()
         try:
-            launched = _run_desktop_window(url)
+            launched = _run_desktop_window(url, profile_name=prof)
             if not launched:
                 webbrowser.open(url)
                 srv_thread.join()
