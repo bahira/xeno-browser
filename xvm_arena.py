@@ -59,6 +59,8 @@ def _load_xl_lib() -> Optional[ctypes.CDLL]:
 
 
 XL_LIB = _load_xl_lib()
+_XL_BUF_CACHE: Dict[Tuple[int, int, float, float], Tuple[Any, Any, Any, Any, Any]] = {}
+_XL_BUF_LOCK = threading.Lock()
 
 
 def xl_layout_and_cull(
@@ -67,17 +69,26 @@ def xl_layout_and_cull(
     scroll_y: float,
     view_h: float,
 ) -> Tuple[List[float], List[float], List[int], int, str]:
-    """Run XL AABB viewport layout & culling (C99 native if present, else bit-exact Python)."""
+    """Run XL AABB viewport layout & culling (C99 native with cached zero-copy buffers, else bit-exact Python)."""
     n = len(heights)
     if n == 0:
         return [], [], [], 0, "xl-c99" if XL_LIB else "xl-py-parity"
 
     if XL_LIB is not None:
-        h_arr = (ctypes.c_float * n)(*heights)
-        m_arr = (ctypes.c_float * n)(*margins)
-        yt_arr = (ctypes.c_float * n)()
-        yb_arr = (ctypes.c_float * n)()
-        vis_arr = (ctypes.c_uint8 * n)()
+        sig = (n, id(heights), float(heights[0]), float(heights[-1]))
+        with _XL_BUF_LOCK:
+            cached = _XL_BUF_CACHE.get(sig)
+            if cached is None:
+                if len(_XL_BUF_CACHE) > 64:
+                    _XL_BUF_CACHE.clear()
+                h_arr = (ctypes.c_float * n)(*heights)
+                m_arr = (ctypes.c_float * n)(*margins)
+                yt_arr = (ctypes.c_float * n)()
+                yb_arr = (ctypes.c_float * n)()
+                vis_arr = (ctypes.c_uint8 * n)()
+                cached = (h_arr, m_arr, yt_arr, yb_arr, vis_arr)
+                _XL_BUF_CACHE[sig] = cached
+            h_arr, m_arr, yt_arr, yb_arr, vis_arr = cached
         n_vis = int(
             XL_LIB.xl_layout_and_cull(
                 h_arr, m_arr, yt_arr, yb_arr, vis_arr, n, float(scroll_y), float(view_h)

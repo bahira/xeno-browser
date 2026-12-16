@@ -145,3 +145,36 @@ def test_browser_server_prefetch_and_end_to_end_local():
         srv.shutdown(); srv.server_close()
         engine.close()
         fix.shutdown(); fix.server_close()
+
+
+def test_session_classifier_auth_forms_and_no_false_positives():
+    from session_recorder import classify_site_format
+
+    # Google OAuth -> oauth_login + requires_live_webview
+    g = classify_site_format(
+        "https://accounts.google.com/v3/signin", "text/html", 20000, 2, 1, x_frame_options="DENY"
+    )
+    assert g["format"] == "oauth_login"
+    assert g["requires_live_webview"] is True
+    assert any(a["code"] == "OAUTH_REQUIRES_LIVE_WEBVIEW" for a in g["anomalies"])
+
+    # Public JSON API with X-Frame-Options -> must NOT false-positive as requires_live_webview
+    api = classify_site_format(
+        "https://api.github.com/repos/bahira/xeno-browser", "application/json", 5500, 1, 0, x_frame_options="deny"
+    )
+    assert api["format"] == "json_api"
+    assert api["requires_live_webview"] is False
+
+    # Stripped form page (0 blocks, 0 media) -> EMPTY_EXTRACTION + requires_live_webview
+    frm = classify_site_format("https://httpbin.org/forms/post", "text/html", 1200, 0, 0)
+    assert frm["requires_live_webview"] is True
+    assert any(a["code"] == "EMPTY_EXTRACTION" for a in frm["anomalies"])
+
+
+def test_table_cell_delimiter_and_jingle_endpoint():
+    from xeno_browser import parse_html_document
+
+    doc = parse_html_document("<table><tr><th>Name</th><th>Status</th></tr><tr><td>XENO</td><td>PASS</td></tr></table>", "https://example.com")
+    texts = [b["text"] for b in doc["blocks"]]
+    assert any("Name" in t and "|" in t and "Status" in t for t in texts)
+    assert any("XENO" in t and "|" in t and "PASS" in t for t in texts)

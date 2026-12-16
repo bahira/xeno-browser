@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import gzip
 import json
 import os
 import re
@@ -34,6 +35,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+import zlib
 from html.parser import HTMLParser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -334,15 +336,28 @@ def fetch_and_parse(url: str, timeout: float = 10.0) -> Dict[str, Any]:
         headers={
             "User-Agent": USER_AGENT,
             "Accept": "text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.8",
+            "Accept-Encoding": "gzip, deflate",
+            "Connection": "keep-alive",
         },
     )
     ctx = ssl.create_default_context()
     with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
         final_url = resp.geturl()
         ctype = resp.headers.get("Content-Type", "text/html")
+        cenc = (resp.headers.get("Content-Encoding", "") or "").lower()
         xfo = resp.headers.get("X-Frame-Options", "")
         csp = resp.headers.get("Content-Security-Policy", "")
         raw_bytes = resp.read(3 * 1024 * 1024)
+        if "gzip" in cenc:
+            try:
+                raw_bytes = gzip.decompress(raw_bytes)
+            except Exception:
+                pass
+        elif "deflate" in cenc:
+            try:
+                raw_bytes = zlib.decompress(raw_bytes)
+            except Exception:
+                pass
         charset = resp.headers.get_content_charset() or "utf-8"
         text = raw_bytes.decode(charset, errors="replace")
 
