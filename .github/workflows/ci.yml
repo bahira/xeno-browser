@@ -18,7 +18,7 @@ jobs:
       - name: Run pytest (with native xl-c99 backend)
         run: |
           pip install -q pytest
-          pytest -v
+          python -m pytest -v
 
   test-windows:
     runs-on: windows-latest
@@ -30,4 +30,4 @@ jobs:
       - name: Run pytest (Python parity backend)
         run: |
           pip install -q pytest
-          pytest -v
+          python -m pytest -v

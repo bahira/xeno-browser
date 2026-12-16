@@ -1,7 +1,11 @@
 import json
+import os
+import sys
 import threading
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from xeno_browser import BrowserServer, XenoBrowserEngine, parse_html_document
 from xvm_arena import XVMPageArena, xl_layout_and_cull
