@@ -60,3 +60,17 @@ def test_live_logged_in_dom_ingestion_into_xvm_and_semantic_search():
         srv.shutdown()
         srv.server_close()
         eng.close()
+
+
+def test_session_tabs_save_and_restore(tmp_path):
+    from xeno_native_host import load_session_tabs, save_session_tabs
+
+    sf = str(tmp_path / "session_tabs.json")
+    save_session_tabs(
+        sf,
+        ["http://127.0.0.1:8780/", "https://x.com/home", "https://www.google.com/", "https://threejs.org/"],
+        active_idx=1,
+        local_prefix="http://127.0.0.1:8780",
+    )
+    restored = load_session_tabs(sf)
+    assert restored == ["https://x.com/home", "https://www.google.com/", "https://threejs.org/"]

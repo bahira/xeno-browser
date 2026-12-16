@@ -21,7 +21,7 @@ import urllib.request
 from typing import Any, Dict, Optional, Tuple
 
 REPO = "bahira/xeno-browser"
-CURRENT_VERSION = "v6.0.0"
+CURRENT_VERSION = "v6.1.0"
 USER_AGENT = f"XENO-Browser/{CURRENT_VERSION} (+https://github.com/{REPO})"
 
 
