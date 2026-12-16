@@ -114,6 +114,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          if [[ "$TAG" != v* ]]; then TAG="v2.0.0"; fi
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "XENO-Browser $TAG (Standalone XL+XVM Binaries)" --notes "Standalone single-file binaries embedding the compiled C99 XL runtime, XVM 2 MiB compressed arena, Ad/Tracker Shield, Hover Prefetcher, and Zero-Bloat Media Theater."
-          gh release upload "$TAG" release-assets/* --clobber
+          if [[ "$TAG" != v* ]]; then TAG="v3.0.1"; fi
+          gh release view "$TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1 || gh release create "$TAG" -R "${GITHUB_REPOSITORY}" --title "XENO-Browser $TAG (Standalone XL + XVM mmap + XENO-MEDIA Binaries)" --notes "Standalone single-file binaries embedding the compiled C99 XL runtime, XL HTML/Ad-Shield scanner, XENO-MEDIA tANS-11 lossless codec, XVM 2 MiB + mmap persistent vault, Native WebView2 desktop window, and 5s Tenor Choir Jingle."
+          gh release upload "$TAG" release-assets/* -R "${GITHUB_REPOSITORY}" --clobber
