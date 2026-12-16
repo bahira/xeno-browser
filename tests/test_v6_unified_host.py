@@ -229,3 +229,12 @@ def test_v65_hidpi_vector_icons_and_favicon_store(tmp_path):
         # Verify cached PNG hit from disk
         png_cyan = render_vector_icon_png("xeno_logo", size=20, color=COLOR_CYAN)
         assert png_cyan is not None and len(png_cyan) > 80
+
+
+def test_v651_zero_ipc_wildcard_regression_guard():
+    from xeno_native_host import WEBVIEW2_AD_FILTER_PATTERNS
+
+    assert "*" not in WEBVIEW2_AD_FILTER_PATTERNS
+    assert "*://*/*" not in WEBVIEW2_AD_FILTER_PATTERNS
+    assert any("doubleclick.net" in p for p in WEBVIEW2_AD_FILTER_PATTERNS)
+    assert any("ads-twitter.com" in p for p in WEBVIEW2_AD_FILTER_PATTERNS)

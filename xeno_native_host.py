@@ -248,6 +248,38 @@ WEBVIEW2_GPU_PERF_ARGS = (
     "--enable-accelerated-2d-canvas --enable-smooth-scrolling"
 )
 
+# Targeted WebView2 network filter patterns ONLY for ad/tracker hosts & endpoints.
+# NEVER use wildcard "*" here: wildcard intercepts every clean image/video/GraphQL
+# request across IPC + Python GIL and causes scroll stutter on heavy SPAs like X.com!
+WEBVIEW2_AD_FILTER_PATTERNS: Tuple[str, ...] = (
+    "*://*.doubleclick.net/*",
+    "*://*.googlesyndication.com/*",
+    "*://*.googleadservices.com/*",
+    "*://*.googletagmanager.com/*",
+    "*://*.google-analytics.com/*",
+    "*://*.analytics.google.com/*",
+    "*://*.adservice.google.com/*",
+    "*://*.ads.twitter.com/*",
+    "*://*.ads-twitter.com/*",
+    "*://*.taboola.com/*",
+    "*://*.outbrain.com/*",
+    "*://*.criteo.com/*",
+    "*://*.adnxs.com/*",
+    "*://*.amazon-adsystem.com/*",
+    "*://*.hotjar.com/*",
+    "*://*.scorecardresearch.com/*",
+    "*://*.quantserve.com/*",
+    "*://*.pubmatic.com/*",
+    "*://*.rubiconproject.com/*",
+    "*://*.openx.net/*",
+    "*://*.adsrvr.org/*",
+    "*://*.moatads.com/*",
+    "*://*.ads.tiktok.com/*",
+    "*://*.ads.linkedin.com/*",
+    "*://*/pagead/*",
+    "*://*/api/stats/ads*",
+)
+
 try:
     from xl_html_shield import is_url_blocked_native as _c99_url_is_blocked
 except Exception:
@@ -809,7 +841,10 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
 
     def _attach_network_shield(core: Any, env: Any) -> None:
         try:
-            core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All)
+            # Register ONLY targeted ad/tracker patterns so clean traffic (X.com tweets,
+            # images, HLS videos, GraphQL, Three.js) runs at 100% native C++ speed with ZERO IPC/GIL overhead!
+            for pat in WEBVIEW2_AD_FILTER_PATTERNS:
+                core.AddWebResourceRequestedFilter(pat, CoreWebView2WebResourceContext.All)
 
             def _on_req(_s: Any, args: Any) -> None:
                 if not shield_enabled[0]:
@@ -1086,9 +1121,11 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
                                 _update_lock(u)
 
                         def _on_title(_s: Any, _e: Any) -> None:
-                            tab["title"] = str(core.DocumentTitle or tab["url"])
-                            if current_ws[0] == ws_id:
-                                refresh_sidebar_tabs()
+                            new_t = str(core.DocumentTitle or tab["url"])
+                            if new_t != tab["title"]:
+                                tab["title"] = new_t
+                                if current_ws[0] == ws_id:
+                                    refresh_sidebar_tabs()
 
                         def _on_new_win(_s: Any, e: Any) -> None:
                             try:
