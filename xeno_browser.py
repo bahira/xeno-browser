@@ -51,6 +51,7 @@ from xeno_adblock import (
     is_ui_chrome_image,
 )
 from xeno_modules import ModuleManager
+from xeno_updater import CURRENT_VERSION, apply_self_update, check_latest_release
 from xeno_v5_utils import DownloadManager, decrypt_sync_bundle, encrypt_sync_bundle, extract_pdf_text
 from xl_html_shield import is_native_available as is_xl_shield_available, strip_html_bloat
 from xvm_arena import XVMPageArena, xl_layout_and_cull
@@ -1772,9 +1773,21 @@ BROWSER_HTML = r"""<!DOCTYPE html>
   fetch("/api/update-check").then((r) => r.json()).then((u) => {
     const el = document.getElementById("telUpdate");
     if (el && u.update_available && u.latest_tag) {
-      el.textContent = `⬆ ${u.latest_tag} available`;
+      el.textContent = `⬆ Auto-Update ${u.latest_tag}`;
+      el.title = "Click to download, verify SHA-256, and auto-restart";
       el.style.display = "inline-block";
-      el.onclick = () => openNativeLive(u.release_url || "https://github.com/bahira/xeno-browser/releases", "XENO-Browser Releases");
+      el.onclick = async () => {
+        el.textContent = `⏳ Updating to ${u.latest_tag}...`;
+        try {
+          const r2 = await fetch("/api/update-apply", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+          const d2 = await r2.json();
+          if (d2.updated) {
+            el.textContent = d2.restarting ? "✓ Restarting..." : "✓ Updated (restart app)";
+          } else {
+            el.textContent = `⚠ ${d2.reason || "Update failed"}`;
+          }
+        } catch (_) { el.textContent = "⚠ Update error"; }
+      };
     }
   }).catch(() => {});
   loadPrefs();
@@ -1937,21 +1950,10 @@ class BrowserHandler(BaseHTTPRequestHandler):
         elif path == "/api/prefs":
             self._send(HTTPStatus.OK, "application/json", json.dumps(engine.prefs.get(), ensure_ascii=False).encode("utf-8"))
         elif path == "/api/update-check":
-            current = "v3.3.0"
-            info: Dict[str, Any] = {"current": current, "latest_tag": current, "update_available": False, "release_url": "https://github.com/bahira/xeno-browser/releases"}
             try:
-                _, _, raw_u = _HTTP_POOL.get(
-                    "https://api.github.com/repos/bahira/xeno-browser/releases/latest",
-                    headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"},
-                    timeout=3.0,
-                )
-                rel = json.loads(raw_u.decode("utf-8", errors="replace"))
-                tag = str(rel.get("tag_name", current))
-                info["latest_tag"] = tag
-                info["release_url"] = str(rel.get("html_url", info["release_url"]))
-                info["update_available"] = (tag != current and tag.startswith("v"))
+                info = check_latest_release(current_version=CURRENT_VERSION, timeout=3.0)
             except Exception:
-                pass
+                info = {"current": CURRENT_VERSION, "latest_tag": CURRENT_VERSION, "update_available": False}
             self._send(HTTPStatus.OK, "application/json", json.dumps(info).encode("utf-8"))
         elif path == "/api/search":
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
@@ -1985,6 +1987,14 @@ class BrowserHandler(BaseHTTPRequestHandler):
                     "xl_html_shield": "xl-shield-c99" if is_xl_shield_available() else "py-fallback",
                 }).encode("utf-8"),
             )
+        elif path == "/api/update-apply":
+            try:
+                res = apply_self_update(current_version=CURRENT_VERSION, relaunch=True)
+                self._send(HTTPStatus.OK, "application/json", json.dumps(res, ensure_ascii=False).encode("utf-8"))
+                if res.get("updated") and res.get("restarting"):
+                    threading.Timer(0.6, lambda: os._exit(0)).start()
+            except Exception as exc:
+                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"updated": False, "reason": str(exc)}).encode("utf-8"))
         elif path == "/api/download":
             try:
                 payload = json.loads(raw.decode("utf-8"))
@@ -2079,6 +2089,14 @@ class BrowserHandler(BaseHTTPRequestHandler):
                 self._send(HTTPStatus.OK, "application/json", json.dumps({"queued": queued}).encode("utf-8"))
             except Exception as exc:
                 self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+        elif path == "/api/update-apply":
+            try:
+                res = apply_self_update(current_version=CURRENT_VERSION, relaunch=True)
+                self._send(HTTPStatus.OK, "application/json", json.dumps(res, ensure_ascii=False).encode("utf-8"))
+                if res.get("updated") and res.get("restarting"):
+                    threading.Timer(0.6, lambda: os._exit(0)).start()
+            except Exception as exc:
+                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"updated": False, "reason": str(exc)}).encode("utf-8"))
         elif path == "/api/download":
             try:
                 payload = json.loads(raw.decode("utf-8"))
@@ -2358,8 +2376,13 @@ def main() -> int:
     ap.add_argument("--vault-path", default=None, help="Custom path for XVM mmap vault file")
     ap.add_argument("--profile", default="default", help="Isolated user profile name (default, work, personal, ...)")
     ap.add_argument("--install-shortcut", action="store_true", help="Create a native Windows Desktop shortcut with XENO icon and exit")
+    ap.add_argument("--update", action="store_true", help="Check GitHub Releases, verify SHA-256, and self-update executable")
     args = ap.parse_args()
 
+    if args.update:
+        res = apply_self_update(current_version=CURRENT_VERSION, relaunch=False)
+        print(json.dumps(res, indent=2), flush=True)
+        return 0
     if args.install_shortcut:
         print(f"[xeno-browser] Shortcut created: {_install_windows_shortcut()}", flush=True)
         return 0
