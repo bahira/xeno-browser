@@ -28,6 +28,14 @@ import signal
 import ssl
 import subprocess
 import sys
+if sys.platform == "win32" and "--desktop" in sys.argv:
+    try:
+        import ctypes as _ct_dpi
+        _ct_dpi.windll.user32.SetProcessDpiAwarenessContext.argtypes = [_ct_dpi.c_void_p]
+        _ct_dpi.windll.user32.SetProcessDpiAwarenessContext.restype = _ct_dpi.c_bool
+        _ct_dpi.windll.user32.SetProcessDpiAwarenessContext(_ct_dpi.c_void_p(-4))
+    except Exception:
+        pass
 import tempfile
 import threading
 import time

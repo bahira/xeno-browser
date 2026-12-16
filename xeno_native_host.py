@@ -68,6 +68,34 @@ WORKSPACE_DEFS: List[Dict[str, Any]] = [
 ]
 
 
+def enable_hidpi_awareness() -> str:
+    """Enable Per-Monitor V2 HiDPI awareness on Windows BEFORE any GUI/WebView2 creation.
+    Prevents Windows bitmap upscaling so native chrome text and WebView2 render razor-sharp.
+    """
+    if sys.platform != "win32":
+        return "non-win32"
+    try:
+        user32 = ctypes.windll.user32
+        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
+        user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        user32.SetProcessDpiAwarenessContext.restype = ctypes.c_bool
+        if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            return "per-monitor-v2"
+    except Exception:
+        pass
+    try:
+        shcore = ctypes.windll.shcore
+        if shcore.SetProcessDpiAwareness(2) == 0:
+            return "per-monitor-v1"
+    except Exception:
+        pass
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+        return "system-aware"
+    except Exception:
+        return "unaware"
+
+
 def _apply_dwm_dark_to_hwnd(hwnd: int) -> None:
     if sys.platform != "win32" or not hwnd:
         return
@@ -345,6 +373,8 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
     """Launch the unified multi-workspace native Win32 + WebView2 host on a dedicated .NET STA thread."""
     if sys.platform != "win32":
         return False
+    dpi_mode = enable_hidpi_awareness()
+    print(f"[xeno-host] HiDPI mode = {dpi_mode}", flush=True)
     try:
         import clr  # type: ignore
         import webview  # type: ignore
@@ -387,6 +417,7 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         from System.Drawing import Color, ContentAlignment, Font, FontStyle, Icon, Size  # type: ignore
         from System.Windows.Forms import (  # type: ignore
             Application,
+            AutoScaleMode,
             BorderStyle,
             Button,
             DockStyle,
@@ -435,10 +466,26 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
     f_small = Font("Segoe UI", 8.0, FontStyle.Regular)
     f_mono = Font("Consolas", 10.0, FontStyle.Regular)
 
+    try:
+        Application.EnableVisualStyles()
+        Application.SetCompatibleTextRenderingDefault(False)
+    except Exception:
+        pass
+
     form = Form()
-    form.Text = f"XENO-Browser v6.4 — GPU WebGL · C99 Shield · XPv4 Auto-Index · Arc Workspaces · Split · PiP [{profile_name}]"
-    form.Size = Size(1440, 900)
-    form.MinimumSize = Size(900, 580)
+    form.AutoScaleMode = AutoScaleMode.Dpi
+    dpi_scale = 1.0
+    try:
+        dpi_scale = max(1.0, float(form.DeviceDpi) / 96.0)
+    except Exception:
+        dpi_scale = 1.0
+
+    def px(v: int) -> int:
+        return int(round(v * dpi_scale))
+
+    form.Text = f"XENO-Browser v6.4.2 — Razor-Sharp HiDPI · GPU WebGL · C99 Shield · XPv4 · Arc Workspaces [{profile_name}]"
+    form.Size = Size(px(1440), px(900))
+    form.MinimumSize = Size(px(900), px(580))
     form.BackColor = c_bg
     form.ForeColor = c_text
     form.KeyPreview = True
@@ -462,15 +509,15 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
     ) -> Any:
         b = Button()
         b.Text = text
-        b.Width = width
-        b.Height = height
+        b.Width = px(width)
+        b.Height = px(height)
         b.FlatStyle = FlatStyle.Flat
         b.FlatAppearance.BorderSize = 1
         b.FlatAppearance.BorderColor = Color.FromArgb(52, 46, 36)
         b.BackColor = bg or c_btn
         b.ForeColor = fg or c_text
         b.Font = font or f_ui
-        b.Margin = Padding(2, 2, 2, 2)
+        b.Margin = Padding(px(2), px(2), px(2), px(2))
         if align is not None:
             b.TextAlign = align
         return b
@@ -478,28 +525,28 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
     # --- Top Bar (Nav + Bookmarks + 2px Progress) ---
     top_panel = Panel()
     top_panel.Dock = DockStyle.Top
-    top_panel.Height = 70
+    top_panel.Height = px(72)
     top_panel.BackColor = c_bar
 
     nav_bar = FlowLayoutPanel()
     nav_bar.Dock = DockStyle.Top
-    nav_bar.Height = 38
+    nav_bar.Height = px(38)
     nav_bar.BackColor = c_bar
     nav_bar.FlowDirection = FlowDirection.LeftToRight
     nav_bar.WrapContents = False
-    nav_bar.Padding = Padding(6, 4, 6, 2)
+    nav_bar.Padding = Padding(px(6), px(4), px(6), px(2))
 
     bm_strip = FlowLayoutPanel()
     bm_strip.Dock = DockStyle.Top
-    bm_strip.Height = 30
+    bm_strip.Height = px(32)
     bm_strip.BackColor = c_side
     bm_strip.FlowDirection = FlowDirection.LeftToRight
     bm_strip.WrapContents = False
-    bm_strip.Padding = Padding(8, 2, 8, 2)
+    bm_strip.Padding = Padding(px(8), px(2), px(8), px(2))
 
     load_bar = Panel()
     load_bar.Dock = DockStyle.Top
-    load_bar.Height = 2
+    load_bar.Height = max(2, px(2))
     load_bar.BackColor = c_bar
 
     btn_sidebar = make_btn("☰", 34, fg=c_brass)
@@ -509,20 +556,20 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
 
     lock_lbl = Label()
     lock_lbl.Text = "🔒"
-    lock_lbl.Width = 22
-    lock_lbl.Height = 26
+    lock_lbl.Width = px(24)
+    lock_lbl.Height = px(26)
     lock_lbl.ForeColor = c_emerald
     lock_lbl.Font = f_ui
-    lock_lbl.Margin = Padding(2, 6, 0, 0)
+    lock_lbl.Margin = Padding(px(2), px(6), 0, 0)
 
     url_box = TextBox()
-    url_box.Width = 520
-    url_box.Height = 26
+    url_box.Width = px(520)
+    url_box.Height = px(26)
     url_box.BackColor = c_bg
     url_box.ForeColor = c_text
     url_box.BorderStyle = BorderStyle.FixedSingle
     url_box.Font = f_mono
-    url_box.Margin = Padding(2, 4, 3, 3)
+    url_box.Margin = Padding(px(2), px(4), px(3), px(3))
 
     btn_star = make_btn("★", 30, fg=c_brass)
     btn_go = make_btn("GO", 38, fg=c_brass)
@@ -549,21 +596,21 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
     # --- Collapsible Arc-Style Vertical Sidebar ---
     sidebar_panel = Panel()
     sidebar_panel.Dock = DockStyle.Left
-    sidebar_panel.Width = 228
+    sidebar_panel.Width = px(236)
     sidebar_panel.BackColor = c_side
-    sidebar_panel.Padding = Padding(6, 6, 6, 6)
+    sidebar_panel.Padding = Padding(px(6), px(6), px(6), px(6))
     sidebar_panel.Visible = bool(host_prefs.get("sidebar_visible", True))
 
     ws_bar = FlowLayoutPanel()
     ws_bar.Dock = DockStyle.Top
-    ws_bar.Height = 36
+    ws_bar.Height = px(36)
     ws_bar.BackColor = c_side
     ws_bar.FlowDirection = FlowDirection.LeftToRight
     ws_bar.WrapContents = False
 
     ws_header = Label()
     ws_header.Dock = DockStyle.Top
-    ws_header.Height = 22
+    ws_header.Height = px(22)
     ws_header.ForeColor = c_brass
     ws_header.Font = f_small
     ws_header.Text = "WORKSPACE · PERSO"
@@ -577,7 +624,7 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
 
     sidebar_footer = Panel()
     sidebar_footer.Dock = DockStyle.Bottom
-    sidebar_footer.Height = 68
+    sidebar_footer.Height = px(68)
     sidebar_footer.BackColor = c_side
 
     btn_new_tab_side = make_btn("+ Nouvel onglet  (Ctrl+T)", 210, fg=c_brass, bg=c_btn, height=28)
@@ -687,9 +734,9 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
             lock_lbl.ForeColor = c_muted
 
     def _resize_url_box(_s: Any = None, _e: Any = None) -> None:
-        url_box.Width = max(160, form.ClientSize.Width - 690)
+        url_box.Width = max(px(160), form.ClientSize.Width - px(710))
         if not split_container.Panel2Collapsed:
-            split_url_box.Width = max(140, split_container.Panel2.Width - 96)
+            split_url_box.Width = max(px(140), split_container.Panel2.Width - px(96))
 
     def _update_shield_btn() -> None:
         if shield_enabled[0]:
@@ -1334,7 +1381,7 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
     def toggle_bookmarks_bar() -> None:
         bm_visible[0] = not bm_visible[0]
         bm_strip.Visible = bm_visible[0]
-        top_panel.Height = 70 if bm_visible[0] else 40
+        top_panel.Height = px(72) if bm_visible[0] else px(40)
 
     def cycle_autosleep(_s: Any = None, _e: Any = None) -> None:
         host_prefs["auto_sleep_minutes"] = next_auto_sleep_minutes(int(host_prefs.get("auto_sleep_minutes", 10)))
@@ -1582,6 +1629,5 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
 
     form.FormClosing += _on_closing
     form.Shown += _on_shown
-    Application.EnableVisualStyles()
     Application.Run(form)
     return True
