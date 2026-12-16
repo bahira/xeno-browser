@@ -1,0 +1,17 @@
+// XL (xeno-lang) Kernel: Single-Pass Raw-Byte HTML Bloat & Chrome Shield
+// Strips <script>, <style>, <noscript>, <svg>, <template>, <nav>, <header>,
+// <footer>, <aside>, <form>, and <!-- comments --> at raw byte speed before
+// semantic DOM construction.
+//
+// Lowered to strict C99 (-O3 -Wall -Wextra -Werror) in kernels/xl_html_shield.c
+
+kernel xl_html_shield_strip(
+    html:   const u8[N],
+    n:      i32,
+    out:    mut u8[N],
+    blocked_out: mut i32[1]
+) -> i32 {
+    // O(N) finite-state byte scanner:
+    // skip_depth == 0 -> emit clean semantic bytes to out[]
+    // skip_depth >  0 -> drop bloat bytes in O(1), increment blocked_out
+}

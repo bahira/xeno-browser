@@ -48,6 +48,7 @@ from xeno_adblock import (
     is_blocked_url,
     is_ui_chrome_image,
 )
+from xl_html_shield import is_native_available as is_xl_shield_available, strip_html_bloat
 from xvm_arena import XVMPageArena, xl_layout_and_cull
 
 DEFAULT_PORT = 8780
@@ -247,8 +248,9 @@ class XenoHTMLParser(HTMLParser):
 
 
 def parse_html_document(raw_html: str, url: str) -> Dict[str, Any]:
+    clean_html, shield_blocked, shield_backend = strip_html_bloat(raw_html)
     parser = XenoHTMLParser(url)
-    parser.feed(raw_html)
+    parser.feed(clean_html)
     parser._flush()
     blocks = parser.blocks[:2048]
     title = re.sub(r"\s+", " ", parser.title).strip() or url
@@ -262,7 +264,8 @@ def parse_html_document(raw_html: str, url: str) -> Dict[str, Any]:
         "media": parser.media[:64],
         "link_count": len(parser.all_links),
         "top_links": [l["href"] for l in parser.all_links[:6]],
-        "blocked_count": parser.blocked_count,
+        "blocked_count": shield_blocked + parser.blocked_count,
+        "shield_backend": shield_backend,
         "bloat_stripped_pct": bloat_pct,
         "raw_html_bytes": raw_len,
     }
@@ -393,8 +396,8 @@ def fetch_and_parse(url: str, timeout: float = 10.0) -> Dict[str, Any]:
 # Browser Engine State (XVM Arena + XL Culling + Speculative Prefetcher)
 # ---------------------------------------------------------------------------
 class XenoBrowserEngine:
-    def __init__(self, xvm_budget_bytes: int = 2 * 1024 * 1024) -> None:
-        self.arena = XVMPageArena(budget_bytes=xvm_budget_bytes)
+    def __init__(self, xvm_budget_bytes: int = 2 * 1024 * 1024, vault_path: Optional[str] = None) -> None:
+        self.arena = XVMPageArena(budget_bytes=xvm_budget_bytes, vault_path=vault_path)
         self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="xvm-prefetch")
         self._inflight: Set[str] = set()
         self._pf_lock = threading.Lock()
@@ -534,6 +537,7 @@ class XenoBrowserEngine:
 
     def close(self) -> None:
         self._pool.shutdown(wait=False, cancel_futures=True)
+        self.arena.close()
 
 
 # ---------------------------------------------------------------------------
@@ -1299,7 +1303,16 @@ class BrowserHandler(BaseHTTPRequestHandler):
                     media_backend = "xeno-tans11-5lane"
             except Exception:
                 pass
-            self._send(HTTPStatus.OK, "application/json", json.dumps({"status": "ok", "version": "2.3", "xeno_media": media_backend}).encode("utf-8"))
+            self._send(
+                HTTPStatus.OK,
+                "application/json",
+                json.dumps({
+                    "status": "ok",
+                    "version": "3.0",
+                    "xeno_media": media_backend,
+                    "xl_html_shield": "xl-shield-c99" if is_xl_shield_available() else "py-fallback",
+                }).encode("utf-8"),
+            )
         elif path == "/api/open-native":
             try:
                 payload = json.loads(raw.decode("utf-8"))
@@ -1492,10 +1505,15 @@ def main() -> int:
     mode_grp.add_argument("--desktop", dest="desktop", action="store_true", default=is_frozen, help="Launch as standalone native desktop window (default for .exe)")
     mode_grp.add_argument("--server", dest="desktop", action="store_false", help="Run as local HTTP server only")
     ap.add_argument("--open", dest="open_browser", action="store_true", default=False, help="Open in default web browser (server mode)")
+    ap.add_argument("--persist", dest="persist", action="store_true", default=is_frozen, help="Enable persistent XVM mmap disk vault")
+    ap.add_argument("--vault-path", default=None, help="Custom path for XVM mmap vault file")
     args = ap.parse_args()
 
     bind_port = args.port if args.port is not None else (0 if args.desktop else DEFAULT_PORT)
-    engine = XenoBrowserEngine(xvm_budget_bytes=args.xvm_budget_kb * 1024)
+    vault_path = args.vault_path
+    if not vault_path and (args.persist or args.desktop):
+        vault_path = os.path.join(_persistent_profile_dir("XVMVault"), "xvm_vault.mmap")
+    engine = XenoBrowserEngine(xvm_budget_bytes=args.xvm_budget_kb * 1024, vault_path=vault_path)
     srv = BrowserServer((args.host, bind_port), engine)
     url = f"http://{args.host}:{srv.server_address[1]}/"
     print(f"[xeno-browser v2] Serving on {url} | mode = {'desktop' if args.desktop else 'server'} | XVM window = {args.xvm_budget_kb} KiB | XL = {engine.arena.stats()['engine']}", flush=True)

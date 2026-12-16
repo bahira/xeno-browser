@@ -1,0 +1,23 @@
+{
+  "xl_html_shield": {
+    "source": "https://github.com/bahira/xeno",
+    "raw_html_kb": 457.6,
+    "clean_html_kb": 151.6,
+    "bytes_stripped_pct": 66.9,
+    "c99_blocked_tags_comments": 288,
+    "c99_strip_ms": 6.274,
+    "c99_strip_mbs": 71.2,
+    "full_parse_with_xl_shield_ms": 326.52,
+    "full_parse_pure_python_ms": 254.24,
+    "parse_speedup_x": 0.78
+  },
+  "xvm_mmap_vault": {
+    "persisted_pages": 500,
+    "vault_disk_kb": 99.1,
+    "cold_start_mmap_open_ms": 15.23,
+    "mmap_restore_median_ms": 0.064,
+    "mmap_restore_p95_ms": 0.203,
+    "sha256_verifies": 100,
+    "peak_ram_kib": 546.1
+  }
+}

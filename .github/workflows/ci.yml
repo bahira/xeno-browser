@@ -13,9 +13,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Build native C99 XL & XENO-Media runtimes
+      - name: Build native C99 XL, HTML-Shield & XENO-Media runtimes
         run: |
           cc -O3 -Wall -Wextra -Werror -shared -fPIC kernels/xl_browser_runtime.c -o kernels/libxl_browser.so
+          cc -O3 -Wall -Wextra -Werror -shared -fPIC kernels/xl_html_shield.c -o kernels/libxl_html_shield.so
           cc -O3 -Wall -Wextra -Werror -shared -fPIC kernels/xeno_media_codec.c -o kernels/libxeno_media.so
       - name: Run pytest (with native xl-c99 + xeno-media tANS-11)
         run: |
@@ -29,10 +30,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Build native C99 XL & XENO-Media DLLs (Windows)
+      - name: Build native C99 XL, HTML-Shield & XENO-Media DLLs (Windows)
         shell: pwsh
         run: |
           gcc -O3 -Wall -Wextra -Werror -shared kernels/xl_browser_runtime.c -o kernels/xl_browser.dll
+          gcc -O3 -Wall -Wextra -Werror -shared kernels/xl_html_shield.c -o kernels/xl_html_shield.dll
           gcc -O3 -Wall -Wextra -Werror -shared kernels/xeno_media_codec.c -o kernels/xeno_media.dll
       - name: Run pytest (Windows native C99)
         run: |

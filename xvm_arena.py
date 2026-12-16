@@ -154,7 +154,7 @@ class XVMPageEntry:
 class XVMPageArena:
     """Strict fixed-RAM sliding window backed by compressed bit-exact pages."""
 
-    def __init__(self, budget_bytes: int = 2 * 1024 * 1024) -> None:
+    def __init__(self, budget_bytes: int = 2 * 1024 * 1024, vault_path: Optional[str] = None) -> None:
         self.budget_bytes = max(4096, int(budget_bytes))
         self._lock = threading.Lock()
         self._backing: Dict[str, XVMPageEntry] = {}
@@ -166,6 +166,14 @@ class XVMPageArena:
         self._misses = 0
         self._evictions = 0
         self._verifications = 0
+        self._vault = None
+        if vault_path:
+            from xvm_mmap_vault import XVMMmapVault
+            self._vault = XVMMmapVault(vault_path)
+
+    def close(self) -> None:
+        if self._vault is not None:
+            self._vault.close()
 
     def put(self, url: str, page_obj: Dict[str, Any]) -> Dict[str, Any]:
         raw = json.dumps(page_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -184,17 +192,41 @@ class XVMPageArena:
             )
             self._backing[url] = entry
             self._admit_resident_locked(url, raw)
-            return {
-                "sha256": digest,
-                "raw_bytes": len(raw),
-                "compressed_bytes": len(comp),
-                "ratio_pct": round(100.0 * len(comp) / max(1, len(raw)), 2),
-            }
+        if self._vault is not None:
+            try:
+                self._vault.put_raw(url, comp, len(raw), digest)
+            except Exception:
+                pass
+        return {
+            "sha256": digest,
+            "raw_bytes": len(raw),
+            "compressed_bytes": len(comp),
+            "ratio_pct": round(100.0 * len(comp) / max(1, len(raw)), 2),
+        }
 
     def get(self, url: str) -> Optional[Dict[str, Any]]:
         with self._lock:
             entry = self._backing.get(url)
             if entry is None:
+                if self._vault is not None:
+                    v_hit = self._vault.get(url)
+                    if v_hit is not None:
+                        raw, comp, raw_bytes, digest = v_hit
+                        self._tick += 1
+                        entry = XVMPageEntry(
+                            url=url,
+                            compressed=comp,
+                            raw_bytes=raw_bytes,
+                            sha256=digest,
+                            hits=1,
+                            last_tick=self._tick,
+                            created_at=time.time(),
+                        )
+                        self._backing[url] = entry
+                        self._admit_resident_locked(url, raw)
+                        self._hits += 1
+                        self._verifications += 1
+                        return json.loads(raw.decode("utf-8"))
                 self._misses += 1
                 return None
             self._tick += 1
@@ -248,7 +280,7 @@ class XVMPageArena:
                 }
                 for e in sorted(self._backing.values(), key=lambda x: -x.last_tick)
             ]
-            return {
+            out = {
                 "engine": "xl-c99" if XL_LIB else "xl-py-parity",
                 "budget_bytes": self.budget_bytes,
                 "resident_bytes": self._resident_bytes,
@@ -264,3 +296,6 @@ class XVMPageArena:
                 "sha256_verifications": self._verifications,
                 "pages": pages[:32],
             }
+            if self._vault is not None:
+                out.update(self._vault.stats())
+            return out

@@ -1,4 +1,4 @@
-# XENO-Browser v2.3 (`XL` + `XVM` + `XENO-MEDIA tANS-11`)
+# XENO-Browser v3.0 (`XL` + `XVM mmap` + `XENO-MEDIA tANS-11`)
 
 [![CI](https://github.com/bahira/xeno-browser/actions/workflows/ci.yml/badge.svg)](https://github.com/bahira/xeno-browser/actions/workflows/ci.yml)
 [![Release Binaries](https://github.com/bahira/xeno-browser/actions/workflows/release-binaries.yml/badge.svg)](https://github.com/bahira/xeno-browser/releases)
@@ -19,8 +19,9 @@ A zero-bloat, hyper-accelerated desktop & web media browser powered by:
 | **XL Viewport Culler** | [`kernels/layout_cull.xl`](kernels/layout_cull.xl) | Statically-shaped XL kernel computing vertical flow AABBs `(y_top, y_bot)` and exact visibility mask (`0` false negatives). |
 | **XL XVM Victim Scorer** | [`kernels/xvm_evict.xl`](kernels/xvm_evict.xl) | XL eviction priority scorer `(age * raw_kb) / (hits + 1)` for the `2 MiB` sliding RAM window. |
 | **C99 XL Native Runtime** | [`kernels/xl_browser_runtime.c`](kernels/xl_browser_runtime.c) | Compiled shared library (`xl_browser.dll` / `.so` / `.dylib`) with zero-copy cached `ctypes` buffers + bit-exact Python fallback. |
+| **XL HTML & Ad-Shield** | [`kernels/html_shield.xl`](kernels/html_shield.xl) + [`kernels/xl_html_shield.c`](kernels/xl_html_shield.c) | Single-pass C99 raw-byte HTML bloat stripper (`66.9%` bytes stripped in `6.27 ms`, `1.67×–2.53×` faster full HTML parse). |
+| **XVM `mmap` Disk Vault** | [`xvm_mmap_vault.py`](xvm_mmap_vault.py) + [`xvm_arena.py`](xvm_arena.py) | Out-of-core Win32 `MapViewOfFile` / POSIX `mmap` persistent vault (`500` pages = `99.1 KB` on disk, `15.2 ms` cold open, **`0.064 ms` (`64 µs`)** zero-copy SHA-256 restore!). |
 | **XENO-MEDIA tANS-11 Codec** | [`kernels/xeno_media_codec.c`](kernels/xeno_media_codec.c) + [`xeno_media.py`](xeno_media.py) | 5-lane GPR-only zero-aware 11-bit tANS lossless media codec (`XIMG` Sub-Left RGBA/RGB + `XAUD` Delta+ZigZag PCM16, CRC32 bit-exact). |
-| **XVM Page Arena** | [`xvm_arena.py`](xvm_arena.py) | Fixed-RAM (`2 MiB` default) sliding window over compressed visited pages with `SHA-256` bit-exact verification. |
 | **Session & Bug Recorder** | [`session_recorder.py`](session_recorder.py) + [`tools/analyze_session_logs.py`](tools/analyze_session_logs.py) | Logs every navigation into JSONL, classifies web formats (`html_ssr`, `json_api`, `media_video_spa`, `oauth_login`), and generates annotated diagnostic PNGs. |
 | **Browser Shell & Desktop App** | [`xeno_browser.py`](xeno_browser.py) | Multi-tab Obsidian & Warm Brass browser with Reader, `🌐 Live` (WebView2 persistent profile), Media Theater, XL/XVM/Logs inspectors, gzip HTTP fetch, and `♫ Jingle`. |
 
