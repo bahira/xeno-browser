@@ -965,7 +965,7 @@ BROWSER_HTML = r"""<!DOCTYPE html>
 <body>
   <header class="chrome">
     <div class="tabs-row" id="tabsRow">
-      <span class="brand-chip"><span class="x-sprite i-reactor" style="--sz:20px;"></span> XENO-BROWSER v5.0</span>
+      <span class="brand-chip"><span class="x-sprite i-reactor" style="--sz:20px;"></span> XENO-BROWSER v6.0</span>
       <button class="nbtn" id="newTabBtn" title="New Tab (Ctrl+T)">+ Tab</button>
       <button class="nbtn" id="palBtn" title="Command Palette (Ctrl+K)">⌘ Ctrl+K</button>
       <button class="nbtn" id="jingleBtn" title="Play 5s Tenor Choir XENO Jingle">♫ Jingle</button>
@@ -1037,7 +1037,7 @@ BROWSER_HTML = r"""<!DOCTYPE html>
   <div class="viewport-wrap">
     <main class="viewport" id="viewport">
       <div class="page-sheet" id="pageSheet">
-        <h1 class="page-h1">XENO-Browser v5.0 Ready</h1>
+        <h1 class="page-h1">XENO-Browser v6.0 Ready</h1>
         <p class="page-p">Hyper-accelerated browsing with <b>3x Native C99 Kernels</b>, <b>XVM mmap Vault</b>, <b>Split-View</b>, <b>PDF Reader</b>, <b>Offline Pins</b>, <b>E2E Sync</b>, and <b>Auto-Live WebView2 GPU</b>.</p>
       </div>
     </main>
@@ -1981,7 +1981,7 @@ class BrowserHandler(BaseHTTPRequestHandler):
                 "application/json",
                 json.dumps({
                     "status": "ok",
-                    "version": "5.0",
+                    "version": CURRENT_VERSION,
                     "profile": engine.profile,
                     "modules_loaded": len(engine.modules.list_modules()),
                     "xeno_media": media_backend,

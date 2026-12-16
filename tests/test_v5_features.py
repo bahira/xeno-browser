@@ -55,5 +55,5 @@ def test_pdf_text_extractor_and_offline_pinning(tmp_path):
 
 
 def test_v50_ui_contains_split_view_downloads_pins_and_sync():
-    for tok in ("splitPane", "splitBtn", "pinBtn", "dlBtn", "modeSync", "XSYNC1", "XENO-BROWSER v5.0"):
+    for tok in ("splitPane", "splitBtn", "pinBtn", "dlBtn", "modeSync", "XSYNC1", "XENO-BROWSER v6.0"):
         assert tok in BROWSER_HTML
