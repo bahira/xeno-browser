@@ -39,6 +39,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from session_recorder import SessionRecorder, classify_site_format
 from xeno_adblock import (
     classify_media_url,
     extract_youtube_id,
@@ -188,6 +189,8 @@ class XenoHTMLParser(HTMLParser):
         elif t == "hr":
             self._flush()
             self.blocks.append({"tag": "hr", "text": "", "links": [], "height": 8.0, "margin": 14.0})
+        elif t in ("td", "th") and self._cur_tag == "tr" and self._cur_text:
+            self._cur_text.append("  |  ")
         elif t in self.BLOCK_TAGS:
             self._flush()
             self._cur_tag = t
@@ -337,16 +340,24 @@ def fetch_and_parse(url: str, timeout: float = 10.0) -> Dict[str, Any]:
     with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
         final_url = resp.geturl()
         ctype = resp.headers.get("Content-Type", "text/html")
+        xfo = resp.headers.get("X-Frame-Options", "")
+        csp = resp.headers.get("Content-Security-Policy", "")
         raw_bytes = resp.read(3 * 1024 * 1024)
         charset = resp.headers.get_content_charset() or "utf-8"
         text = raw_bytes.decode(charset, errors="replace")
 
     fetch_ms = round((time.perf_counter() - t0) * 1e3, 1)
     if "json" in ctype.lower() or "text/plain" in ctype.lower():
+        formatted = text
+        if "json" in ctype.lower():
+            try:
+                formatted = json.dumps(json.loads(text), indent=2, ensure_ascii=False)
+            except Exception:
+                formatted = text
         doc = {
             "url": final_url,
             "title": final_url,
-            "blocks": [{"tag": "pre", "text": text[:24000], "links": [], "height": 420.0, "margin": 12.0}],
+            "blocks": [{"tag": "pre", "text": formatted[:32000], "links": [], "height": 420.0, "margin": 12.0}],
             "media": [],
             "link_count": 0,
             "top_links": [],
@@ -358,6 +369,8 @@ def fetch_and_parse(url: str, timeout: float = 10.0) -> Dict[str, Any]:
         doc = parse_html_document(text, final_url)
     doc["fetch_ms"] = fetch_ms
     doc["content_type"] = ctype
+    doc["x_frame_options"] = xfo
+    doc["csp"] = csp
     return doc
 
 
@@ -372,6 +385,11 @@ class XenoBrowserEngine:
         self._pf_lock = threading.Lock()
         self.prefetched_count = 0
         self.total_blocked = 0
+        if getattr(sys, "frozen", False):
+            logs_root = os.path.join(os.environ.get("LOCALAPPDATA", tempfile.gettempdir()), "XENO-Browser", "sessions")
+        else:
+            logs_root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "sessions")
+        self.recorder = SessionRecorder(logs_root)
 
     def prefetch_async(self, raw_url: str) -> bool:
         url = normalize_input_url(raw_url)
@@ -443,6 +461,36 @@ class XenoBrowserEngine:
         xvm_stats = self.arena.stats()
         xvm_stats["prefetched_count"] = self.prefetched_count
         xvm_stats["total_blocked"] = self.total_blocked
+        diag = classify_site_format(
+            url=doc["url"],
+            content_type=doc.get("content_type", "text/html"),
+            raw_html_bytes=int(doc.get("raw_html_bytes", 0)),
+            blocks_total=n_total,
+            media_count=len(doc.get("media", [])),
+            x_frame_options=doc.get("x_frame_options", ""),
+            csp=doc.get("csp", ""),
+        )
+        self.recorder.record({
+            "url": doc["url"],
+            "title": doc.get("title", "")[:120],
+            "status": "ok",
+            "from_xvm": from_xvm,
+            "fetch_ms": 0.0 if from_xvm else doc.get("fetch_ms", 0.0),
+            "content_type": doc.get("content_type", ""),
+            "raw_html_bytes": int(doc.get("raw_html_bytes", 0)),
+            "bloat_stripped_pct": doc.get("bloat_stripped_pct", 0.0),
+            "blocked_count": int(doc.get("blocked_count", 0)),
+            "blocks_total": n_total,
+            "blocks_visible": n_vis,
+            "xl_culled_pct": culled_pct,
+            "xl_us": xl_us,
+            "media_count": len(doc.get("media", [])),
+            "format": diag["format"],
+            "domain": diag["domain"],
+            "iframe_blocked": diag["iframe_blocked"],
+            "requires_live_webview": diag["requires_live_webview"],
+            "anomalies": diag["anomalies"],
+        })
 
         return {
             "url": doc["url"],
@@ -455,6 +503,7 @@ class XenoBrowserEngine:
             "link_count": doc.get("link_count", 0),
             "media": doc.get("media", []),
             "pack_meta": pack_meta,
+            "diagnostics": diag,
             "xl": {
                 "backend": xl_backend,
                 "us": xl_us,
@@ -636,9 +685,11 @@ BROWSER_HTML = r"""<!DOCTYPE html>
     font-size: 12px; color: #93c5fd; margin: 12px 0; white-space: pre-wrap;
   }
   .page-quote {
-    border-left: 3px solid var(--brass); padding: 6px 14px;
+    border-left: 3px solid var(--brass); padding: 8px 14px;
     margin: 12px 0; color: #cbd5e1; background: rgba(224,176,92,0.06);
+    overflow-wrap: anywhere; word-break: break-word;
   }
+  .page-quote code { overflow-wrap: anywhere; word-break: break-all; color: var(--cyan); }
   .page-links-bar { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 10px; }
   .xlink {
     color: var(--cyan); text-decoration: none;
@@ -724,17 +775,20 @@ BROWSER_HTML = r"""<!DOCTYPE html>
       <span class="brand-chip"><span class="x-sprite i-reactor" style="--sz:20px;"></span> XENO-BROWSER v2</span>
       <button class="nbtn" id="newTabBtn" title="New Tab (Ctrl+T)">+ Tab</button>
       <button class="nbtn" id="palBtn" title="Command Palette (Ctrl+K)">⌘ Ctrl+K</button>
+      <button class="nbtn" id="jingleBtn" title="Play 5s Tenor Choir XENO Jingle">♫ Jingle</button>
     </div>
     <div class="nav-row">
       <button class="nbtn" id="backBtn" title="Back (Alt+Left)">◀</button>
       <button class="nbtn" id="fwdBtn" title="Forward (Alt+Right)">▶</button>
       <button class="nbtn" id="reloadBtn" title="Reload (bypass XVM)">↻</button>
-      <input class="url-input" id="urlInput" placeholder="URL, YouTube link, or !yt / !gh / !w / !hn search..." />
+      <input class="url-input" id="urlInput" placeholder="URL, YouTube link, Google Login, or !yt / !gh / !w / !hn search..." />
       <button class="nbtn" id="goBtn">GO</button>
       <button class="nbtn active" id="modeReader"><span class="x-sprite i-pulse" style="--sz:15px;"></span> Reader</button>
+      <button class="nbtn" id="modeLive" title="Full Interactive Web / Google Login (Native WebView2)">🌐 Live</button>
       <button class="nbtn" id="modeMedia"><span class="x-sprite i-prism" style="--sz:15px;"></span> Theater <span id="mediaCount">(0)</span></button>
       <button class="nbtn" id="modeXl"><span class="x-sprite i-ci" style="--sz:15px;"></span> XL</button>
       <button class="nbtn" id="modeXvm"><span class="x-sprite i-xvm" style="--sz:15px;"></span> XVM</button>
+      <button class="nbtn" id="modeLogs" title="Session & Bug Telemetry Logs">📋 Logs</button>
     </div>
     <div class="bookmarks-row">
       <div class="bm-list">
@@ -978,8 +1032,47 @@ BROWSER_HTML = r"""<!DOCTYPE html>
       return;
     }
 
+    if (viewMode === "live") {
+      const diag = d.diagnostics || {};
+      let out = `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px;">
+        <div><h1 class="page-h1" style="margin:0;">🌐 Live Interactive Web Mode</h1>
+        <div style="font-size:11px;color:var(--muted);">Format: <b>${esc(diag.format || "html")}</b> · ${diag.iframe_blocked ? "Protected by X-Frame-Options/CSP" : "Embeddable"}</div></div>
+        <button class="nbtn active" id="openNativeLiveBtn">🔐 Open Native Live Window (Google / Cookies / Full JS)</button>
+      </div>`;
+      if (diag.iframe_blocked || diag.requires_live_webview) {
+        out += `<div class="page-quote"><b>Auth / SPA Notice:</b> <code>${esc(d.url)}</code> requires a full native Chromium/WebView2 session (cookies, OAuth2, passkeys, or blocked iframe headers). Click <b>Open Native Live Window</b> above to launch it with your persistent XENO-Browser profile (Google, GitHub, Gmail stay signed in!).</div>`;
+      } else {
+        out += `<iframe src="${esc(d.url)}" style="width:100%;height:74vh;border:1px solid var(--border);border-radius:8px;background:#fff;" sandbox="allow-scripts allow-same-origin allow-forms allow-popups"></iframe>`;
+      }
+      pageSheet.innerHTML = out;
+      const nb = document.getElementById("openNativeLiveBtn");
+      if (nb) nb.onclick = () => openNativeLive(d.url, d.title || d.url);
+      return;
+    }
+
+    if (viewMode === "logs") {
+      pageSheet.innerHTML = `<h1 class="page-h1">📋 Session Telemetry &amp; Bug Recorder</h1><p class="page-p">Loading live session log...</p>`;
+      fetch("/api/sessions").then((r) => r.json()).then((s) => {
+        const rows = (s.recent || []).slice().reverse().map((e) => {
+          const anoms = (e.anomalies || []).map((a) => a.code).join(", ") || "OK";
+          return `<tr><td>${esc(e.ts.slice(11))}</td><td><b>${esc(e.format)}</b></td><td>${esc((e.url||"").slice(0,48))}</td><td>${e.fetch_ms}ms</td><td>${e.bloat_stripped_pct}%</td><td class="${anoms === 'OK' ? 'vis-on' : 'vis-off'}">${esc(anoms)}</td></tr>`;
+        }).join("");
+        pageSheet.innerHTML = `<h1 class="page-h1">📋 Session Telemetry &amp; Bug Recorder</h1>
+          <p class="page-p">Session: <b>${esc(s.session_id)}</b> · Events: <b>${s.total_events}</b> · Anomalies detected: <b>${s.total_anomalies}</b> · File: <code>${esc(s.log_path)}</code></p>
+          <table class="inspector-table"><thead><tr><th>Time</th><th>Format</th><th>URL</th><th>Latency</th><th>Bloat Cut</th><th>Anomalies</th></tr></thead><tbody>${rows}</tbody></table>`;
+      });
+      return;
+    }
+
     // Reader mode
-    let htmlOut = `<div style="font-size:11px;color:var(--muted);margin-bottom:8px;">${esc(d.url)}</div>`;
+    const diag = d.diagnostics || {};
+    let htmlOut = `<div style="font-size:11px;color:var(--muted);margin-bottom:8px;">${esc(d.url)} · <span style="color:var(--cyan);">${esc(diag.format || "html_ssr")}</span></div>`;
+    if (diag.requires_live_webview) {
+      htmlOut += `<div class="page-quote" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+        <span><b>Interactive / Auth Site Detected (${esc(diag.format)}):</b> For Google sign-in, forms, or full JS apps, open in Native Live WebView2.</span>
+        <button class="nbtn active" id="readerNativeBtn">🔐 Open Native Live Window</button>
+      </div>`;
+    }
     htmlOut += `<h1 class="page-h1">${esc(d.title)}</h1>`;
     let mIdx = 0;
     for (const b of (d.blocks || [])) {
@@ -1004,13 +1097,37 @@ BROWSER_HTML = r"""<!DOCTYPE html>
       }
     }
     pageSheet.innerHTML = htmlOut;
+    const rb = document.getElementById("readerNativeBtn");
+    if (rb) rb.onclick = () => openNativeLive(d.url, d.title || d.url);
     bindInteractiveMediaAndLinks();
+  }
+
+  async function openNativeLive(url, title) {
+    if (window.pywebview && window.pywebview.api && window.pywebview.api.open_live_window) {
+      window.pywebview.api.open_live_window(url, title);
+      return;
+    }
+    await fetch("/api/open-native", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url, title }),
+    });
+  }
+
+  let jingleAudio = null;
+  function playJingle() {
+    try {
+      if (jingleAudio) { jingleAudio.pause(); jingleAudio.currentTime = 0; }
+      jingleAudio = new Audio("/assets/xeno_jingle.wav");
+      jingleAudio.play().catch(() => {});
+    } catch (_) {}
   }
 
   function setMode(m) {
     viewMode = m;
-    ["Reader", "Media", "Xl", "Xvm"].forEach((k) => {
-      document.getElementById("mode" + k).classList.toggle("active", k.toLowerCase() === m);
+    ["Reader", "Live", "Media", "Xl", "Xvm", "Logs"].forEach((k) => {
+      const el = document.getElementById("mode" + k);
+      if (el) el.classList.toggle("active", k.toLowerCase() === m);
     });
     renderPage();
   }
@@ -1066,10 +1183,13 @@ BROWSER_HTML = r"""<!DOCTYPE html>
   });
 
   document.getElementById("palBtn").onclick = openPalette;
+  document.getElementById("jingleBtn").onclick = playJingle;
   document.getElementById("modeReader").onclick = () => setMode("reader");
+  document.getElementById("modeLive").onclick = () => setMode("live");
   document.getElementById("modeMedia").onclick = () => setMode("media");
   document.getElementById("modeXl").onclick = () => setMode("xl");
   document.getElementById("modeXvm").onclick = () => setMode("xvm");
+  document.getElementById("modeLogs").onclick = () => setMode("logs");
   document.getElementById("goBtn").onclick = () => navigate(urlInput.value, true, false);
   document.getElementById("reloadBtn").onclick = () => navigate(curTab().url, false, true);
   document.getElementById("backBtn").onclick = () => {
@@ -1126,6 +1246,16 @@ class BrowserHandler(BaseHTTPRequestHandler):
                     self._send(HTTPStatus.OK, "image/png", fh.read(), {"Cache-Control": "public, max-age=3600"})
             else:
                 self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"asset missing"}')
+        elif path == "/assets/xeno_jingle.wav":
+            root = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+            p = os.path.join(root, "assets", "xeno_jingle.wav")
+            if os.path.isfile(p):
+                with open(p, "rb") as fh:
+                    self._send(HTTPStatus.OK, "audio/wav", fh.read(), {"Cache-Control": "public, max-age=3600"})
+            else:
+                self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"jingle missing"}')
+        elif path == "/api/sessions":
+            self._send(HTTPStatus.OK, "application/json", json.dumps(engine.recorder.summary(), ensure_ascii=False).encode("utf-8"))
         elif path == "/api/xvm":
             st = engine.arena.stats()
             st["prefetched_count"] = engine.prefetched_count
@@ -1133,6 +1263,14 @@ class BrowserHandler(BaseHTTPRequestHandler):
             self._send(HTTPStatus.OK, "application/json", json.dumps(st).encode("utf-8"))
         elif path == "/api/health":
             self._send(HTTPStatus.OK, "application/json", json.dumps({"status": "ok", "version": "2.0"}).encode("utf-8"))
+        elif path == "/api/open-native":
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+                target_url = normalize_input_url(str(payload.get("url", "https://accounts.google.com")))
+                ok = _open_persistent_live_window(target_url)
+                self._send(HTTPStatus.OK, "application/json", json.dumps({"opened": ok, "url": target_url}).encode("utf-8"))
+            except Exception as exc:
+                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
         else:
             self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"not found"}')
 
@@ -1159,6 +1297,14 @@ class BrowserHandler(BaseHTTPRequestHandler):
                 payload = json.loads(raw.decode("utf-8"))
                 queued = engine.prefetch_async(str(payload.get("url", "")))
                 self._send(HTTPStatus.OK, "application/json", json.dumps({"queued": queued}).encode("utf-8"))
+            except Exception as exc:
+                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+        elif path == "/api/open-native":
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+                target_url = normalize_input_url(str(payload.get("url", "https://accounts.google.com")))
+                ok = _open_persistent_live_window(target_url)
+                self._send(HTTPStatus.OK, "application/json", json.dumps({"opened": ok, "url": target_url}).encode("utf-8"))
             except Exception as exc:
                 self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
         else:
@@ -1205,26 +1351,73 @@ def _find_app_mode_browser() -> Optional[str]:
     return None
 
 
+def _persistent_profile_dir(name: str = "WebView2Profile") -> str:
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    path = os.path.join(base, "XENO-Browser", name)
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def _open_persistent_live_window(url: str) -> bool:
+    """Open a full Chromium/Edge persistent-profile window (Google/OAuth/cookies/passkeys)."""
+    browser_bin = _find_app_mode_browser()
+    if browser_bin:
+        profile_dir = _persistent_profile_dir("LiveProfile")
+        try:
+            subprocess.Popen([
+                browser_bin,
+                f"--app={url}",
+                "--window-size=1280,860",
+                f"--user-data-dir={profile_dir}",
+                "--no-first-run",
+                "--no-default-browser-check",
+            ])
+            return True
+        except Exception:
+            pass
+    webbrowser.open(url)
+    return True
+
+
+class _DesktopBridge:
+    def open_live_window(self, url: str, title: str = "XENO-Browser Live") -> bool:
+        try:
+            import webview  # type: ignore
+
+            webview.create_window(
+                title=f"XENO Live — {title[:48]}",
+                url=url,
+                width=1280,
+                height=860,
+                background_color="#06070a",
+            )
+            return True
+        except Exception:
+            return _open_persistent_live_window(url)
+
+
 def _run_desktop_window(url: str) -> bool:
     """
     Launch XENO-Browser directly in a standalone native desktop window.
-    Tier 1: pywebview (Windows WebView2 / macOS WKWebView / Linux WebKitGTK)
+    Tier 1: pywebview (Windows WebView2 / macOS WKWebView / Linux WebKitGTK) with persistent profile
     Tier 2: Standalone frameless --app= window (Edge / Chrome / Brave)
     Returns True if a blocking desktop window ran to completion.
     """
     try:
         import webview  # type: ignore
 
+        profile = _persistent_profile_dir("WebView2Profile")
         webview.create_window(
-            title="XENO-Browser v2 — XL + XVM",
+            title="XENO-Browser v2.1 — XL + XVM",
             url=url,
             width=1340,
             height=880,
             min_size=(820, 560),
             background_color="#06070a",
             text_select=True,
+            js_api=_DesktopBridge(),
         )
-        webview.start(private_mode=False)
+        webview.start(private_mode=False, storage_path=profile)
         return True
     except Exception as exc:
         print(f"[xeno-browser v2] Native webview unavailable ({exc}); trying standalone app window...", flush=True)

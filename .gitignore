@@ -7,3 +7,4 @@ kernels/*.dylib
 dist/
 build/
 *.spec
+logs/
