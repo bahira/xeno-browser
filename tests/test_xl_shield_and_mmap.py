@@ -67,3 +67,31 @@ def test_xvm_mmap_vault_persists_across_cold_restart(tmp_path):
         assert st2_after["peak_resident_bytes"] <= 64 * 1024
     finally:
         arena2.close()
+
+
+def test_xpv4_mmap_semantic_history_search(tmp_path):
+    vault_file = str(tmp_path / "sem_vault.mmap")
+    arena = XVMPageArena(budget_bytes=128 * 1024, vault_path=vault_file)
+    try:
+        arena.put(
+            "https://en.wikipedia.org/wiki/Bfloat16",
+            {"url": "https://en.wikipedia.org/wiki/Bfloat16", "title": "Bfloat16 Floating Point", "blocks": [{"text": "bfloat16 brain floating point machine learning weights compression"}]},
+        )
+        arena.put(
+            "https://github.com/bahira/xeno",
+            {"url": "https://github.com/bahira/xeno", "title": "XENO-2765 CUDA Vocab Horizon", "blocks": [{"text": "cuda sm_75 vocab horizon pruning kv holder tensor codec"}]},
+        )
+        arena.put(
+            "https://news.ycombinator.com",
+            {"url": "https://news.ycombinator.com", "title": "Hacker News", "blocks": [{"text": "startup technology programming discussion"}]},
+        )
+
+        hits = arena.search_history("cuda vocab horizon", top_k=3)
+        assert len(hits) >= 1
+        assert hits[0]["url"] == "https://github.com/bahira/xeno"
+
+        hits2 = arena.search_history("bfloat16", top_k=3)
+        assert len(hits2) >= 1
+        assert hits2[0]["url"] == "https://en.wikipedia.org/wiki/Bfloat16"
+    finally:
+        arena.close()

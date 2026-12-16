@@ -167,9 +167,35 @@ class XVMPageArena:
         self._evictions = 0
         self._verifications = 0
         self._vault = None
+        self._sem_ram: Dict[str, Tuple[str, Tuple[float, ...]]] = {}
         if vault_path:
             from xvm_mmap_vault import XVMMmapVault
             self._vault = XVMMmapVault(vault_path)
+
+    def search_history(self, query: str, top_k: int = 8) -> List[Dict[str, Any]]:
+        """XPv4-style Tier-2 RAM semantic search over all visited & mmap-persisted pages."""
+        from xvm_mmap_vault import cosine_sim_64, embed_text_64
+        q = (query or "").strip()
+        if not q:
+            return []
+        q_low = q.lower()
+        q_vec = embed_text_64(q)
+        merged: Dict[str, Dict[str, Any]] = {}
+        if self._vault is not None:
+            for item in self._vault.search(q, top_k=top_k * 2):
+                merged[item["url"]] = item
+        with self._lock:
+            ram_items = list(self._sem_ram.items())
+        for url, (title, vec) in ram_items:
+            sim = cosine_sim_64(q_vec, vec)
+            boost = (0.45 if q_low in title.lower() else 0.0) + (0.35 if q_low in url.lower() else 0.0)
+            score = round(min(0.99, sim + boost), 3)
+            if score > 0.12:
+                prev = merged.get(url)
+                if prev is None or score > prev["score"]:
+                    merged[url] = {"url": url, "title": title, "score": score, "source": "xvm-ram"}
+        ranked = sorted(merged.values(), key=lambda x: -x["score"])
+        return ranked[:top_k]
 
     def close(self) -> None:
         if self._vault is not None:
@@ -192,9 +218,16 @@ class XVMPageArena:
             )
             self._backing[url] = entry
             self._admit_resident_locked(url, raw)
+        title = str(page_obj.get("title", url))
+        preview = " ".join(str(b.get("text", ""))[:180] for b in (page_obj.get("blocks") or [])[:12])
+        from xvm_mmap_vault import embed_text_64
+        vec64 = embed_text_64(f"{title} {url} {preview}")
+        with self._lock:
+            self._sem_ram[url] = (title[:140], vec64)
         if self._vault is not None:
             try:
                 self._vault.put_raw(url, comp, len(raw), digest)
+                self._vault.index_semantic(url, title, preview)
             except Exception:
                 pass
         return {

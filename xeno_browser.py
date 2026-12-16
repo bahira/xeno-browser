@@ -1158,17 +1158,23 @@ BROWSER_HTML = r"""<!DOCTYPE html>
     palInput.focus();
   }
 
-  function renderPalette(q) {
+  let palTimer = null;
+  function renderPalette(q, semMatches = []) {
     const t = curTab();
     const pages = (t && t.data && t.data.xvm && t.data.xvm.pages) ? t.data.xvm.pages : [];
+    const semItems = (semMatches || []).map((m) => ({
+      label: `🧠 [XPv4-mmap · ${Math.round(m.score * 100)}%] ${m.title.slice(0, 44)} — ${m.url.slice(0, 36)}`,
+      url: m.url,
+    }));
     const presets = [
+      ...semItems,
       { label: "!yt <query> — Search YouTube (Theater)", url: "!yt " },
       { label: "!gh <query> — Search GitHub", url: "!gh " },
       { label: "!w <query> — Search Wikipedia", url: "!w " },
       { label: "https://news.ycombinator.com — Hacker News", url: "https://news.ycombinator.com" },
       { label: "https://www.youtube.com/watch?v=aircAruvnKk — YT Theater Demo", url: "https://www.youtube.com/watch?v=aircAruvnKk" },
       ...pages.map((p) => ({ label: `⚡ [XVM 0ms] ${p.url}`, url: p.url })),
-    ].filter((x) => !q || x.label.toLowerCase().includes(q.toLowerCase()));
+    ].filter((x) => !q || x.label.toLowerCase().includes(q.toLowerCase()) || x.label.startsWith("🧠"));
     palList.innerHTML = presets.slice(0, 10).map((x) =>
       `<div class="pal-item" data-u="${esc(x.url)}"><span>${esc(x.label)}</span></div>`
     ).join("");
@@ -1181,7 +1187,20 @@ BROWSER_HTML = r"""<!DOCTYPE html>
     });
   }
 
-  palInput.addEventListener("input", () => renderPalette(palInput.value));
+  palInput.addEventListener("input", () => {
+    const q = palInput.value.trim();
+    renderPalette(q, []);
+    if (palTimer) clearTimeout(palTimer);
+    if (q.length >= 2 && !q.startsWith("!")) {
+      palTimer = setTimeout(async () => {
+        try {
+          const r = await fetch("/api/search?q=" + encodeURIComponent(q));
+          const d = await r.json();
+          if (palInput.value.trim() === q) renderPalette(q, d.results || []);
+        } catch (_) {}
+      }, 60);
+    }
+  });
   palInput.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && palInput.value.trim()) {
       palOverlay.classList.remove("open");
@@ -1288,6 +1307,11 @@ class BrowserHandler(BaseHTTPRequestHandler):
                     self._send(HTTPStatus.OK, "audio/wav", fh.read(), {"Cache-Control": "public, max-age=3600"})
             else:
                 self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"jingle missing"}')
+        elif path == "/api/search":
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            q = (qs.get("q") or [""])[0]
+            results = engine.arena.search_history(q, top_k=8)
+            self._send(HTTPStatus.OK, "application/json", json.dumps({"query": q, "results": results}, ensure_ascii=False).encode("utf-8"))
         elif path == "/api/sessions":
             self._send(HTTPStatus.OK, "application/json", json.dumps(engine.recorder.summary(), ensure_ascii=False).encode("utf-8"))
         elif path == "/api/xvm":

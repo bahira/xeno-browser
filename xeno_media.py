@@ -88,8 +88,8 @@ def pack_image(pixels: bytes, width: int, height: int, bpp: int = 4) -> bytes:
 def unpack_image(blob: bytes) -> Tuple[bytes, int, int, int]:
     if MEDIA_LIB is None:
         raise RuntimeError("Native xeno_media library not compiled/loaded")
-    if len(blob) < 20 or blob[:4] != b"XIMG":
-        raise ValueError("Invalid XIMG header")
+    if len(blob) < 20 or blob[:4] not in (b"XIMG", b"XMG2"):
+        raise ValueError("Invalid XIMG/XMG2 header")
     w, h, bpp = struct.unpack_from("<III", blob, 4)
     n = w * h * bpp
     out = ctypes.create_string_buffer(n)

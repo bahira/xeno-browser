@@ -24,7 +24,7 @@ def test_ximg_bit_exact_roundtrip_and_crc_tamper_detection():
             px[i + 3] = 255
     raw = bytes(px)
     packed = xeno_media.pack_image(raw, w, h, bpp)
-    assert packed[:4] == b"XIMG"
+    assert packed[:4] in (b"XIMG", b"XMG2")
     assert len(packed) < len(raw) * 0.45  # strong lossless compression
 
     unpacked, uw, uh, ubpp = xeno_media.unpack_image(packed)

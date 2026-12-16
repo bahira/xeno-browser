@@ -14,15 +14,47 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import mmap
 import os
+import re
 import struct
 import threading
 import zlib
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 RECORD_MAGIC = b"XVM1"
 HEADER_STRUCT = struct.Struct("<4sIII32s")  # magic(4), url_len(4), blob_len(4), raw_bytes(4), sha256(32) = 48 bytes
+_TOK_RE = re.compile(r"[a-z0-9]{2,}")
+
+
+def embed_text_64(text: str) -> Tuple[float, ...]:
+    """
+    Fast deterministic 64-D L2-normalized semantic projection (word + char-trigram hashing).
+    Zero external ML deps; keeps Tier-2 RAM header at ~64 floats/page while payloads stay on mmap disk.
+    """
+    vec = [0.0] * 64
+    low = (text or "").lower()[:6000]
+    tokens = _TOK_RE.findall(low)
+    for tok in tokens[:300]:
+        h = int.from_bytes(hashlib.blake2b(tok.encode("utf-8"), digest_size=4).digest(), "little")
+        idx = h & 63
+        sign = 1.0 if ((h >> 6) & 1) == 0 else -1.0
+        vec[idx] += sign * 2.0
+        if len(tok) >= 4:
+            for k in range(min(4, len(tok) - 2)):
+                tri = tok[k : k + 3]
+                h2 = int.from_bytes(hashlib.blake2b(tri.encode("utf-8"), digest_size=4).digest(), "little")
+                vec[h2 & 63] += (1.0 if ((h2 >> 6) & 1) == 0 else -1.0) * 0.6
+    norm = math.sqrt(sum(v * v for v in vec))
+    if norm > 1e-9:
+        inv = 1.0 / norm
+        return tuple(v * inv for v in vec)
+    return tuple(vec)
+
+
+def cosine_sim_64(a: Tuple[float, ...], b: Tuple[float, ...]) -> float:
+    return sum(x * y for x, y in zip(a, b))
 
 
 class XVMMmapVault:
@@ -34,6 +66,8 @@ class XVMMmapVault:
         self._lock = threading.Lock()
         # url -> (blob_offset, blob_len, raw_bytes, sha256_bytes)
         self._index: Dict[str, Tuple[int, int, int, bytes]] = {}
+        # Tier-2 in-RAM semantic headers: url -> (title, vec64)
+        self._sem_index: Dict[str, Tuple[str, Tuple[float, ...]]] = {}
         self._file = None
         self._mm: Optional[mmap.mmap] = None
         self._mapped_size = 0
@@ -87,7 +121,44 @@ class XVMMmapVault:
                     break
                 url = self._mm[url_start:blob_start].decode("utf-8", errors="replace")
                 self._index[url] = (blob_start, blob_len, raw_bytes, sha_b)
+                if url not in self._sem_index:
+                    self._sem_index[url] = (url, embed_text_64(url))
                 pos = next_pos
+
+    def index_semantic(self, url: str, title: str, text_preview: str) -> None:
+        vec = embed_text_64(f"{title} {url} {text_preview[:1800]}")
+        with self._lock:
+            self._sem_index[url] = (title[:140] or url, vec)
+
+    def search(self, query: str, top_k: int = 8) -> List[Dict[str, Any]]:
+        q = (query or "").strip()
+        if not q:
+            return []
+        q_low = q.lower()
+        q_vec = embed_text_64(q)
+        scored: List[Tuple[float, str, str]] = []
+        with self._lock:
+            items = list(self._sem_index.items())
+        for url, (title, vec) in items:
+            sim = cosine_sim_64(q_vec, vec)
+            boost = 0.0
+            if q_low in title.lower():
+                boost += 0.45
+            if q_low in url.lower():
+                boost += 0.35
+            score = sim + boost
+            if score > 0.12:
+                scored.append((score, url, title))
+        scored.sort(key=lambda x: -x[0])
+        return [
+            {
+                "url": u,
+                "title": t,
+                "score": round(min(0.99, s), 3),
+                "source": "xvm-mmap",
+            }
+            for s, u, t in scored[:top_k]
+        ]
 
     def put_raw(self, url: str, compressed_blob: bytes, raw_bytes: int, sha256_hex: str) -> None:
         url_b = url.encode("utf-8")

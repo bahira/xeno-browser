@@ -393,18 +393,17 @@ static int xm_tans11_unpack_plane(const uint8_t *src, size_t src_len, uint8_t *o
  *   [20..]   tANS-11 plane of Sub-Left residuals (w * h * bpp bytes)
  * ========================================================================= */
 XENO_MEDIA_API size_t xeno_media_image_bound(uint32_t w, uint32_t h, uint32_t bpp) {
-    return 1024u + (size_t)w * (size_t)h * (size_t)bpp + 64u;
+    return 2048u + (size_t)w * (size_t)h * (size_t)bpp * 2u + 128u;
 }
 
 XENO_MEDIA_API size_t xeno_media_pack_image(
     const uint8_t *pixels, uint32_t w, uint32_t h, uint32_t bpp,
     uint8_t *dst, size_t dst_cap
 ) {
-    if (!pixels || !dst || bpp == 0 || bpp > 4u || dst_cap < 21u) return 0;
+    if (!pixels || !dst || bpp == 0 || bpp > 4u || dst_cap < 32u) return 0;
     size_t n = (size_t)w * (size_t)h * (size_t)bpp;
     uint32_t crc = xm_crc32(pixels, n);
 
-    dst[0] = 'X'; dst[1] = 'I'; dst[2] = 'M'; dst[3] = 'G';
     xm_put_u32(dst + 4, w);
     xm_put_u32(dst + 8, h);
     xm_put_u32(dst + 12, bpp);
@@ -415,17 +414,67 @@ XENO_MEDIA_API size_t xeno_media_pack_image(
 
     /* Reversible Sub-Left spatial filter per scanline */
     size_t stride = (size_t)w * (size_t)bpp;
+    size_t zero_count = 0;
     for (uint32_t y = 0; y < h; y++) {
         const uint8_t *row = pixels + (size_t)y * stride;
         uint8_t *orow = res + (size_t)y * stride;
         for (size_t i = 0; i < (size_t)bpp && i < stride; i++) {
             orow[i] = row[i];
+            if (orow[i] == 0) zero_count++;
         }
         for (size_t i = (size_t)bpp; i < stride; i++) {
-            orow[i] = (uint8_t)(row[i] - row[i - bpp]);
+            uint8_t d = (uint8_t)(row[i] - row[i - bpp]);
+            orow[i] = d;
+            if (d == 0) zero_count++;
         }
     }
 
+    /* Fast path v2 ("XMG2"): 2-stream Zero-Run RLE + 5-lane tANS-11 when zeros >= 25% */
+    if (n >= 64u && zero_count * 4u >= n) {
+        uint8_t *syms = (uint8_t *)malloc(n);
+        uint8_t *runs = (uint8_t *)malloc(n);
+        if (syms && runs) {
+            size_t n_sym = 0;
+            size_t n_run = 0;
+            size_t i = 0;
+            while (i < n) {
+                uint8_t v = res[i];
+                if (v != 0) {
+                    syms[n_sym++] = v;
+                    i++;
+                } else {
+                    size_t run = 1u;
+                    while (i + run < n && res[i + run] == 0 && run < 256u) {
+                        run++;
+                    }
+                    syms[n_sym++] = 0u;
+                    runs[n_run++] = (uint8_t)(run - 1u);
+                    i += run;
+                }
+            }
+            /* Header for XMG2 (28 bytes): [0..19 base][20..23 n_sym][24..27 n_run][tans(syms)][tans(runs)] */
+            if (dst_cap > 28u) {
+                size_t p = 28u;
+                size_t l_sym = xm_tans11_pack_plane(syms, n_sym, dst + p, dst_cap - p);
+                if (l_sym > 0 && p + l_sym < dst_cap) {
+                    p += l_sym;
+                    size_t l_run = xm_tans11_pack_plane(runs, n_run, dst + p, dst_cap - p);
+                    if (l_run > 0) {
+                        p += l_run;
+                        dst[0] = 'X'; dst[1] = 'M'; dst[2] = 'G'; dst[3] = '2';
+                        xm_put_u32(dst + 20, (uint32_t)n_sym);
+                        xm_put_u32(dst + 24, (uint32_t)n_run);
+                        free(syms); free(runs); free(res);
+                        return p;
+                    }
+                }
+            }
+        }
+        free(syms); free(runs);
+    }
+
+    /* Fallback v1 ("XIMG"): direct 5-lane tANS-11 on Sub-Left residuals */
+    dst[0] = 'X'; dst[1] = 'I'; dst[2] = 'M'; dst[3] = 'G';
     size_t plen = xm_tans11_pack_plane(res, n, dst + 20u, dst_cap - 20u);
     free(res);
     return plen ? (20u + plen) : 0;
@@ -436,7 +485,9 @@ XENO_MEDIA_API int xeno_media_unpack_image(
     uint32_t *w_out, uint32_t *h_out, uint32_t *bpp_out
 ) {
     if (!src || !out || src_len < 21u) return -1;
-    if (src[0] != 'X' || src[1] != 'I' || src[2] != 'M' || src[3] != 'G') return -2;
+    int is_v1 = (src[0] == 'X' && src[1] == 'I' && src[2] == 'M' && src[3] == 'G');
+    int is_v2 = (src[0] == 'X' && src[1] == 'M' && src[2] == 'G' && src[3] == '2');
+    if (!is_v1 && !is_v2) return -2;
 
     uint32_t w = xm_get_u32(src + 4);
     uint32_t h = xm_get_u32(src + 8);
@@ -450,8 +501,42 @@ XENO_MEDIA_API int xeno_media_unpack_image(
     if (h_out) *h_out = h;
     if (bpp_out) *bpp_out = bpp;
 
-    int rc = xm_tans11_unpack_plane(src + 20u, src_len - 20u, out, n, NULL);
-    if (rc != 0) return -10 + rc;
+    if (is_v2) {
+        if (src_len < 30u) return -4;
+        size_t n_sym = (size_t)xm_get_u32(src + 20);
+        size_t n_run = (size_t)xm_get_u32(src + 24);
+        if (n_sym > n || n_run > n) return -4;
+        uint8_t *syms = (uint8_t *)malloc(n_sym ? n_sym : 1u);
+        uint8_t *runs = (uint8_t *)malloc(n_run ? n_run : 1u);
+        if (!syms || !runs) { free(syms); free(runs); return -5; }
+
+        size_t c1 = 0, c2 = 0;
+        int rc1 = xm_tans11_unpack_plane(src + 28u, src_len - 28u, syms, n_sym, &c1);
+        if (rc1 != 0) { free(syms); free(runs); return -10 + rc1; }
+        int rc2 = xm_tans11_unpack_plane(src + 28u + c1, src_len - 28u - c1, runs, n_run, &c2);
+        if (rc2 != 0) { free(syms); free(runs); return -20 + rc2; }
+
+        /* Expand 2-stream Zero-Run RLE directly into out[] using fast memset */
+        size_t pos = 0, r_idx = 0;
+        for (size_t i = 0; i < n_sym; i++) {
+            uint8_t v = syms[i];
+            if (v != 0) {
+                if (pos >= n) { free(syms); free(runs); return -6; }
+                out[pos++] = v;
+            } else {
+                if (r_idx >= n_run) { free(syms); free(runs); return -6; }
+                size_t run = (size_t)runs[r_idx++] + 1u;
+                if (pos + run > n) { free(syms); free(runs); return -6; }
+                memset(out + pos, 0, run);
+                pos += run;
+            }
+        }
+        free(syms); free(runs);
+        if (pos != n) return -6;
+    } else {
+        int rc = xm_tans11_unpack_plane(src + 20u, src_len - 20u, out, n, NULL);
+        if (rc != 0) return -10 + rc;
+    }
 
     /* In-place inverse Sub-Left prefix sum */
     size_t stride = (size_t)w * (size_t)bpp;
