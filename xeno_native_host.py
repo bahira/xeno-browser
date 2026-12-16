@@ -346,12 +346,11 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
         clr.AddReference(wf_dll)
 
         import System  # type: ignore
-        from System.Drawing import Color, Font, FontStyle, Icon, Size  # type: ignore
+        from System.Drawing import Color, ContentAlignment, Font, FontStyle, Icon, Size  # type: ignore
         from System.Windows.Forms import (  # type: ignore
             Application,
             BorderStyle,
             Button,
-            ContentAlignment,
             DockStyle,
             FlatStyle,
             FlowDirection,
