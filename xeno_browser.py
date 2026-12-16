@@ -36,6 +36,7 @@ import urllib.parse
 import urllib.request
 import webbrowser
 import zlib
+import http.client
 from html.parser import HTMLParser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -295,6 +296,94 @@ def normalize_input_url(raw: str) -> str:
     return "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote_plus(s)
 
 
+class KeepAliveHTTPPool:
+    """Thread-safe per-origin HTTP/1.1 Keep-Alive + TLS socket reuse pool (zero external deps)."""
+
+    def __init__(self, max_per_origin: int = 4) -> None:
+        self._max = max_per_origin
+        self._lock = threading.Lock()
+        self._pools: Dict[Tuple[str, str, int], List[http.client.HTTPConnection]] = {}
+        self._ssl_ctx = ssl.create_default_context()
+        self.reused_count = 0
+        self.created_count = 0
+
+    def _borrow(self, scheme: str, host: str, port: int, timeout: float) -> http.client.HTTPConnection:
+        key = (scheme, host, port)
+        with self._lock:
+            lst = self._pools.get(key)
+            if lst:
+                self.reused_count += 1
+                conn = lst.pop()
+                conn.timeout = timeout
+                return conn
+            self.created_count += 1
+        if scheme == "https":
+            return http.client.HTTPSConnection(host, port, timeout=timeout, context=self._ssl_ctx)
+        return http.client.HTTPConnection(host, port, timeout=timeout)
+
+    def _release(self, scheme: str, host: str, port: int, conn: http.client.HTTPConnection) -> None:
+        key = (scheme, host, port)
+        with self._lock:
+            lst = self._pools.setdefault(key, [])
+            if len(lst) < self._max:
+                lst.append(conn)
+                return
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def get(self, url: str, headers: Dict[str, str], timeout: float = 10.0, max_redirects: int = 5) -> Tuple[str, Dict[str, str], bytes]:
+        cur = url
+        for _ in range(max_redirects + 1):
+            p = urllib.parse.urlparse(cur)
+            scheme = (p.scheme or "https").lower()
+            host = p.hostname or ""
+            port = p.port or (443 if scheme == "https" else 80)
+            target = (p.path or "/") + (f"?{p.query}" if p.query else "")
+            last_exc: Optional[Exception] = None
+            for attempt in range(2):
+                conn = self._borrow(scheme, host, port, timeout)
+                try:
+                    conn.request("GET", target, headers=headers)
+                    resp = conn.getresponse()
+                    status = resp.status
+                    hdrs = {k.lower(): v for k, v in resp.getheaders()}
+                    body = resp.read(3 * 1024 * 1024)
+                    if hdrs.get("connection", "").lower() != "close":
+                        self._release(scheme, host, port, conn)
+                    else:
+                        conn.close()
+                    if status in (301, 302, 303, 307, 308) and "location" in hdrs:
+                        cur = urllib.parse.urljoin(cur, hdrs["location"])
+                        break
+                    if status >= 400:
+                        raise urllib.error.HTTPError(cur, status, resp.reason, hdrs, None)  # type: ignore[arg-type]
+                    return cur, hdrs, body
+                except (http.client.RemoteDisconnected, http.client.CannotSendRequest, ConnectionResetError, BrokenPipeError) as exc:
+                    last_exc = exc
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    if attempt == 0:
+                        continue
+                    raise
+                except Exception:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    raise
+            else:
+                if last_exc:
+                    raise last_exc
+        raise RuntimeError("Too many HTTP redirects")
+
+
+_HTTP_POOL = KeepAliveHTTPPool()
+
+
 def fetch_and_parse(url: str, timeout: float = 10.0) -> Dict[str, Any]:
     t0 = time.perf_counter()
     # Direct media shortcut (YouTube/Vimeo/MP4/MP3) -> ZERO heavy JS page download!
@@ -334,35 +423,30 @@ def fetch_and_parse(url: str, timeout: float = 10.0) -> Dict[str, Any]:
             "content_type": "xeno/direct-media",
         }
 
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": USER_AGENT,
-            "Accept": "text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.8",
-            "Accept-Encoding": "gzip, deflate",
-            "Connection": "keep-alive",
-        },
-    )
-    ctx = ssl.create_default_context()
-    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
-        final_url = resp.geturl()
-        ctype = resp.headers.get("Content-Type", "text/html")
-        cenc = (resp.headers.get("Content-Encoding", "") or "").lower()
-        xfo = resp.headers.get("X-Frame-Options", "")
-        csp = resp.headers.get("Content-Security-Policy", "")
-        raw_bytes = resp.read(3 * 1024 * 1024)
-        if "gzip" in cenc:
-            try:
-                raw_bytes = gzip.decompress(raw_bytes)
-            except Exception:
-                pass
-        elif "deflate" in cenc:
-            try:
-                raw_bytes = zlib.decompress(raw_bytes)
-            except Exception:
-                pass
-        charset = resp.headers.get_content_charset() or "utf-8"
-        text = raw_bytes.decode(charset, errors="replace")
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.8",
+        "Accept-Encoding": "gzip, deflate",
+        "Connection": "keep-alive",
+    }
+    final_url, hdrs, raw_bytes = _HTTP_POOL.get(url, headers=headers, timeout=timeout)
+    ctype = hdrs.get("content-type", "text/html")
+    cenc = hdrs.get("content-encoding", "").lower()
+    xfo = hdrs.get("x-frame-options", "")
+    csp = hdrs.get("content-security-policy", "")
+    if "gzip" in cenc:
+        try:
+            raw_bytes = gzip.decompress(raw_bytes)
+        except Exception:
+            pass
+    elif "deflate" in cenc:
+        try:
+            raw_bytes = zlib.decompress(raw_bytes)
+        except Exception:
+            pass
+    m_cs = re.search(r"charset=([^\s;]+)", ctype, re.IGNORECASE)
+    charset = m_cs.group(1).strip("\"'") if m_cs else "utf-8"
+    text = raw_bytes.decode(charset, errors="replace")
 
     fetch_ms = round((time.perf_counter() - t0) * 1e3, 1)
     if "json" in ctype.lower() or "text/plain" in ctype.lower():
