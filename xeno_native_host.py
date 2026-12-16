@@ -453,6 +453,8 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
             AutoScaleMode,
             BorderStyle,
             Button,
+            Clipboard,
+            ContextMenuStrip,
             DockStyle,
             FlatStyle,
             FlowDirection,
@@ -473,8 +475,11 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
             TextBox,
             TextImageRelation,
             Timer,
+            ToolStripMenuItem,
+            ToolStripSeparator,
         )
         from Microsoft.Web.WebView2.Core import (  # type: ignore
+            CoreWebView2ContextMenuItemKind,
             CoreWebView2Environment,
             CoreWebView2EnvironmentOptions,
             CoreWebView2WebResourceContext,
@@ -525,7 +530,7 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
     def px(v: int) -> int:
         return int(round(v * dpi_scale))
 
-    form.Text = f"XENO-Browser v6.5 — Razor-Sharp HiDPI · Vector Icons & Live Favicons · C99 Shield · Arc Workspaces [{profile_name}]"
+    form.Text = f"XENO-Browser v6.6 — Full Context Menus · HiDPI · Live Favicons · C99 Shield · Arc Workspaces [{profile_name}]"
     form.Size = Size(px(1440), px(900))
     form.MinimumSize = Size(px(900), px(580))
     form.BackColor = c_bg
@@ -865,6 +870,101 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         except Exception as exc:
             print(f"[xeno-host] attach shield error: {exc}", flush=True)
 
+    def make_dark_menu(entries: List[Any]) -> Any:
+        cms = ContextMenuStrip()
+        cms.BackColor = Color.FromArgb(16, 20, 28)
+        cms.ForeColor = c_text
+        cms.Font = f_small
+        cms.ShowImageMargin = False
+        for entry in entries:
+            if entry is None:
+                cms.Items.Add(ToolStripSeparator())
+                continue
+            lbl, cb = entry
+            mi = ToolStripMenuItem(lbl)
+            mi.BackColor = Color.FromArgb(16, 20, 28)
+            mi.ForeColor = c_text
+            mi.Click += (lambda fn: (lambda _s, _e: fn()))(cb)
+            cms.Items.Add(mi)
+        return cms
+
+    def _copy_text(txt: str) -> None:
+        try:
+            if txt:
+                Clipboard.SetText(txt)
+        except Exception:
+            pass
+
+    def _paste_and_go() -> None:
+        try:
+            if Clipboard.ContainsText():
+                txt = str(Clipboard.GetText() or "").strip()
+                if txt:
+                    navigate_active(txt)
+        except Exception:
+            pass
+
+    url_box.ContextMenuStrip = make_dark_menu([
+        ("Coller et aller (Paste && Go)", _paste_and_go),
+        None,
+        ("Copier l'URL", lambda: _copy_text(url_box.Text)),
+        ("Couper", lambda: url_box.Cut()),
+        ("Coller", lambda: url_box.Paste()),
+        ("Tout sélectionner", lambda: url_box.SelectAll()),
+    ])
+
+    def _attach_webview_context_menu(core: Any, env: Any, ws_id: str) -> None:
+        try:
+            core.Settings.AreDefaultContextMenusEnabled = True
+            core.Settings.AreDevToolsEnabled = True
+
+            def _on_ctx(_s: Any, args: Any) -> None:
+                try:
+                    items = args.MenuItems
+                    target = args.ContextMenuTarget
+                    sep = env.CreateContextMenuItem("", None, CoreWebView2ContextMenuItemKind.Separator)
+                    items.Add(sep)
+
+                    if target is not None and bool(target.HasLinkUri):
+                        link_uri = str(target.LinkUri or "")
+                        if link_uri:
+                            m_tab = env.CreateContextMenuItem("⚡ Ouvrir dans un nouvel onglet XENO", None, CoreWebView2ContextMenuItemKind.Command)
+                            m_tab.CustomItemSelected += (lambda u: (lambda _s2, _e2: add_tab(u, switch=True, ws_id=ws_id)))(link_uri)
+                            items.Add(m_tab)
+
+                            m_sp = env.CreateContextMenuItem("◫ Ouvrir le lien dans Split-View", None, CoreWebView2ContextMenuItemKind.Command)
+                            def _open_link_split(u: str) -> None:
+                                split_url_box.Text = u
+                                if not split_open[0]:
+                                    toggle_split_view()
+                                else:
+                                    _ensure_split_webview(u)
+                            m_sp.CustomItemSelected += (lambda u: (lambda _s2, _e2: _open_link_split(u)))(link_uri)
+                            items.Add(m_sp)
+
+                    m_xl = env.CreateContextMenuItem("⚡ Extraire la page vers XL+XVM Reader", None, CoreWebView2ContextMenuItemKind.Command)
+                    m_xl.CustomItemSelected += lambda _s2, _e2: extract_live_dom_to_xeno()
+                    items.Add(m_xl)
+
+                    m_pip = env.CreateContextMenuItem("📺 Détacher en PiP flottant (Always-on-Top)", None, CoreWebView2ContextMenuItemKind.Command)
+                    m_pip.CustomItemSelected += lambda _s2, _e2: open_floating_pip()
+                    items.Add(m_pip)
+
+                    m_slp = env.CreateContextMenuItem("💤 Mettre cet onglet en veille (XVM mmap)", None, CoreWebView2ContextMenuItemKind.Command)
+                    m_slp.CustomItemSelected += lambda _s2, _e2: sleep_active_tab()
+                    items.Add(m_slp)
+
+                    m_bm = env.CreateContextMenuItem("★ Ajouter aux favoris du Workspace", None, CoreWebView2ContextMenuItemKind.Command)
+                    m_bm.CustomItemSelected += lambda _s2, _e2: bookmark_active_tab()
+                    items.Add(m_bm)
+                except Exception as exc:
+                    print(f"[xeno-host] context menu error: {exc}", flush=True)
+
+            shield_handlers.append(_on_ctx)
+            core.ContextMenuRequested += _on_ctx
+        except Exception as exc:
+            print(f"[xeno-host] attach context menu error: {exc}", flush=True)
+
     form.Resize += _resize_url_box
 
     def _update_autosleep_label() -> None:
@@ -931,6 +1031,27 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
                 icon=_get_cached_fav_bmp(u),
             )
             bb.Click += (lambda target: (lambda _s, _e: navigate_active(target)))(u)
+
+            def _remove_bm(target_url: str, wid_b: str = ws_id) -> None:
+                cur_bms = load_workspace_bookmarks(profile_dir, wid_b)
+                new_bms = [item for item in cur_bms if item.get("url") != target_url]
+                save_workspace_bookmarks(profile_dir, wid_b, new_bms)
+                refresh_workspace_bookmarks()
+
+            def _open_bm_split(target_url: str) -> None:
+                split_url_box.Text = target_url
+                if not split_open[0]:
+                    toggle_split_view()
+                else:
+                    _ensure_split_webview(target_url)
+
+            bb.ContextMenuStrip = make_dark_menu([
+                ("Ouvrir dans un nouvel onglet", (lambda target: lambda: add_tab(target, switch=True))(u)),
+                ("Ouvrir dans Split-View", (lambda target: lambda: _open_bm_split(target))(u)),
+                ("Copier l'URL", (lambda target: lambda: _copy_text(target))(u)),
+                None,
+                ("Supprimer ce favori", (lambda target: lambda: _remove_bm(target))(u)),
+            ])
             bm_strip.Controls.Add(bb)
             _fetch_favicon_async(u, on_loaded=(lambda btn: (lambda bmp: setattr(btn, "Image", bmp) if not btn.IsDisposed else None))(bb))
 
@@ -975,6 +1096,42 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
                 return _on_click
 
             tb.Click += _make_click(idx)
+
+            def _reload_tab_i(i: int) -> None:
+                tl = _cur_tabs()
+                if 0 <= i < len(tl) and tl[i]["wv"] is not None:
+                    tl[i]["wv"].Reload()
+
+            def _dup_tab_i(i: int) -> None:
+                tl = _cur_tabs()
+                if 0 <= i < len(tl):
+                    add_tab(tl[i]["url"], switch=True)
+
+            def _pin_tab_i(i: int) -> None:
+                tl = _cur_tabs()
+                if 0 <= i < len(tl):
+                    tl[i]["pinned"] = not bool(tl[i].get("pinned"))
+                    refresh_sidebar_tabs()
+
+            def _split_tab_i(i: int) -> None:
+                tl = _cur_tabs()
+                if 0 <= i < len(tl):
+                    split_url_box.Text = tl[i]["url"]
+                    if not split_open[0]:
+                        toggle_split_view()
+                    else:
+                        _ensure_split_webview(tl[i]["url"])
+
+            tb.ContextMenuStrip = make_dark_menu([
+                ("Recharger l'onglet", (lambda i: lambda: _reload_tab_i(i))(idx)),
+                ("Dupliquer l'onglet", (lambda i: lambda: _dup_tab_i(i))(idx)),
+                ("Ouvrir dans Split-View", (lambda i: lambda: _split_tab_i(i))(idx)),
+                ("Désépingler" if t.get("pinned") else "Épingler (protéger d'Auto-Sleep)", (lambda i: lambda: _pin_tab_i(i))(idx)),
+                ("Mettre en veille (XVM mmap)", (lambda i: lambda: sleep_tab(i, current_ws[0]))(idx)),
+                ("Copier l'URL", (lambda u_t: lambda: _copy_text(u_t))(t["url"])),
+                None,
+                ("Fermer l'onglet", (lambda i: lambda: close_tab(i))(idx)),
+            ])
             sidebar_tabs_panel.Controls.Add(tb)
             if not t.get("sleeping"):
                 _fetch_favicon_async(
@@ -1161,6 +1318,7 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
                         except Exception:
                             pass
                         _attach_network_shield(core, env)
+                        _attach_webview_context_menu(core, env, ws_id)
                         core.Navigate(initial_url)
                     except Exception as exc:
                         print(f"[xeno-host] _ui_ready error ({initial_url}): {exc}", flush=True)
@@ -1378,6 +1536,7 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
                         if core is not None:
                             core.SourceChanged += lambda _s, _e: setattr(split_url_box, "Text", str(core.Source or ""))
                             _attach_network_shield(core, env)
+                            _attach_webview_context_menu(core, env, ws_id)
                             core.Navigate(initial_url)
                     except Exception:
                         pass
@@ -1469,6 +1628,7 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
                             pwv.DefaultBackgroundColor = c_bg
                             if pwv.CoreWebView2 is not None:
                                 _attach_network_shield(pwv.CoreWebView2, env)
+                                _attach_webview_context_menu(pwv.CoreWebView2, env, ws_id)
                                 pwv.CoreWebView2.Navigate(pip_url)
                         except Exception:
                             pass
