@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """
-XENO-Browser v6.2 — Unified Native Win32 / WebView2 Power-User Host.
+XENO-Browser v6.3 — Unified Native Win32 / WebView2 Power-User Host.
 
 Features:
   - ONE single native dark Obsidian Windows window (DWM Immersive Dark Titlebar #06070a)
+  - Native WebView2 Network Adblock Shield (WebResourceRequested) with live blocked counter & 1-click toggle
+  - Global Ctrl+K Command Palette & XPv4 Semantic Search Overlay across all Workspaces + XVM History
   - Collapsible Arc-Style Vertical Sidebar (Ctrl+B / ☰) + Hot-Switchable Workspaces
     (Perso / Travail / Dev), each with isolated CoreWebView2Environment cookies & bookmarks
   - Intelligent Auto-Sleep (configurable 5m / 10m / 15m / 30m / Off): automatically captures
     idle tabs' DOM to XVM mmap and disposes WebView2 controls to keep RAM < 150 MB
   - Native Side-by-Side Split-View (◫ Split / Ctrl+\) with 2 live WebView2 panes sharing workspace cookies
   - Floating Always-on-Top Picture-in-Picture (📺 PiP / Ctrl+Shift+P) with workspace cookies & opacity toggle
-  - Global native shortcuts: Ctrl+T, Ctrl+W, Ctrl+L, Ctrl+Tab, Ctrl+B, Ctrl+\, Ctrl+Shift+P, F5, F11, Ctrl+Shift+B
+  - Global native shortcuts: Ctrl+K, Ctrl+T, Ctrl+W, Ctrl+L, Ctrl+Tab, Ctrl+B, Ctrl+\, Ctrl+Shift+P, F5, F11, Ctrl+Shift+B
 """
 
 from __future__ import annotations
@@ -199,6 +201,110 @@ def next_auto_sleep_minutes(current: int) -> int:
         return AUTO_SLEEP_CHOICES[0]
 
 
+_LIVE_AD_EXTRA_HOSTS: Tuple[str, ...] = (
+    "ads.tiktok.com",
+    "ads.linkedin.com",
+    "pagead2.googlesyndication.com",
+    "adservice.google.com",
+    "googleads.g.doubleclick.net",
+    "static.ads-twitter.com",
+)
+_LIVE_AD_PATH_RE = re.compile(
+    r"(/pagead/|/api/stats/ads|/ptracking\b|/adserver|/doubleclick|/ads/js/)",
+    re.IGNORECASE,
+)
+
+
+def should_block_webview_request(url: str) -> bool:
+    """Fast, safe network-level ad/tracker filter for Live WebView2 tabs."""
+    if not url:
+        return False
+    u = url.strip().lower()
+    if not u.startswith(("http://", "https://")):
+        return False
+    parsed = urllib.parse.urlparse(u)
+    host = (parsed.hostname or "").lower()
+    if not host or host in ("127.0.0.1", "localhost") or host.endswith("githubassets.com"):
+        return False
+    try:
+        from xeno_adblock import BLOCKED_HOST_TOKENS
+        hosts = BLOCKED_HOST_TOKENS + _LIVE_AD_EXTRA_HOSTS
+    except Exception:
+        hosts = _LIVE_AD_EXTRA_HOSTS
+    for tok in hosts:
+        if host == tok or host.endswith("." + tok):
+            return True
+    if _LIVE_AD_PATH_RE.search(parsed.path or ""):
+        return True
+    return False
+
+
+PALETTE_COMMANDS: List[Dict[str, str]] = [
+    {"kind": "cmd", "id": "toggle_split", "label": "◫ Toggle Native Split-View (Ctrl+\\)", "keywords": "split side view dual"},
+    {"kind": "cmd", "id": "open_pip", "label": "📺 Open Floating Picture-in-Picture (Ctrl+Shift+P)", "keywords": "pip video floating topmost"},
+    {"kind": "cmd", "id": "sleep_tab", "label": "💤 Sleep Active Tab to XVM mmap", "keywords": "sleep hibernate ram xvm"},
+    {"kind": "cmd", "id": "toggle_shield", "label": "🛡 Toggle Live WebView2 Network Adblock Shield", "keywords": "adblock shield tracker ads"},
+    {"kind": "cmd", "id": "toggle_sidebar", "label": "☰ Toggle Arc Vertical Sidebar (Ctrl+B)", "keywords": "sidebar arc panel"},
+    {"kind": "cmd", "id": "extract_dom", "label": "⚡ Extract Live Logged-In DOM to XL+XVM Reader", "keywords": "extract reader dom xl xvm"},
+    {"kind": "cmd", "id": "ws_perso", "label": "🏠 Switch Workspace → Perso", "keywords": "workspace perso profile"},
+    {"kind": "cmd", "id": "ws_travail", "label": "💼 Switch Workspace → Travail", "keywords": "workspace travail work profile"},
+    {"kind": "cmd", "id": "ws_dev", "label": "⚡ Switch Workspace → Dev", "keywords": "workspace dev code profile"},
+]
+
+
+def build_command_palette_results(
+    query: str,
+    workspace_tabs: Dict[str, List[Dict[str, Any]]],
+    history_hits: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """Merge matching tabs across all workspaces, XPv4 semantic history, and quick commands."""
+    q = (query or "").strip().lower()
+    out: List[Dict[str, Any]] = []
+
+    # 1. Matching open/sleeping tabs across all workspaces
+    for ws_id, tlist in workspace_tabs.items():
+        for idx, t in enumerate(tlist):
+            title = str(t.get("title") or t.get("url") or "Tab")
+            url = str(t.get("url") or "")
+            if not q or q in title.lower() or q in url.lower() or q in ws_id:
+                icon = "💤" if t.get("sleeping") else "⬡"
+                out.append({
+                    "kind": "tab",
+                    "ws_id": ws_id,
+                    "idx": idx,
+                    "url": url,
+                    "label": f"{icon} [{ws_id.upper()}] {title[:42]} — {url[:44]}",
+                })
+
+    # 2. XPv4 semantic history hits
+    for h in (history_hits or [])[:6]:
+        u = str(h.get("url") or "")
+        if not u:
+            continue
+        t = str(h.get("title") or u)
+        score = float(h.get("score", 0.0))
+        out.append({
+            "kind": "history",
+            "url": u,
+            "label": f"⚡ XPv4 ({score:.2f}) {t[:42]} — {u[:44]}",
+        })
+
+    # 3. Quick commands
+    for c in PALETTE_COMMANDS:
+        if not q or q in c["label"].lower() or q in c["keywords"]:
+            out.append(dict(c))
+
+    # 4. Direct URL / Google search fallback if query is non-empty
+    if q:
+        out.append({
+            "kind": "navigate",
+            "url": _normalize_nav_url(query),
+            "label": f"🌐 Ouvrir / Rechercher : {query}",
+        })
+
+    return out[:18]
+
+
 def save_session_tabs(path: str, urls: List[str], active_idx: int, local_prefix: str = "") -> None:
     cleaned = [u for u in urls if u and (not local_prefix or not u.startswith(local_prefix))]
     parent = os.path.dirname(os.path.abspath(path))
@@ -252,9 +358,11 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
             FlowLayoutPanel,
             Form,
             FormBorderStyle,
+            FormStartPosition,
             FormWindowState,
             Keys,
             Label,
+            ListBox,
             Orientation,
             Padding,
             Panel,
@@ -262,10 +370,13 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
             TextBox,
             Timer,
         )
-        from Microsoft.Web.WebView2.Core import CoreWebView2Environment  # type: ignore
+        from Microsoft.Web.WebView2.Core import (  # type: ignore
+            CoreWebView2Environment,
+            CoreWebView2WebResourceContext,
+        )
         from Microsoft.Web.WebView2.WinForms import WebView2  # type: ignore
     except Exception as exc:
-        print(f"[xeno-host v6.2] Native WinForms/WebView2 host unavailable ({exc})", flush=True)
+        print(f"[xeno-host v6.3] Native WinForms/WebView2 host unavailable ({exc})", flush=True)
         return False
 
     os.makedirs(profile_dir, exist_ok=True)
@@ -287,7 +398,7 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
     f_mono = Font("Consolas", 10.0, FontStyle.Regular)
 
     form = Form()
-    form.Text = f"XENO-Browser v6.2 — Arc Sidebar · Workspaces · Auto-Sleep · Split · PiP [{profile_name}]"
+    form.Text = f"XENO-Browser v6.3 — Shield · Ctrl+K XPv4 · Arc Workspaces · Auto-Sleep · Split · PiP [{profile_name}]"
     form.Size = Size(1440, 900)
     form.MinimumSize = Size(900, 580)
     form.BackColor = c_bg
@@ -376,17 +487,19 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
     url_box.Margin = Padding(2, 4, 3, 3)
 
     btn_star = make_btn("★", 30, fg=c_brass)
-    btn_go = make_btn("GO", 40, fg=c_brass)
-    btn_split = make_btn("◫ Split", 68, fg=c_cyan)
-    btn_pip = make_btn("📺 PiP", 64, fg=c_emerald)
-    btn_extract = make_btn("⚡ XL+XVM", 82, fg=c_cyan)
-    btn_sleep = make_btn("💤 Sleep", 72, fg=c_muted)
-    btn_hub = make_btn("⚙ Hub", 58, fg=c_brass)
-    btn_jingle = make_btn("♫", 30, fg=c_brass)
+    btn_go = make_btn("GO", 38, fg=c_brass)
+    btn_cmdk = make_btn("⌘K", 38, fg=c_brass)
+    btn_shield = make_btn("🛡 0", 54, fg=c_emerald)
+    btn_split = make_btn("◫ Split", 64, fg=c_cyan)
+    btn_pip = make_btn("📺 PiP", 60, fg=c_emerald)
+    btn_extract = make_btn("⚡ XL", 54, fg=c_cyan)
+    btn_sleep = make_btn("💤", 32, fg=c_muted)
+    btn_hub = make_btn("⚙ Hub", 56, fg=c_brass)
+    btn_jingle = make_btn("♫", 28, fg=c_brass)
 
     for ctrl in (
         btn_sidebar, btn_back, btn_fwd, btn_reload, lock_lbl,
-        url_box, btn_star, btn_go, btn_split, btn_pip,
+        url_box, btn_star, btn_go, btn_cmdk, btn_shield, btn_split, btn_pip,
         btn_extract, btn_sleep, btn_hub, btn_jingle,
     ):
         nav_bar.Controls.Add(ctrl)
@@ -504,6 +617,8 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
     is_fullscreen = [False]
     bm_visible = [True]
     split_open = [False]
+    shield_enabled = [True]
+    shield_blocked = [0]
     split_wv_holder: Dict[str, Any] = {"wv": None, "ws": None}
     pip_forms: List[Any] = []
     ws_buttons: Dict[str, Any] = {}
@@ -533,9 +648,42 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
             lock_lbl.ForeColor = c_muted
 
     def _resize_url_box(_s: Any = None, _e: Any = None) -> None:
-        url_box.Width = max(180, form.ClientSize.Width - 650)
+        url_box.Width = max(160, form.ClientSize.Width - 690)
         if not split_container.Panel2Collapsed:
             split_url_box.Width = max(140, split_container.Panel2.Width - 96)
+
+    def _update_shield_btn() -> None:
+        if shield_enabled[0]:
+            btn_shield.Text = f"🛡 {shield_blocked[0]}"
+            btn_shield.ForeColor = c_emerald
+        else:
+            btn_shield.Text = "🛡 OFF"
+            btn_shield.ForeColor = c_muted
+
+    def toggle_shield(_s: Any = None, _e: Any = None) -> None:
+        shield_enabled[0] = not shield_enabled[0]
+        _update_shield_btn()
+
+    def _attach_network_shield(core: Any, env: Any) -> None:
+        try:
+            core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All)
+
+            def _on_req(_s: Any, args: Any) -> None:
+                if not shield_enabled[0]:
+                    return
+                try:
+                    uri = str(args.Request.Uri or "")
+                    if should_block_webview_request(uri):
+                        args.Response = env.CreateWebResourceResponse(None, 403, "Blocked by XENO Shield", "")
+                        shield_blocked[0] += 1
+                        if shield_blocked[0] <= 20 or shield_blocked[0] % 5 == 0:
+                            form.BeginInvoke(System.Action(_update_shield_btn))
+                except Exception:
+                    pass
+
+            core.WebResourceRequested += _on_req
+        except Exception:
+            pass
 
     form.Resize += _resize_url_box
 
@@ -685,6 +833,7 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
                         core.SourceChanged += _on_nav
                         core.DocumentTitleChanged += _on_title
                         core.NewWindowRequested += _on_new_win
+                        _attach_network_shield(core, env)
                         core.Navigate(initial_url)
                     except Exception:
                         pass
@@ -900,6 +1049,7 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
                         core = swv.CoreWebView2
                         if core is not None:
                             core.SourceChanged += lambda _s, _e: setattr(split_url_box, "Text", str(core.Source or ""))
+                            _attach_network_shield(core, env)
                             core.Navigate(initial_url)
                     except Exception:
                         pass
@@ -990,6 +1140,7 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
                         try:
                             pwv.DefaultBackgroundColor = c_bg
                             if pwv.CoreWebView2 is not None:
+                                _attach_network_shield(pwv.CoreWebView2, env)
                                 pwv.CoreWebView2.Navigate(pip_url)
                         except Exception:
                             pass
@@ -1062,6 +1213,126 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
         save_host_prefs(profile_dir, host_prefs)
         _update_autosleep_label()
 
+    # --- Global Ctrl+K Command Palette & XPv4 Semantic Search Overlay ---
+    def open_command_palette(_s: Any = None, _e: Any = None) -> None:
+        pal = Form()
+        pal.FormBorderStyle = getattr(FormBorderStyle, "None")
+        pal.StartPosition = FormStartPosition.CenterParent
+        pal.Size = Size(680, 420)
+        pal.BackColor = Color.FromArgb(14, 17, 25)
+        pal.ForeColor = c_text
+        pal.TopMost = True
+        pal.Padding = Padding(12, 12, 12, 12)
+
+        hdr = Label()
+        hdr.Dock = DockStyle.Top
+        hdr.Height = 22
+        hdr.Text = "⌘K  XENO COMMAND PALETTE & XPv4 SEMANTIC SEARCH  (Enter = Go · Esc = Close)"
+        hdr.ForeColor = c_brass
+        hdr.Font = f_small
+
+        qbox = TextBox()
+        qbox.Dock = DockStyle.Top
+        qbox.Height = 30
+        qbox.BackColor = c_bg
+        qbox.ForeColor = c_text
+        qbox.Font = f_mono
+        qbox.BorderStyle = BorderStyle.FixedSingle
+
+        lbox = ListBox()
+        lbox.Dock = DockStyle.Fill
+        lbox.BackColor = c_side
+        lbox.ForeColor = c_text
+        lbox.Font = f_ui
+        lbox.BorderStyle = getattr(BorderStyle, "None")
+        lbox.ItemHeight = 26
+
+        pal.Controls.Add(lbox)
+        pal.Controls.Add(qbox)
+        pal.Controls.Add(hdr)
+
+        items_state: List[Dict[str, Any]] = []
+
+        def _render_list(history_hits: Optional[List[Dict[str, Any]]] = None) -> None:
+            res = build_command_palette_results(qbox.Text, workspace_tabs, history_hits=history_hits)
+            items_state.clear()
+            items_state.extend(res)
+            lbox.Items.Clear()
+            for r in items_state:
+                lbox.Items.Add(r["label"])
+            if lbox.Items.Count > 0:
+                lbox.SelectedIndex = 0
+
+        def _fetch_xpv4(q_text: str) -> None:
+            if len(q_text.strip()) < 2:
+                return
+            try:
+                u = local_server_url.rstrip("/") + "/api/search?q=" + urllib.parse.quote(q_text.strip())
+                with urllib.request.urlopen(u, timeout=2.0) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                hits = data.get("results") or []
+                if hits and not pal.IsDisposed:
+                    pal.BeginInvoke(System.Action(lambda: _render_list(hits)))
+            except Exception:
+                pass
+
+        def _on_text(_s2: Any, _e2: Any) -> None:
+            _render_list()
+            threading.Thread(target=_fetch_xpv4, args=(qbox.Text,), daemon=True).start()
+
+        def _execute_selected() -> None:
+            idx = lbox.SelectedIndex
+            if idx < 0 or idx >= len(items_state):
+                pal.Close()
+                return
+            item = items_state[idx]
+            pal.Close()
+            kind = item.get("kind")
+            if kind == "tab":
+                ws_t = item["ws_id"]
+                if ws_t != current_ws[0]:
+                    switch_workspace(ws_t)
+                switch_tab(int(item["idx"]))
+            elif kind in ("history", "navigate"):
+                add_tab(item["url"], switch=True)
+            elif kind == "cmd":
+                cid = item.get("id")
+                if cid == "toggle_split":
+                    toggle_split_view()
+                elif cid == "open_pip":
+                    open_floating_pip()
+                elif cid == "sleep_tab":
+                    sleep_active_tab()
+                elif cid == "toggle_shield":
+                    toggle_shield()
+                elif cid == "toggle_sidebar":
+                    toggle_sidebar()
+                elif cid == "extract_dom":
+                    extract_live_dom_to_xeno()
+                elif cid and cid.startswith("ws_"):
+                    switch_workspace(cid[3:])
+
+        def _pal_keydown(_s2: Any, e2: Any) -> None:
+            if e2.KeyCode == Keys.Escape:
+                e2.SuppressKeyPress = True
+                pal.Close()
+            elif e2.KeyCode == Keys.Enter:
+                e2.SuppressKeyPress = True
+                _execute_selected()
+            elif e2.KeyCode == Keys.Down and lbox.Items.Count > 0:
+                e2.SuppressKeyPress = True
+                lbox.SelectedIndex = (lbox.SelectedIndex + 1) % lbox.Items.Count
+            elif e2.KeyCode == Keys.Up and lbox.Items.Count > 0:
+                e2.SuppressKeyPress = True
+                lbox.SelectedIndex = (lbox.SelectedIndex - 1) % lbox.Items.Count
+
+        qbox.TextChanged += _on_text
+        qbox.KeyDown += _pal_keydown
+        lbox.DoubleClick += lambda _s2, _e2: _execute_selected()
+        lbox.KeyDown += _pal_keydown
+        pal.Shown += lambda _s2, _e2: (_render_list(), qbox.Focus())
+        pal.ShowDialog(form)
+
     # Build Workspace Switcher Buttons
     for wdef in WORKSPACE_DEFS:
         wid = wdef["id"]
@@ -1076,6 +1347,8 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
     btn_autosleep.Click += cycle_autosleep
     btn_star.Click += bookmark_active_tab
     btn_go.Click += lambda _s, _e: navigate_active(url_box.Text)
+    btn_cmdk.Click += open_command_palette
+    btn_shield.Click += toggle_shield
     btn_back.Click += lambda _s, _e: _cur_tabs()[_cur_idx()]["wv"].GoBack() if _cur_tabs() and _cur_tabs()[_cur_idx()]["wv"] and _cur_tabs()[_cur_idx()]["wv"].CanGoBack else None
     btn_fwd.Click += lambda _s, _e: _cur_tabs()[_cur_idx()]["wv"].GoForward() if _cur_tabs() and _cur_tabs()[_cur_idx()]["wv"] and _cur_tabs()[_cur_idx()]["wv"].CanGoForward else None
     btn_reload.Click += lambda _s, _e: _cur_tabs()[_cur_idx()]["wv"].Reload() if _cur_tabs() and _cur_tabs()[_cur_idx()]["wv"] else None
@@ -1101,6 +1374,9 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
         elif e.Control and e.Shift and e.KeyCode == Keys.P:
             e.SuppressKeyPress = True
             open_floating_pip()
+        elif e.Control and e.KeyCode == Keys.K:
+            e.SuppressKeyPress = True
+            open_command_palette()
         elif e.Control and e.KeyCode == Keys.B:
             e.SuppressKeyPress = True
             toggle_sidebar()

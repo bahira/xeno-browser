@@ -124,3 +124,42 @@ def test_v62_workspaces_isolation_bookmarks_and_host_prefs(tmp_path):
     save_host_prefs(base, {"auto_sleep_minutes": 15, "sidebar_visible": False, "active_workspace": "dev"})
     loaded = load_host_prefs(base)
     assert loaded == {"auto_sleep_minutes": 15, "sidebar_visible": False, "active_workspace": "dev"}
+
+
+def test_v63_native_webview2_network_adblock_shield():
+    from xeno_native_host import should_block_webview_request
+
+    # Must block real ad networks & trackers
+    assert should_block_webview_request("https://googleads.g.doubleclick.net/pagead/id") is True
+    assert should_block_webview_request("https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js") is True
+    assert should_block_webview_request("https://www.youtube.com/api/stats/ads?v=abc") is True
+    assert should_block_webview_request("https://static.ads-twitter.com/uwt.js") is True
+    assert should_block_webview_request("https://cdn.taboola.com/libtrc/feed.js") is True
+
+    # Must NEVER break localhost, GitHub assets, YouTube video playback, Google, or X
+    assert should_block_webview_request("http://127.0.0.1:8780/api/health") is False
+    assert should_block_webview_request("https://github.githubassets.com/assets/app.css") is False
+    assert should_block_webview_request("https://www.youtube.com/watch?v=dQw4w9WgXcQ") is False
+    assert should_block_webview_request("https://x.com/home") is False
+    assert should_block_webview_request("https://accounts.google.com/v3/signin") is False
+
+
+def test_v63_global_ctrl_k_command_palette_and_xpv4_merge():
+    from xeno_native_host import build_command_palette_results
+
+    ws_tabs = {
+        "perso": [{"title": "YouTube Music", "url": "https://music.youtube.com/", "sleeping": False}],
+        "dev": [{"title": "bahira/xeno", "url": "https://github.com/bahira/xeno", "sleeping": True}],
+    }
+    xpv4_hits = [
+        {"url": "https://arxiv.org/abs/2501.00001", "title": "XENO BF16 Lossless Paper", "score": 0.94},
+    ]
+    res = build_command_palette_results("xeno", ws_tabs, history_hits=xpv4_hits)
+    kinds = [r["kind"] for r in res]
+    assert "tab" in kinds
+    assert "history" in kinds
+    assert "navigate" in kinds
+    assert any("bahira/xeno" in r["label"] and "💤" in r["label"] for r in res)
+
+    cmd_res = build_command_palette_results("split", ws_tabs)
+    assert any(r.get("kind") == "cmd" and r.get("id") == "toggle_split" for r in cmd_res)
