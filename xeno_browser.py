@@ -1976,6 +1976,13 @@ class BrowserHandler(BaseHTTPRequestHandler):
                     media_backend = "xeno-tans11-5lane"
             except Exception:
                 pass
+            url_shield_backend = "py-fallback"
+            try:
+                import xl_html_shield as _xs
+                if _xs.is_url_blocked_native("https://example.com") is not None:
+                    url_shield_backend = "xl-url-shield-c99"
+            except Exception:
+                pass
             self._send(
                 HTTPStatus.OK,
                 "application/json",
@@ -1986,6 +1993,7 @@ class BrowserHandler(BaseHTTPRequestHandler):
                     "modules_loaded": len(engine.modules.list_modules()),
                     "xeno_media": media_backend,
                     "xl_html_shield": "xl-shield-c99" if is_xl_shield_available() else "py-fallback",
+                    "url_shield": url_shield_backend,
                 }).encode("utf-8"),
             )
         elif path == "/api/ingest-dom":
@@ -2004,6 +2012,30 @@ class BrowserHandler(BaseHTTPRequestHandler):
                 doc = engine.modules.apply_document_hooks(doc)
                 meta = engine.arena.put(u, doc)
                 self._send(HTTPStatus.OK, "application/json", json.dumps({"ingested": True, "url": u, "blocks": len(doc["blocks"]), "pack_meta": meta}).encode("utf-8"))
+            except Exception as exc:
+                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+        elif path == "/api/index-snippet":
+            try:
+                payload = json.loads(raw.decode("utf-8", errors="replace"))
+                u = normalize_input_url(str(payload.get("url", "")))
+                title = str(payload.get("title") or u)[:160]
+                text = str(payload.get("text") or "")[:4000]
+                if u.startswith(("http://", "https://")) and text:
+                    doc = {
+                        "url": u,
+                        "title": title,
+                        "blocks": [{"kind": "p", "text": text, "href": ""}],
+                        "media": [],
+                        "links": [],
+                        "blocked_count": 0,
+                        "fetch_ms": 0.0,
+                        "content_type": "text/plain",
+                        "raw_bytes": len(text.encode("utf-8", errors="replace")),
+                    }
+                    meta = engine.arena.put(u, doc)
+                    self._send(HTTPStatus.OK, "application/json", json.dumps({"indexed": True, "url": u, "pack_meta": meta}).encode("utf-8"))
+                else:
+                    self._send(HTTPStatus.OK, "application/json", json.dumps({"indexed": False}).encode("utf-8"))
             except Exception as exc:
                 self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
         elif path == "/api/update-apply":
@@ -2124,6 +2156,30 @@ class BrowserHandler(BaseHTTPRequestHandler):
                 doc = engine.modules.apply_document_hooks(doc)
                 meta = engine.arena.put(u, doc)
                 self._send(HTTPStatus.OK, "application/json", json.dumps({"ingested": True, "url": u, "blocks": len(doc["blocks"]), "pack_meta": meta}).encode("utf-8"))
+            except Exception as exc:
+                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+        elif path == "/api/index-snippet":
+            try:
+                payload = json.loads(raw.decode("utf-8", errors="replace"))
+                u = normalize_input_url(str(payload.get("url", "")))
+                title = str(payload.get("title") or u)[:160]
+                text = str(payload.get("text") or "")[:4000]
+                if u.startswith(("http://", "https://")) and text:
+                    doc = {
+                        "url": u,
+                        "title": title,
+                        "blocks": [{"kind": "p", "text": text, "href": ""}],
+                        "media": [],
+                        "links": [],
+                        "blocked_count": 0,
+                        "fetch_ms": 0.0,
+                        "content_type": "text/plain",
+                        "raw_bytes": len(text.encode("utf-8", errors="replace")),
+                    }
+                    meta = engine.arena.put(u, doc)
+                    self._send(HTTPStatus.OK, "application/json", json.dumps({"indexed": True, "url": u, "pack_meta": meta}).encode("utf-8"))
+                else:
+                    self._send(HTTPStatus.OK, "application/json", json.dumps({"indexed": False}).encode("utf-8"))
             except Exception as exc:
                 self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
         elif path == "/api/update-apply":

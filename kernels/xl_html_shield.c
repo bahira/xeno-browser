@@ -199,3 +199,100 @@ XL_SHIELD_API size_t xl_html_shield_strip(
     if (blocked_out) *blocked_out = blocked;
     return o;
 }
+
+/* =========================================================================
+ * Native C99 Zero-Allocation Live URL Ad/Tracker Shield (<200 ns/call)
+ * Used by WebView2 WebResourceRequested filter for zero-lag Live browsing.
+ * ========================================================================= */
+static int xl_host_ends_with(const uint8_t *host, size_t hlen, const char *dom, size_t dlen) {
+    if (hlen < dlen) return 0;
+    if (hlen > dlen && host[hlen - dlen - 1u] != '.') return 0;
+    const uint8_t *tail = host + (hlen - dlen);
+    for (size_t k = 0; k < dlen; k++) {
+        if (xl_lower(tail[k]) != (uint8_t)dom[k]) return 0;
+    }
+    return 1;
+}
+
+static int xl_contains_ci(const uint8_t *hay, size_t hlen, const char *needle, size_t nlen) {
+    if (nlen == 0 || hlen < nlen) return 0;
+    for (size_t i = 0; i + nlen <= hlen; i++) {
+        size_t k = 0;
+        while (k < nlen && xl_lower(hay[i + k]) == (uint8_t)needle[k]) k++;
+        if (k == nlen) return 1;
+    }
+    return 0;
+}
+
+XL_SHIELD_API int xl_url_is_blocked(const uint8_t *url, size_t n) {
+    if (!url || n < 10) return 0;
+    size_t pos = 0;
+    /* Must start with http:// or https:// */
+    if (n >= 8 && xl_lower(url[0]) == 'h' && xl_lower(url[1]) == 't' &&
+        xl_lower(url[2]) == 't' && xl_lower(url[3]) == 'p') {
+        if (xl_lower(url[4]) == 's' && url[5] == ':' && url[6] == '/' && url[7] == '/') {
+            pos = 8;
+        } else if (url[4] == ':' && url[5] == '/' && url[6] == '/') {
+            pos = 7;
+        } else {
+            return 0;
+        }
+    } else {
+        return 0;
+    }
+
+    size_t hstart = pos;
+    size_t hend = hstart;
+    while (hend < n && url[hend] != '/' && url[hend] != '?' && url[hend] != '#' && url[hend] != ':') {
+        hend++;
+    }
+    size_t hlen = hend - hstart;
+    if (hlen == 0) return 0;
+    const uint8_t *host = url + hstart;
+
+    /* Fast allowlist: localhost, 127.0.0.1, githubassets.com */
+    if ((hlen == 9 && xl_host_ends_with(host, hlen, "localhost", 9)) ||
+        (hlen == 9 && xl_host_ends_with(host, hlen, "127.0.0.1", 9)) ||
+        xl_host_ends_with(host, hlen, "githubassets.com", 16)) {
+        return 0;
+    }
+
+    static const char *const AD_DOMAINS[] = {
+        "doubleclick.net", "googlesyndication.com", "googleadservices.com",
+        "googletagmanager.com", "google-analytics.com", "analytics.google.com",
+        "facebook.net", "ads.twitter.com", "static.ads-twitter.com",
+        "taboola.com", "outbrain.com", "criteo.com", "adnxs.com",
+        "scorecardresearch.com", "quantserve.com", "hotjar.com",
+        "mixpanel.com", "segment.io", "amplitude.com", "newrelic.com",
+        "sentry.io", "amazon-adsystem.com", "pubmatic.com",
+        "rubiconproject.com", "openx.net", "casalemedia.com",
+        "adsrvr.org", "moatads.com", "ads.tiktok.com", "ads.linkedin.com",
+        "adservice.google.com"
+    };
+    const size_t n_doms = sizeof(AD_DOMAINS) / sizeof(AD_DOMAINS[0]);
+    for (size_t d = 0; d < n_doms; d++) {
+        if (xl_host_ends_with(host, hlen, AD_DOMAINS[d], strlen(AD_DOMAINS[d]))) {
+            return 1;
+        }
+    }
+
+    /* Check path portion for YouTube/Web ad endpoints */
+    size_t pstart = hend;
+    while (pstart < n && url[pstart] != '/') pstart++;
+    if (pstart < n) {
+        size_t pend = pstart;
+        while (pend < n && url[pend] != '?' && url[pend] != '#') pend++;
+        const uint8_t *path = url + pstart;
+        size_t plen = pend - pstart;
+        static const char *const AD_PATHS[] = {
+            "/pagead/", "/api/stats/ads", "/ptracking", "/adserver", "/doubleclick", "/ads/js/"
+        };
+        const size_t n_paths = sizeof(AD_PATHS) / sizeof(AD_PATHS[0]);
+        for (size_t p = 0; p < n_paths; p++) {
+            if (xl_contains_ci(path, plen, AD_PATHS[p], strlen(AD_PATHS[p]))) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}

@@ -163,3 +163,54 @@ def test_v63_global_ctrl_k_command_palette_and_xpv4_merge():
 
     cmd_res = build_command_palette_results("split", ws_tabs)
     assert any(r.get("kind") == "cmd" and r.get("id") == "toggle_split" for r in cmd_res)
+
+
+def test_v64_c99_native_url_shield_and_gpu_args():
+    import xl_html_shield
+    from xeno_native_host import WEBVIEW2_GPU_PERF_ARGS, should_block_webview_request
+
+    assert "--enable-gpu-rasterization" in WEBVIEW2_GPU_PERF_ARGS
+    assert "--enable-zero-copy" in WEBVIEW2_GPU_PERF_ARGS
+    native_res = xl_html_shield.is_url_blocked_native("https://googleads.g.doubleclick.net/pagead/id")
+    if native_res is not None:
+        assert native_res is True
+        assert xl_html_shield.is_url_blocked_native("https://x.com/home") is False
+        assert xl_html_shield.is_url_blocked_native("https://github.githubassets.com/assets/app.css") is False
+    assert should_block_webview_request("https://googleads.g.doubleclick.net/pagead/id") is True
+    assert should_block_webview_request("https://x.com/home") is False
+
+
+def test_v64_live_background_xpv4_index_snippet_endpoint():
+    eng = XenoBrowserEngine(xvm_budget_bytes=128 * 1024, profile="test_v64")
+    srv = BrowserServer(("127.0.0.1", 0), eng)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        payload = {
+            "url": "https://threejs.org/examples/",
+            "title": "Three.js WebGL GPU Examples",
+            "text": "Interactive WebGL shaders, instanced meshes, bloom postprocessing and 60fps GPU rasterization.",
+        }
+        req = urllib.request.Request(
+            f"{base}/api/index-snippet",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req) as r:
+            res = json.loads(r.read().decode("utf-8"))
+            assert res["indexed"] is True
+
+        # Verify immediately searchable via Ctrl+K /api/search XPv4!
+        with urllib.request.urlopen(f"{base}/api/search?q=WebGL+shaders+GPU") as r:
+            sres = json.loads(r.read().decode("utf-8"))
+            assert any(h["url"] == "https://threejs.org/examples/" for h in sres["results"])
+
+        # Verify /api/health reports url_shield backend
+        with urllib.request.urlopen(f"{base}/api/health") as r:
+            h = json.loads(r.read().decode("utf-8"))
+            assert h["url_shield"] in ("xl-url-shield-c99", "py-fallback")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        eng.close()

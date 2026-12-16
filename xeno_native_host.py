@@ -215,10 +215,25 @@ _LIVE_AD_PATH_RE = re.compile(
 )
 
 
+WEBVIEW2_GPU_PERF_ARGS = (
+    "--enable-gpu-rasterization --enable-zero-copy --ignore-gpu-blocklist "
+    "--enable-accelerated-2d-canvas --enable-smooth-scrolling"
+)
+
+try:
+    from xl_html_shield import is_url_blocked_native as _c99_url_is_blocked
+except Exception:
+    _c99_url_is_blocked = None  # type: ignore
+
+
 def should_block_webview_request(url: str) -> bool:
-    """Fast, safe network-level ad/tracker filter for Live WebView2 tabs."""
+    """Fast, safe network-level ad/tracker filter for Live WebView2 tabs (C99 native fast-path)."""
     if not url:
         return False
+    if _c99_url_is_blocked is not None:
+        res = _c99_url_is_blocked(url)
+        if res is not None:
+            return res
     u = url.strip().lower()
     if not u.startswith(("http://", "https://")):
         return False
@@ -394,6 +409,7 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         )
         from Microsoft.Web.WebView2.Core import (  # type: ignore
             CoreWebView2Environment,
+            CoreWebView2EnvironmentOptions,
             CoreWebView2WebResourceContext,
         )
         from Microsoft.Web.WebView2.WinForms import WebView2  # type: ignore
@@ -420,7 +436,7 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
     f_mono = Font("Consolas", 10.0, FontStyle.Regular)
 
     form = Form()
-    form.Text = f"XENO-Browser v6.3 — Shield · Ctrl+K XPv4 · Arc Workspaces · Auto-Sleep · Split · PiP [{profile_name}]"
+    form.Text = f"XENO-Browser v6.4 — GPU WebGL · C99 Shield · XPv4 Auto-Index · Arc Workspaces · Split · PiP [{profile_name}]"
     form.Size = Size(1440, 900)
     form.MinimumSize = Size(900, 580)
     form.BackColor = c_bg
@@ -803,7 +819,11 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         env_waiters[ws_id] = [on_ready]
         ws_dir = workspace_profile_dir(profile_dir, ws_id)
         os.makedirs(ws_dir, exist_ok=True)
-        env_task = CoreWebView2Environment.CreateAsync(None, ws_dir, None)
+        try:
+            env_opts = CoreWebView2EnvironmentOptions(WEBVIEW2_GPU_PERF_ARGS)
+        except Exception:
+            env_opts = None
+        env_task = CoreWebView2Environment.CreateAsync(None, ws_dir, env_opts)
 
         def _after_env(t_env: Any) -> None:
             try:
@@ -869,12 +889,47 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
                         def _on_start(_s: Any, _e: Any) -> None:
                             load_bar.BackColor = _ws_accent_color(current_ws[0])
 
+                        indexed_urls: Dict[str, float] = {}
+
                         def _on_done(_s: Any, e: Any) -> None:
                             load_bar.BackColor = c_bar
                             try:
                                 ok = bool(e.IsSuccess)
                                 u_now = str(core.Source or tab["url"])
                                 print(f"[xeno-host] NAV {'OK' if ok else 'ERR'} ({ws_id}): {u_now}", flush=True)
+                                # Silent background XPv4 semantic auto-indexing for Ctrl+K!
+                                now_t = time.time()
+                                if (
+                                    ok
+                                    and u_now.startswith(("http://", "https://"))
+                                    and not u_now.startswith(local_server_url.rstrip("/"))
+                                    and (now_t - indexed_urls.get(u_now, 0.0)) > 120.0
+                                ):
+                                    indexed_urls[u_now] = now_t
+                                    js = 'JSON.stringify({title: document.title || "", text: (document.body ? document.body.innerText : "").slice(0, 3500)})'
+                                    tk = core.ExecuteScriptAsync(js)
+
+                                    def _send_snippet(res_tk: Any) -> None:
+                                        try:
+                                            raw_s = json.loads(str(res_tk.Result or '""'))
+                                            info = json.loads(raw_s) if isinstance(raw_s, str) and raw_s else {}
+                                            txt = str(info.get("text") or "").strip()
+                                            if len(txt) >= 24:
+                                                req = urllib.request.Request(
+                                                    local_server_url.rstrip("/") + "/api/index-snippet",
+                                                    data=json.dumps({
+                                                        "url": u_now,
+                                                        "title": str(info.get("title") or tab["title"] or u_now),
+                                                        "text": txt,
+                                                    }).encode("utf-8"),
+                                                    headers={"Content-Type": "application/json"},
+                                                    method="POST",
+                                                )
+                                                urllib.request.urlopen(req, timeout=3.0).read()
+                                        except Exception:
+                                            pass
+
+                                    tk.ContinueWith(System.Action[System.Threading.Tasks.Task[System.String]](_send_snippet))
                             except Exception:
                                 pass
 
