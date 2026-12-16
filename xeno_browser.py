@@ -22,9 +22,12 @@ import concurrent.futures
 import json
 import os
 import re
+import shutil
 import signal
 import ssl
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -1170,20 +1173,102 @@ class BrowserServer(ThreadingHTTPServer):
         super().__init__(addr, BrowserHandler)
 
 
+def _find_app_mode_browser() -> Optional[str]:
+    """Find a Chromium/Edge binary capable of --app= standalone frameless windows."""
+    candidates: List[str] = []
+    if sys.platform == "win32":
+        pf = os.environ.get("PROGRAMFILES", r"C:\Program Files")
+        pf86 = os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")
+        local = os.environ.get("LOCALAPPDATA", "")
+        candidates = [
+            os.path.join(pf86, r"Microsoft\Edge\Application\msedge.exe"),
+            os.path.join(pf, r"Microsoft\Edge\Application\msedge.exe"),
+            os.path.join(pf, r"Google\Chrome\Application\chrome.exe"),
+            os.path.join(pf86, r"Google\Chrome\Application\chrome.exe"),
+            os.path.join(local, r"Google\Chrome\Application\chrome.exe"),
+            os.path.join(pf, r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+        ]
+    elif sys.platform == "darwin":
+        candidates = [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        ]
+    else:
+        for name in ("google-chrome", "chromium", "chromium-browser", "microsoft-edge", "brave-browser"):
+            found = shutil.which(name)
+            if found:
+                candidates.append(found)
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    return None
+
+
+def _run_desktop_window(url: str) -> bool:
+    """
+    Launch XENO-Browser directly in a standalone native desktop window.
+    Tier 1: pywebview (Windows WebView2 / macOS WKWebView / Linux WebKitGTK)
+    Tier 2: Standalone frameless --app= window (Edge / Chrome / Brave)
+    Returns True if a blocking desktop window ran to completion.
+    """
+    try:
+        import webview  # type: ignore
+
+        webview.create_window(
+            title="XENO-Browser v2 — XL + XVM",
+            url=url,
+            width=1340,
+            height=880,
+            min_size=(820, 560),
+            background_color="#06070a",
+            text_select=True,
+        )
+        webview.start(private_mode=False)
+        return True
+    except Exception as exc:
+        print(f"[xeno-browser v2] Native webview unavailable ({exc}); trying standalone app window...", flush=True)
+
+    browser_bin = _find_app_mode_browser()
+    if browser_bin:
+        profile_dir = tempfile.mkdtemp(prefix="xeno_browser_app_")
+        try:
+            cmd = [
+                browser_bin,
+                f"--app={url}",
+                "--window-size=1340,880",
+                f"--user-data-dir={profile_dir}",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-features=TranslateUI",
+            ]
+            proc = subprocess.Popen(cmd)
+            proc.wait()
+            return True
+        except Exception as exc:
+            print(f"[xeno-browser v2] Standalone app window failed ({exc}); falling back to browser tab.", flush=True)
+        finally:
+            shutil.rmtree(profile_dir, ignore_errors=True)
+    return False
+
+
 def main() -> int:
+    is_frozen = bool(getattr(sys, "frozen", False))
     ap = argparse.ArgumentParser(description="XENO-Browser v2 (XL + XVM + Media Theater)")
     ap.add_argument("--host", default=DEFAULT_HOST)
-    ap.add_argument("--port", type=int, default=DEFAULT_PORT)
+    ap.add_argument("--port", type=int, default=None, help="Bind port (default: 0 in desktop mode, 8780 in server mode)")
     ap.add_argument("--xvm-budget-kb", type=int, default=2048, help="XVM live RAM window in KiB (default: 2048)")
-    ap.add_argument("--open", dest="open_browser", action="store_true", default=bool(getattr(sys, "frozen", False)))
+    mode_grp = ap.add_mutually_exclusive_group()
+    mode_grp.add_argument("--desktop", dest="desktop", action="store_true", default=is_frozen, help="Launch as standalone native desktop window (default for .exe)")
+    mode_grp.add_argument("--server", dest="desktop", action="store_false", help="Run as local HTTP server only")
+    ap.add_argument("--open", dest="open_browser", action="store_true", default=False, help="Open in default web browser (server mode)")
     args = ap.parse_args()
 
+    bind_port = args.port if args.port is not None else (0 if args.desktop else DEFAULT_PORT)
     engine = XenoBrowserEngine(xvm_budget_bytes=args.xvm_budget_kb * 1024)
-    srv = BrowserServer((args.host, args.port), engine)
+    srv = BrowserServer((args.host, bind_port), engine)
     url = f"http://{args.host}:{srv.server_address[1]}/"
-    print(f"[xeno-browser v2] Serving on {url} | XVM window = {args.xvm_budget_kb} KiB | XL = {engine.arena.stats()['engine']}", flush=True)
-    if args.open_browser:
-        threading.Timer(0.3, lambda: webbrowser.open(url)).start()
+    print(f"[xeno-browser v2] Serving on {url} | mode = {'desktop' if args.desktop else 'server'} | XVM window = {args.xvm_budget_kb} KiB | XL = {engine.arena.stats()['engine']}", flush=True)
 
     def _stop(_sig: int, _frm: Any) -> None:
         threading.Thread(target=srv.shutdown, daemon=True).start()
@@ -1191,6 +1276,23 @@ def main() -> int:
     signal.signal(signal.SIGINT, _stop)
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, _stop)
+
+    if args.desktop:
+        srv_thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.25}, daemon=True)
+        srv_thread.start()
+        try:
+            launched = _run_desktop_window(url)
+            if not launched:
+                webbrowser.open(url)
+                srv_thread.join()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            engine.close()
+        return 0
+
+    if args.open_browser:
+        threading.Timer(0.3, lambda: webbrowser.open(url)).start()
     try:
         srv.serve_forever(poll_interval=0.25)
     finally:

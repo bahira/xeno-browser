@@ -46,20 +46,27 @@ jobs:
       - name: Build standalone single-file binary via PyInstaller
         shell: bash
         run: |
-          python -m pip install -q pyinstaller
+          python -m pip install -q pyinstaller pywebview
+          WINDOW_FLAG=""
+          ICON_FLAG=""
           if [ "${{ matrix.is_win }}" = "true" ]; then
             SEP=";"
             XL_DATA="kernels/xl_browser.dll${SEP}kernels"
+            WINDOW_FLAG="--windowed"
+            ICON_FLAG="--icon assets/xeno_browser.ico"
           elif [ "$(uname)" = "Darwin" ]; then
             SEP=":"
             XL_DATA="kernels/libxl_browser.dylib${SEP}kernels"
+            WINDOW_FLAG="--windowed"
           else
             SEP=":"
             XL_DATA="kernels/libxl_browser.so${SEP}kernels"
           fi
-          pyinstaller --onefile --clean --name "${{ matrix.artifact }}" \
+          python -m PyInstaller --onefile --clean ${WINDOW_FLAG} ${ICON_FLAG} --name "${{ matrix.artifact }}" \
             --add-data "assets/xeno_icons_sheet.png${SEP}assets" \
             --add-data "${XL_DATA}" \
+            --exclude-module numpy --exclude-module PIL --exclude-module tkinter --exclude-module pytest \
+            --exclude-module PyQt5 --exclude-module PyQt6 --exclude-module PySide6 \
             xeno_browser.py
           # On Windows PyInstaller appends .exe if not already present; normalize path
           if [ -f "dist/${{ matrix.artifact }}.exe" ]; then
