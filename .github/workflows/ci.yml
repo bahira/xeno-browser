@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build native C99 XL browser runtime
+        run: cc -O3 -Wall -Wextra -Werror -shared -fPIC kernels/xl_browser_runtime.c -o kernels/libxl_browser.so
+      - name: Run pytest (with native xl-c99 backend)
+        run: |
+          pip install -q pytest
+          pytest -v
+
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run pytest (Python parity backend)
+        run: |
+          pip install -q pytest
+          pytest -v

@@ -1,0 +1,39 @@
+// layout_cull.xl — Genuine XL (xeno-lang) AABB viewport layout & culling kernel
+// Computes vertical flow coordinates (y0, y1) for statically shaped DOM blocks
+// and outputs an exact visibility mask for [scroll_y, scroll_y + view_h].
+
+const XL_MAX_BLOCKS: usize = 4096
+
+@export
+fn xl_layout_and_cull(
+  heights: f32[XL_MAX_BLOCKS],
+  margins: f32[XL_MAX_BLOCKS],
+  y_top: f32[XL_MAX_BLOCKS],
+  y_bot: f32[XL_MAX_BLOCKS],
+  visible: u8[XL_MAX_BLOCKS],
+  n_blocks: usize,
+  scroll_y: f32,
+  view_h: f32
+) -> usize {
+  let cursor: f32 = 0.0
+  let v_top: f32 = scroll_y
+  let v_bot: f32 = scroll_y + view_h
+  let n_vis: usize = 0
+  for i in 0..XL_MAX_BLOCKS {
+    if i < n_blocks {
+      let top: f32 = cursor
+      let bot: f32 = top + heights[i]
+      y_top[i] = top
+      y_bot[i] = bot
+      cursor = bot + margins[i]
+      // Exact 1D AABB overlap test: zero false negatives
+      if bot >= v_top && top <= v_bot {
+        visible[i] = 1
+        n_vis += 1
+      } else {
+        visible[i] = 0
+      }
+    }
+  }
+  return n_vis
+}
