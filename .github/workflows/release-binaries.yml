@@ -78,6 +78,7 @@ jobs:
             --add-data "assets/xeno_icons_sheet.png${SEP}assets" \
             --add-data "assets/xeno_jingle.xaud${SEP}assets" \
             --add-data "assets/xeno_jingle.wav${SEP}assets" \
+            --add-data "modules${SEP}modules" \
             --add-data "${XL_DATA}" \
             --add-data "${XS_DATA}" \
             --add-data "${XM_DATA}" \

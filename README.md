@@ -1,4 +1,4 @@
-# XENO-Browser v3.3 (`XL` + `XVM mmap` + `XENO-MEDIA v2 tANS-11`)
+# XENO-Browser v4.0 (`XL` + `XVM mmap` + `XENO-MEDIA v2` + `Modular Extensions`)
 
 [![CI](https://github.com/bahira/xeno-browser/actions/workflows/ci.yml/badge.svg)](https://github.com/bahira/xeno-browser/actions/workflows/ci.yml)
 [![Release Binaries](https://github.com/bahira/xeno-browser/actions/workflows/release-binaries.yml/badge.svg)](https://github.com/bahira/xeno-browser/releases)

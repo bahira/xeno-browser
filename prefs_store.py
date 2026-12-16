@@ -102,3 +102,72 @@ class PrefsStore:
         host = (urllib.parse.urlparse(url).hostname or "").lower()
         with self._lock:
             return host in self._data["always_live"]
+
+    def import_chromium_bookmarks(self, custom_paths: List[str] | None = None, limit: int = 32) -> Dict[str, Any]:
+        """
+        Safely import non-encrypted bookmarks from Chrome / Edge JSON Bookmarks files.
+        Never touches encrypted passwords or cookies.
+        """
+        paths = list(custom_paths or [])
+        if not paths:
+            local = os.environ.get("LOCALAPPDATA", "")
+            home = os.path.expanduser("~")
+            paths = [
+                os.path.join(local, r"Google\Chrome\User Data\Default\Bookmarks"),
+                os.path.join(local, r"Microsoft\Edge\User Data\Default\Bookmarks"),
+                os.path.join(home, ".config/google-chrome/Default/Bookmarks"),
+                os.path.join(home, ".config/chromium/Default/Bookmarks"),
+                os.path.join(home, "Library/Application Support/Google/Chrome/Default/Bookmarks"),
+            ]
+
+        found_items: List[Dict[str, str]] = []
+        sources: List[str] = []
+
+        def _walk(node: Any) -> None:
+            if isinstance(node, dict):
+                if node.get("type") == "url" and isinstance(node.get("url"), str):
+                    u = node["url"].strip()
+                    if u.startswith(("http://", "https://")):
+                        found_items.append({
+                            "title": str(node.get("name", u))[:32],
+                            "url": u,
+                        })
+                for child in node.get("children", []) or []:
+                    _walk(child)
+
+        for p in paths:
+            if p and os.path.isfile(p):
+                try:
+                    with open(p, "r", encoding="utf-8", errors="replace") as fh:
+                        tree = json.load(fh)
+                    roots = tree.get("roots", {})
+                    for rnode in roots.values():
+                        _walk(rnode)
+                    sources.append(os.path.basename(os.path.dirname(os.path.dirname(p))))
+                except Exception:
+                    continue
+
+        added = 0
+        with self._lock:
+            existing = {b.get("url") for b in self._data["bookmarks"]}
+            for item in found_items:
+                if added >= limit or len(self._data["bookmarks"]) >= 64:
+                    break
+                if item["url"] not in existing:
+                    self._data["bookmarks"].append(item)
+                    existing.add(item["url"])
+                    added += 1
+            if added > 0:
+                self._save_locked()
+            return {
+                "imported": added,
+                "total": len(self._data["bookmarks"]),
+                "sources": sources,
+                "bookmarks": list(self._data["bookmarks"]),
+            }
+
+
+def sanitize_profile_name(name: str) -> str:
+    clean = "".join(c for c in (name or "default").lower() if c.isalnum() or c in ("-", "_"))
+    return clean[:32] or "default"
+

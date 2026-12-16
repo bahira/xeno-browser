@@ -42,7 +42,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from prefs_store import PrefsStore
+from prefs_store import PrefsStore, sanitize_profile_name
 from session_recorder import SessionRecorder, classify_site_format
 from xeno_adblock import (
     classify_media_url,
@@ -50,6 +50,7 @@ from xeno_adblock import (
     is_blocked_url,
     is_ui_chrome_image,
 )
+from xeno_modules import ModuleManager
 from xl_html_shield import is_native_available as is_xl_shield_available, strip_html_bloat
 from xvm_arena import XVMPageArena, xl_layout_and_cull
 
@@ -481,21 +482,32 @@ def fetch_and_parse(url: str, timeout: float = 10.0) -> Dict[str, Any]:
 # Browser Engine State (XVM Arena + XL Culling + Speculative Prefetcher)
 # ---------------------------------------------------------------------------
 class XenoBrowserEngine:
-    def __init__(self, xvm_budget_bytes: int = 2 * 1024 * 1024, vault_path: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        xvm_budget_bytes: int = 2 * 1024 * 1024,
+        vault_path: Optional[str] = None,
+        profile: str = "default",
+    ) -> None:
+        self.profile = sanitize_profile_name(profile)
         self.arena = XVMPageArena(budget_bytes=xvm_budget_bytes, vault_path=vault_path)
         self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="xvm-prefetch")
         self._inflight: Set[str] = set()
         self._pf_lock = threading.Lock()
         self.prefetched_count = 0
         self.total_blocked = 0
+        app_root = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
         if getattr(sys, "frozen", False):
-            logs_root = os.path.join(os.environ.get("LOCALAPPDATA", tempfile.gettempdir()), "XENO-Browser", "sessions")
-            prefs_path = os.path.join(os.environ.get("LOCALAPPDATA", tempfile.gettempdir()), "XENO-Browser", "prefs.json")
+            prof_base = os.path.join(os.environ.get("LOCALAPPDATA", tempfile.gettempdir()), "XENO-Browser", "profiles", self.profile)
+            logs_root = os.path.join(prof_base, "sessions")
+            prefs_path = os.path.join(prof_base, "prefs.json")
+            user_mods = os.path.join(os.environ.get("LOCALAPPDATA", tempfile.gettempdir()), "XENO-Browser", "modules")
         else:
             logs_root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "sessions")
-            prefs_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "prefs.json")
+            prefs_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", f"prefs_{self.profile}.json")
+            user_mods = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "modules")
         self.recorder = SessionRecorder(logs_root)
         self.prefs = PrefsStore(prefs_path)
+        self.modules = ModuleManager([os.path.join(app_root, "modules"), user_mods])
 
     def prefetch_async(self, raw_url: str) -> bool:
         url = normalize_input_url(raw_url)
@@ -532,17 +544,46 @@ class XenoBrowserEngine:
         bypass_cache: bool = False,
         speculate: bool = True,
     ) -> Dict[str, Any]:
-        url = normalize_input_url(raw_url)
+        url = self.modules.apply_url_hooks(normalize_input_url(raw_url))
         from_xvm = False
         doc = None if bypass_cache else self.arena.get(url)
         if doc is not None:
             from_xvm = True
             pack_meta = None
         else:
-            doc = fetch_and_parse(url)
-            pack_meta = self.arena.put(doc["url"], doc)
-            if doc["url"] != url:
-                self.arena.put(url, doc)
+            try:
+                doc = fetch_and_parse(url)
+            except urllib.error.HTTPError as exc:
+                if exc.code in (403, 429, 503):
+                    doc = {
+                        "url": url,
+                        "title": f"Human Verification / Protected Site (HTTP {exc.code})",
+                        "blocks": [{
+                            "tag": "p",
+                            "text": f"This site returned HTTP {exc.code} (Cloudflare / anti-bot / JS verification). Open it directly in XENO's Native WebView2 Live Window to complete human verification with persistent cookies.",
+                            "links": [],
+                            "height": 64.0,
+                            "margin": 12.0,
+                        }],
+                        "media": [],
+                        "link_count": 0,
+                        "top_links": [],
+                        "blocked_count": 0,
+                        "bloat_stripped_pct": 0.0,
+                        "raw_html_bytes": 0,
+                        "fetch_ms": 0.0,
+                        "content_type": "text/html",
+                        "human_verification_required": True,
+                    }
+                else:
+                    raise
+            doc = self.modules.apply_document_hooks(doc)
+            if not doc.get("human_verification_required"):
+                pack_meta = self.arena.put(doc["url"], doc)
+                if doc["url"] != url:
+                    self.arena.put(url, doc)
+            else:
+                pack_meta = None
             with self._pf_lock:
                 self.total_blocked += int(doc.get("blocked_count", 0))
 
@@ -576,6 +617,10 @@ class XenoBrowserEngine:
             x_frame_options=doc.get("x_frame_options", ""),
             csp=doc.get("csp", ""),
         )
+        if doc.get("human_verification_required") or self.prefs.is_always_live(doc["url"]):
+            diag["requires_live_webview"] = True
+        if doc.get("human_verification_required"):
+            diag["format"] = "human_verification"
         self.recorder.record({
             "url": doc["url"],
             "title": doc.get("title", "")[:120],
@@ -609,6 +654,7 @@ class XenoBrowserEngine:
             "link_count": doc.get("link_count", 0),
             "media": doc.get("media", []),
             "pack_meta": pack_meta,
+            "reading_stats": doc.get("reading_stats", ""),
             "diagnostics": diag,
             "xl": {
                 "backend": xl_backend,
@@ -906,6 +952,7 @@ BROWSER_HTML = r"""<!DOCTYPE html>
       <button class="nbtn" id="modeXl"><span class="x-sprite i-ci" style="--sz:15px;"></span> XL</button>
       <button class="nbtn" id="modeXvm"><span class="x-sprite i-xvm" style="--sz:15px;"></span> XVM</button>
       <button class="nbtn" id="modeLogs" title="Session & Bug Telemetry Logs">📋 Logs</button>
+      <button class="nbtn" id="modeMods" title="Modular Extensions & Plugins">🧩 Modules</button>
     </div>
     <div class="bookmarks-row">
       <div class="bm-list" id="bmList">
@@ -916,6 +963,7 @@ BROWSER_HTML = r"""<!DOCTYPE html>
         <span class="bm" data-url="https://www.youtube.com/watch?v=aircAruvnKk">YT Theater Demo</span>
       </div>
       <div class="tel-strip">
+        <span class="tel-pill brass" id="importBmBtn" style="cursor:pointer;" title="Import Chrome / Edge bookmarks">📥 Import</span>
         <span class="tel-pill green" id="telUpdate" style="display:none;cursor:pointer;">⬆ Update</span>
         <span class="tel-pill rose" id="telShield">SHIELD: 0 blocked</span>
         <span class="tel-pill brass" id="telXl">XL: idle</span>
@@ -1304,9 +1352,32 @@ BROWSER_HTML = r"""<!DOCTYPE html>
       return;
     }
 
+    if (viewMode === "mods") {
+      pageSheet.innerHTML = `<h1 class="page-h1">🧩 Modular Extension Engine</h1><p class="page-p">Loading modules...</p>`;
+      fetch("/api/modules").then((r) => r.json()).then((m) => {
+        const rows = (m.modules || []).map((mod) =>
+          `<tr><td><b>${esc(mod.name)}</b> <span style="color:var(--muted);">v${esc(mod.version)}</span></td><td>${esc(mod.description)}</td><td>${mod.runs}</td><td><button class="nbtn ${mod.enabled ? 'active' : ''}" data-mod="${esc(mod.id)}">${mod.enabled ? 'ON' : 'OFF'}</button></td></tr>`
+        ).join("");
+        pageSheet.innerHTML = `<h1 class="page-h1">🧩 Modular Extension Engine (Profile: ${esc(m.profile || "default")})</h1>
+          <p class="page-p">Drop any <code>mod_*.py</code> file into <code>modules/</code> with <code>XENO_MODULE</code> + <code>on_url</code> / <code>on_document</code> hooks to extend XENO-Browser!</p>
+          <table class="inspector-table"><thead><tr><th>Module</th><th>Description</th><th>Runs</th><th>State</th></tr></thead><tbody>${rows}</tbody></table>`;
+        pageSheet.querySelectorAll("button[data-mod]").forEach((btn) => {
+          btn.onclick = async () => {
+            await fetch("/api/modules/toggle", {
+              method: "POST", headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ id: btn.getAttribute("data-mod") }),
+            });
+            renderPage();
+          };
+        });
+      });
+      return;
+    }
+
     // Reader mode
     const diag = d.diagnostics || {};
-    let htmlOut = `<div style="font-size:11px;color:var(--muted);margin-bottom:8px;">${esc(d.url)} · <span style="color:var(--cyan);">${esc(diag.format || "html_ssr")}</span></div>`;
+    const rStats = d.reading_stats ? ` · <span style="color:var(--brass-hi);">${esc(d.reading_stats)}</span>` : "";
+    let htmlOut = `<div style="font-size:11px;color:var(--muted);margin-bottom:8px;">${esc(d.url)} · <span style="color:var(--cyan);">${esc(diag.format || "html_ssr")}</span>${rStats}</div>`;
     if (diag.requires_live_webview) {
       htmlOut += `<div class="page-quote" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
         <span><b>Interactive / Auth Site Detected (${esc(diag.format)}):</b> For Google sign-in, forms, or full JS apps, open in Native Live WebView2.</span>
@@ -1365,7 +1436,7 @@ BROWSER_HTML = r"""<!DOCTYPE html>
 
   function setMode(m) {
     viewMode = m;
-    ["Reader", "Live", "Media", "Xl", "Xvm", "Logs"].forEach((k) => {
+    ["Reader", "Live", "Media", "Xl", "Xvm", "Logs", "Mods"].forEach((k) => {
       const el = document.getElementById("mode" + k);
       if (el) el.classList.toggle("active", k.toLowerCase() === m);
     });
@@ -1503,6 +1574,19 @@ BROWSER_HTML = r"""<!DOCTYPE html>
   }).catch(() => {});
   loadPrefs();
 
+  document.getElementById("importBmBtn").onclick = async () => {
+    const btn = document.getElementById("importBmBtn");
+    btn.textContent = "📥 Importing...";
+    try {
+      const r = await fetch("/api/prefs/import-bookmarks", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+      const d = await r.json();
+      userPrefs.bookmarks = d.bookmarks || userPrefs.bookmarks;
+      renderBookmarks();
+      btn.textContent = `📥 +${d.imported || 0} imported`;
+      setTimeout(() => { btn.textContent = "📥 Import"; }, 3000);
+    } catch (_) { btn.textContent = "📥 Import"; }
+  };
+  document.getElementById("modeMods").onclick = () => setMode("mods");
   document.getElementById("palBtn").onclick = openPalette;
   document.getElementById("jingleBtn").onclick = playJingle;
   listenBtn.onclick = toggleListen;
@@ -1607,6 +1691,8 @@ class BrowserHandler(BaseHTTPRequestHandler):
                     self._send(HTTPStatus.OK, "audio/wav", fh.read(), {"Cache-Control": "public, max-age=3600"})
             else:
                 self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"jingle missing"}')
+        elif path == "/api/modules":
+            self._send(HTTPStatus.OK, "application/json", json.dumps({"profile": engine.profile, "modules": engine.modules.list_modules()}, ensure_ascii=False).encode("utf-8"))
         elif path == "/api/prefs":
             self._send(HTTPStatus.OK, "application/json", json.dumps(engine.prefs.get(), ensure_ascii=False).encode("utf-8"))
         elif path == "/api/update-check":
@@ -1651,11 +1737,26 @@ class BrowserHandler(BaseHTTPRequestHandler):
                 "application/json",
                 json.dumps({
                     "status": "ok",
-                    "version": "3.0",
+                    "version": "4.0",
+                    "profile": engine.profile,
+                    "modules_loaded": len(engine.modules.list_modules()),
                     "xeno_media": media_backend,
                     "xl_html_shield": "xl-shield-c99" if is_xl_shield_available() else "py-fallback",
                 }).encode("utf-8"),
             )
+        elif path == "/api/modules/toggle":
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+                res = engine.modules.toggle(str(payload.get("id", "")))
+                self._send(HTTPStatus.OK, "application/json", json.dumps(res, ensure_ascii=False).encode("utf-8"))
+            except Exception as exc:
+                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+        elif path == "/api/prefs/import-bookmarks":
+            try:
+                res = engine.prefs.import_chromium_bookmarks()
+                self._send(HTTPStatus.OK, "application/json", json.dumps(res, ensure_ascii=False).encode("utf-8"))
+            except Exception as exc:
+                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
         elif path == "/api/prefs/bookmark":
             try:
                 payload = json.loads(raw.decode("utf-8"))
@@ -1704,6 +1805,19 @@ class BrowserHandler(BaseHTTPRequestHandler):
                 payload = json.loads(raw.decode("utf-8"))
                 queued = engine.prefetch_async(str(payload.get("url", "")))
                 self._send(HTTPStatus.OK, "application/json", json.dumps({"queued": queued}).encode("utf-8"))
+            except Exception as exc:
+                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+        elif path == "/api/modules/toggle":
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+                res = engine.modules.toggle(str(payload.get("id", "")))
+                self._send(HTTPStatus.OK, "application/json", json.dumps(res, ensure_ascii=False).encode("utf-8"))
+            except Exception as exc:
+                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+        elif path == "/api/prefs/import-bookmarks":
+            try:
+                res = engine.prefs.import_chromium_bookmarks()
+                self._send(HTTPStatus.OK, "application/json", json.dumps(res, ensure_ascii=False).encode("utf-8"))
             except Exception as exc:
                 self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
         elif path == "/api/prefs/bookmark":
@@ -1878,13 +1992,15 @@ def main() -> int:
     ap.add_argument("--open", dest="open_browser", action="store_true", default=False, help="Open in default web browser (server mode)")
     ap.add_argument("--persist", dest="persist", action="store_true", default=is_frozen, help="Enable persistent XVM mmap disk vault")
     ap.add_argument("--vault-path", default=None, help="Custom path for XVM mmap vault file")
+    ap.add_argument("--profile", default="default", help="Isolated user profile name (default, work, personal, ...)")
     args = ap.parse_args()
 
+    prof = sanitize_profile_name(args.profile)
     bind_port = args.port if args.port is not None else (0 if args.desktop else DEFAULT_PORT)
     vault_path = args.vault_path
     if not vault_path and (args.persist or args.desktop):
-        vault_path = os.path.join(_persistent_profile_dir("XVMVault"), "xvm_vault.mmap")
-    engine = XenoBrowserEngine(xvm_budget_bytes=args.xvm_budget_kb * 1024, vault_path=vault_path)
+        vault_path = os.path.join(_persistent_profile_dir(os.path.join("profiles", prof, "XVMVault")), "xvm_vault.mmap")
+    engine = XenoBrowserEngine(xvm_budget_bytes=args.xvm_budget_kb * 1024, vault_path=vault_path, profile=prof)
     srv = BrowserServer((args.host, bind_port), engine)
     url = f"http://{args.host}:{srv.server_address[1]}/"
     print(f"[xeno-browser v2] Serving on {url} | mode = {'desktop' if args.desktop else 'server'} | XVM window = {args.xvm_budget_kb} KiB | XL = {engine.arena.stats()['engine']}", flush=True)
