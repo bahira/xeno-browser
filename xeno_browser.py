@@ -769,6 +769,13 @@ BROWSER_HTML = r"""<!DOCTYPE html>
   .tel-pill.brass { border-color: rgba(224,176,92,0.4); color: var(--brass-hi); }
   .tel-pill.green { border-color: rgba(16,185,129,0.42); color: #34d399; }
   .tel-pill.rose  { border-color: rgba(244,63,94,0.42); color: #fda4af; }
+  .tts-bar {
+    display: none; align-items: center; gap: 8px; flex-wrap: wrap;
+    background: #090b10; border: 1px solid rgba(224,176,92,0.34);
+    border-radius: 6px; padding: 5px 10px; font-size: 11px;
+  }
+  .tts-bar.open { display: flex; }
+  .tts-progress { color: var(--cyan); font-size: 11px; margin-left: auto; }
 
   .viewport { flex: 1; overflow-y: auto; padding: 22px 18px 72px; }
   .page-sheet {
@@ -879,6 +886,7 @@ BROWSER_HTML = r"""<!DOCTYPE html>
       <button class="nbtn" id="newTabBtn" title="New Tab (Ctrl+T)">+ Tab</button>
       <button class="nbtn" id="palBtn" title="Command Palette (Ctrl+K)">⌘ Ctrl+K</button>
       <button class="nbtn" id="jingleBtn" title="Play 5s Tenor Choir XENO Jingle">♫ Jingle</button>
+      <button class="nbtn" id="listenBtn" title="Reader-to-Audio Podcast Mode (Web Speech API)">🔊 Listen</button>
     </div>
     <div class="nav-row">
       <button class="nbtn" id="backBtn" title="Back (Alt+Left)">◀</button>
@@ -908,6 +916,19 @@ BROWSER_HTML = r"""<!DOCTYPE html>
         <span class="tel-pill" id="telXvm">XVM: 0 / 2048 KB</span>
         <span class="tel-pill green" id="telCache">SHA-256 EXACT</span>
       </div>
+    </div>
+    <div class="tts-bar" id="ttsBar">
+      <span style="color:var(--brass-hi);font-weight:700;">🎙️ Podcast</span>
+      <button class="nbtn" id="ttsPlayPauseBtn" title="Play / Pause">⏸ Pause</button>
+      <button class="nbtn" id="ttsStopBtn" title="Stop">⏹ Stop</button>
+      <div class="speed-bar" id="ttsSpeedBar">
+        <button class="spd-btn" data-tts-spd="0.8">0.8x</button>
+        <button class="spd-btn on" data-tts-spd="1">1.0x</button>
+        <button class="spd-btn" data-tts-spd="1.25">1.25x</button>
+        <button class="spd-btn" data-tts-spd="1.5">1.5x</button>
+        <button class="spd-btn" data-tts-spd="2">2.0x</button>
+      </div>
+      <span class="tts-progress" id="ttsProgress">0 / 0 sentences</span>
     </div>
   </header>
 
@@ -950,6 +971,114 @@ BROWSER_HTML = r"""<!DOCTYPE html>
   const palOverlay = document.getElementById("palOverlay");
   const palInput = document.getElementById("palInput");
   const palList = document.getElementById("palList");
+  const listenBtn = document.getElementById("listenBtn");
+  const ttsBar = document.getElementById("ttsBar");
+  const ttsPlayPauseBtn = document.getElementById("ttsPlayPauseBtn");
+  const ttsStopBtn = document.getElementById("ttsStopBtn");
+  const ttsProgress = document.getElementById("ttsProgress");
+  let ttsSentences = [];
+  let ttsIdx = 0;
+  let ttsRate = 1.0;
+  let ttsActive = false;
+  let ttsPaused = false;
+  let ttsGen = 0;
+
+  function extractReaderSentences(d) {
+    if (!d) return [];
+    const out = [];
+    const pushText = (txt) => {
+      const clean = String(txt || "").replace(/\s+/g, " ").trim();
+      if (!clean) return;
+      const parts = clean.match(/[^.!?]+[.!?]*/g) || [clean];
+      for (const p of parts) {
+        const s = p.trim();
+        if (s) out.push(s);
+      }
+    };
+    if (d.title) pushText(d.title);
+    for (const b of (d.blocks || [])) {
+      if (!b || b.tag === "media" || b.tag === "img" || b.tag === "hr" || b.tag === "pre") continue;
+      if (b.text) pushText(b.text);
+    }
+    return out;
+  }
+
+  function stopSpeech(hideBar = true) {
+    ttsGen++;
+    ttsActive = false;
+    ttsPaused = false;
+    ttsIdx = 0;
+    ttsSentences = [];
+    if (window.speechSynthesis) {
+      try { window.speechSynthesis.cancel(); } catch (_) {}
+    }
+    if (listenBtn) listenBtn.classList.remove("active");
+    if (ttsPlayPauseBtn) ttsPlayPauseBtn.textContent = "▶ Play";
+    if (hideBar && ttsBar) ttsBar.classList.remove("open");
+    if (ttsProgress) ttsProgress.textContent = "0 / 0 sentences";
+  }
+
+  function speakNext(gen) {
+    if (gen !== ttsGen || !ttsActive || !window.speechSynthesis) return;
+    if (ttsIdx >= ttsSentences.length) {
+      ttsActive = false;
+      ttsPaused = false;
+      listenBtn.classList.remove("active");
+      ttsPlayPauseBtn.textContent = "▶ Play";
+      ttsProgress.textContent = `Done (${ttsSentences.length} / ${ttsSentences.length})`;
+      return;
+    }
+    ttsProgress.textContent = `Sentence ${ttsIdx + 1} / ${ttsSentences.length}`;
+    const u = new SpeechSynthesisUtterance(ttsSentences[ttsIdx]);
+    u.rate = ttsRate;
+    u.onend = () => { if (gen !== ttsGen || !ttsActive) return; ttsIdx++; speakNext(gen); };
+    u.onerror = () => { if (gen !== ttsGen || !ttsActive) return; ttsIdx++; speakNext(gen); };
+    window.speechSynthesis.speak(u);
+  }
+
+  function startSpeech() {
+    if (!window.speechSynthesis) {
+      ttsBar.classList.add("open");
+      ttsProgress.textContent = "Web Speech API unavailable";
+      return;
+    }
+    const t = curTab();
+    const d = t && t.data;
+    ttsSentences = extractReaderSentences(d);
+    if (!ttsSentences.length) {
+      ttsBar.classList.add("open");
+      ttsProgress.textContent = "No readable text";
+      return;
+    }
+    ttsGen++;
+    try { window.speechSynthesis.cancel(); } catch (_) {}
+    ttsIdx = 0;
+    ttsActive = true;
+    ttsPaused = false;
+    ttsBar.classList.add("open");
+    listenBtn.classList.add("active");
+    ttsPlayPauseBtn.textContent = "⏸ Pause";
+    speakNext(ttsGen);
+  }
+
+  function toggleListen() {
+    if (ttsActive || ttsBar.classList.contains("open")) stopSpeech(true);
+    else startSpeech();
+  }
+
+  function togglePlayPause() {
+    if (!window.speechSynthesis) return;
+    if (!ttsActive) { startSpeech(); return; }
+    if (ttsPaused) {
+      ttsPaused = false;
+      try { window.speechSynthesis.resume(); } catch (_) {}
+      ttsPlayPauseBtn.textContent = "⏸ Pause";
+    } else {
+      ttsPaused = true;
+      try { window.speechSynthesis.pause(); } catch (_) {}
+      ttsPlayPauseBtn.textContent = "▶ Resume";
+    }
+  }
 
   function curTab() { return tabs.find((t) => t.id === activeId) || tabs[0]; }
   function esc(s) {
@@ -973,6 +1102,7 @@ BROWSER_HTML = r"""<!DOCTYPE html>
       el.className = "tab" + (t.id === activeId ? " active" : "");
       el.innerHTML = `<span class="tab-title">${esc(t.title || t.url)}</span>${tabs.length > 1 ? '<span class="tab-x">×</span>' : ''}`;
       el.addEventListener("click", (e) => {
+        stopSpeech(true);
         if (e.target.classList.contains("tab-x")) {
           tabs = tabs.filter((x) => x.id !== t.id);
           if (activeId === t.id) activeId = tabs[0].id;
@@ -986,6 +1116,7 @@ BROWSER_HTML = r"""<!DOCTYPE html>
   }
 
   async function navigate(rawUrl, pushHist = true, bypass = false) {
+    stopSpeech(true);
     const t = curTab();
     urlInput.value = rawUrl;
     pageSheet.innerHTML = `<h1 class="page-h1">Accelerating via XL + XVM...</h1><p class="page-p">${esc(rawUrl)}</p>`;
@@ -1306,6 +1437,22 @@ BROWSER_HTML = r"""<!DOCTYPE html>
 
   document.getElementById("palBtn").onclick = openPalette;
   document.getElementById("jingleBtn").onclick = playJingle;
+  listenBtn.onclick = toggleListen;
+  ttsPlayPauseBtn.onclick = togglePlayPause;
+  ttsStopBtn.onclick = () => stopSpeech(true);
+  document.querySelectorAll("#ttsSpeedBar .spd-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      ttsRate = parseFloat(btn.getAttribute("data-tts-spd")) || 1.0;
+      document.querySelectorAll("#ttsSpeedBar .spd-btn").forEach((b) => b.classList.remove("on"));
+      btn.classList.add("on");
+      if (ttsActive && !ttsPaused && window.speechSynthesis) {
+        ttsGen++;
+        try { window.speechSynthesis.cancel(); } catch (_) {}
+        speakNext(ttsGen);
+      }
+    });
+  });
+  window.addEventListener("beforeunload", () => stopSpeech(false));
   document.getElementById("modeReader").onclick = () => setMode("reader");
   document.getElementById("modeLive").onclick = () => setMode("live");
   document.getElementById("modeMedia").onclick = () => setMode("media");
@@ -1324,6 +1471,7 @@ BROWSER_HTML = r"""<!DOCTYPE html>
   };
   urlInput.addEventListener("keydown", (e) => { if (e.key === "Enter") navigate(urlInput.value, true, false); });
   newTabBtn.onclick = () => {
+    stopSpeech(true);
     const nt = { id: nextId++, title: "New Tab", url: "https://github.com/bahira/xeno", history: [], hIdx: -1, data: null };
     tabs.push(nt); activeId = nt.id; renderTabs(); navigate(nt.url, true, false);
   };

@@ -178,3 +178,22 @@ def test_table_cell_delimiter_and_jingle_endpoint():
     texts = [b["text"] for b in doc["blocks"]]
     assert any("Name" in t and "|" in t and "Status" in t for t in texts)
     assert any("XENO" in t and "|" in t and "PASS" in t for t in texts)
+
+
+def test_reader_to_audio_podcast_ui_served():
+    engine = XenoBrowserEngine(xvm_budget_bytes=64 * 1024)
+    srv = BrowserServer(("127.0.0.1", 0), engine)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        with urllib.request.urlopen(f"{base}/") as r:
+            assert r.status == 200
+            html = r.read().decode("utf-8")
+            assert 'id="listenBtn"' in html
+            assert "🔊 Listen" in html
+            assert "speechSynthesis" in html
+            assert 'id="ttsBar"' in html
+            assert 'id="ttsProgress"' in html
+    finally:
+        srv.shutdown(); srv.server_close()
+        engine.close()

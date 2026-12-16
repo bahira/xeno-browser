@@ -11,6 +11,7 @@ A zero-bloat, hyper-accelerated desktop & web media browser powered by:
 - **XENO-MEDIA v1 (`tANS-11` 5-lane GPR-only C99)** lossless bit-exact (`memcmp == 0` + `CRC32`) image (`.ximg`) and PCM16 audio (`.xaud`) codec
 - **Native Desktop Mode (`.exe`)** via Windows WebView2 / macOS WKWebView / Linux WebKitGTK with persistent profile (`%LOCALAPPDATA%\XENO-Browser\WebView2Profile`) for full **Google / Gmail / GitHub OAuth** sessions
 - **Zero-Bloat Media Theater**, **Ad/Tracker Shield** (88%–99.5% bloat stripped), **Session & Bug Recorder** (`📋 Logs`), and the **5-second Tenor Choir Jingle** (`♫ Jingle`, natively decoded on-the-fly from `assets/xeno_jingle.xaud`!)
+- **v3.2 Upgrades**: **Reader-to-Audio Podcast Mode** (`🔊 Listen` via native `window.speechSynthesis`), **`KeepAliveHTTPPool`** per-origin socket/TLS reuse, **`XPv4-mmap` `Ctrl+K` Semantic History Search**, and **XENO-MEDIA v2** RLE-tANS hybrid compression.
 
 ## Architecture
 
