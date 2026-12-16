@@ -1,0 +1,60 @@
+{
+  "images": [
+    {
+      "label": "SSS Spritesheet (RGBA)",
+      "dims": "1024x512 RGBA",
+      "raw_kb": 2048.0,
+      "ximg_kb": 673.1,
+      "ximg_ratio_x": 3.04,
+      "png_kb": 480.8,
+      "zlib_kb": 565.6,
+      "ximg_enc_ms": 47.11,
+      "ximg_enc_mbs": 42.5,
+      "ximg_dec_ms": 27.26,
+      "ximg_dec_mbs": 73.4,
+      "png_dec_ms": 33.33,
+      "png_dec_mbs": 60.0,
+      "zlib_dec_ms": 18.63,
+      "decode_speedup_vs_png_x": 1.22,
+      "decode_speedup_vs_zlib_x": 0.68,
+      "bit_exact": true
+    },
+    {
+      "label": "Session Diagnostics Board (RGB)",
+      "dims": "1600x1020 RGB",
+      "raw_kb": 4781.2,
+      "ximg_kb": 617.6,
+      "ximg_ratio_x": 7.74,
+      "png_kb": 216.9,
+      "zlib_kb": 191.4,
+      "ximg_enc_ms": 88.58,
+      "ximg_enc_mbs": 52.7,
+      "ximg_dec_ms": 58.1,
+      "ximg_dec_mbs": 80.4,
+      "png_dec_ms": 33.34,
+      "png_dec_mbs": 140.0,
+      "zlib_dec_ms": 18.19,
+      "decode_speedup_vs_png_x": 0.57,
+      "decode_speedup_vs_zlib_x": 0.31,
+      "bit_exact": true
+    }
+  ],
+  "audio": [
+    {
+      "label": "5s Tenor Choir Jingle",
+      "format": "44100Hz 1ch PCM16 (5.00s)",
+      "raw_kb": 430.7,
+      "xaud_kb": 298.1,
+      "xaud_ratio_x": 1.44,
+      "zlib_kb": 391.9,
+      "xaud_enc_ms": 8.75,
+      "xaud_enc_mbs": 48.1,
+      "xaud_dec_ms": 5.04,
+      "xaud_dec_mbs": 83.5,
+      "realtime_factor_x": 993.0,
+      "zlib_dec_ms": 6.33,
+      "decode_speedup_vs_zlib_x": 1.26,
+      "bit_exact": true
+    }
+  ]
+}

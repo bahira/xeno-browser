@@ -13,9 +13,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Build native C99 XL browser runtime
-        run: cc -O3 -Wall -Wextra -Werror -shared -fPIC kernels/xl_browser_runtime.c -o kernels/libxl_browser.so
-      - name: Run pytest (with native xl-c99 backend)
+      - name: Build native C99 XL & XENO-Media runtimes
+        run: |
+          cc -O3 -Wall -Wextra -Werror -shared -fPIC kernels/xl_browser_runtime.c -o kernels/libxl_browser.so
+          cc -O3 -Wall -Wextra -Werror -shared -fPIC kernels/xeno_media_codec.c -o kernels/libxeno_media.so
+      - name: Run pytest (with native xl-c99 + xeno-media tANS-11)
         run: |
           pip install -q pytest
           python -m pytest -v
@@ -27,7 +29,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Run pytest (Python parity backend)
+      - name: Build native C99 XL & XENO-Media DLLs (Windows)
+        shell: pwsh
+        run: |
+          gcc -O3 -Wall -Wextra -Werror -shared kernels/xl_browser_runtime.c -o kernels/xl_browser.dll
+          gcc -O3 -Wall -Wextra -Werror -shared kernels/xeno_media_codec.c -o kernels/xeno_media.dll
+      - name: Run pytest (Windows native C99)
         run: |
           pip install -q pytest
           python -m pytest -v

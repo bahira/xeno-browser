@@ -1263,9 +1263,24 @@ class BrowserHandler(BaseHTTPRequestHandler):
                 self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"asset missing"}')
         elif path == "/assets/xeno_jingle.wav":
             root = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
-            p = os.path.join(root, "assets", "xeno_jingle.wav")
-            if os.path.isfile(p):
-                with open(p, "rb") as fh:
+            xaud_p = os.path.join(root, "assets", "xeno_jingle.xaud")
+            wav_p = os.path.join(root, "assets", "xeno_jingle.wav")
+            try:
+                import xeno_media as _xm
+                if _xm.is_native_available() and os.path.isfile(xaud_p):
+                    with open(xaud_p, "rb") as fh:
+                        wav_bytes = _xm.unpack_xaud_to_wav_bytes(fh.read())
+                    self._send(
+                        HTTPStatus.OK,
+                        "audio/wav",
+                        wav_bytes,
+                        {"Cache-Control": "public, max-age=3600", "X-Xeno-Codec": "xaud-tans11-5lane"},
+                    )
+                    return
+            except Exception:
+                pass
+            if os.path.isfile(wav_p):
+                with open(wav_p, "rb") as fh:
                     self._send(HTTPStatus.OK, "audio/wav", fh.read(), {"Cache-Control": "public, max-age=3600"})
             else:
                 self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"jingle missing"}')
@@ -1277,7 +1292,14 @@ class BrowserHandler(BaseHTTPRequestHandler):
             st["total_blocked"] = engine.total_blocked
             self._send(HTTPStatus.OK, "application/json", json.dumps(st).encode("utf-8"))
         elif path == "/api/health":
-            self._send(HTTPStatus.OK, "application/json", json.dumps({"status": "ok", "version": "2.0"}).encode("utf-8"))
+            media_backend = "none"
+            try:
+                import xeno_media as _xm
+                if _xm.is_native_available():
+                    media_backend = "xeno-tans11-5lane"
+            except Exception:
+                pass
+            self._send(HTTPStatus.OK, "application/json", json.dumps({"status": "ok", "version": "2.3", "xeno_media": media_backend}).encode("utf-8"))
         elif path == "/api/open-native":
             try:
                 payload = json.loads(raw.decode("utf-8"))
