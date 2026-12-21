@@ -57,9 +57,13 @@ def cosine_sim_64(a: Tuple[float, ...], b: Tuple[float, ...]) -> float:
     return sum(x * y for x, y in zip(a, b))
 
 
+MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024
+
+
 class XVMMmapVault:
-    def __init__(self, vault_path: str) -> None:
+    def __init__(self, vault_path: str, max_decompressed_bytes: int = MAX_DECOMPRESSED_BYTES) -> None:
         self.vault_path = vault_path
+        self.max_decompressed_bytes = max(1, int(max_decompressed_bytes))
         parent = os.path.dirname(os.path.abspath(vault_path))
         if parent:
             os.makedirs(parent, exist_ok=True)
@@ -178,7 +182,7 @@ class XVMMmapVault:
 
     def get(self, url: str) -> Optional[Tuple[bytes, bytes, int, str]]:
         """
-        Zero-copy read from OS mmap + zlib decompress + SHA-256 bit-exact verify.
+        Read compressed slice from OS mmap + bounded zlib decompress + SHA-256 bit-exact verify.
         Returns (raw_json_bytes, compressed_blob, raw_bytes, sha256_hex) or None.
         """
         with self._lock:
@@ -186,12 +190,28 @@ class XVMMmapVault:
             if meta is None:
                 return None
             blob_start, blob_len, raw_bytes, sha_b = meta
+            if raw_bytes > self.max_decompressed_bytes:
+                return None
             if self._mm is None or (blob_start + blob_len > self._mapped_size):
                 self._remap()
             if self._mm is None or (blob_start + blob_len > self._mapped_size):
                 return None
             comp = self._mm[blob_start : blob_start + blob_len]
-            raw = zlib.decompress(comp)
+            cap = self.max_decompressed_bytes
+            try:
+                decomp = zlib.decompressobj()
+                raw = decomp.decompress(comp, cap + 1)
+                if len(raw) > cap or decomp.unconsumed_tail:
+                    return None
+                tail = decomp.flush()
+                if len(raw) + len(tail) > cap or not decomp.eof:
+                    return None
+                if tail:
+                    raw += tail
+            except zlib.error:
+                return None
+            if len(raw) != raw_bytes:
+                return None
             actual = hashlib.sha256(raw).digest()
             if actual != sha_b:
                 return None

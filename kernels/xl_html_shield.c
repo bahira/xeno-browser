@@ -225,9 +225,9 @@ static int xl_contains_ci(const uint8_t *hay, size_t hlen, const char *needle, s
 }
 
 XL_SHIELD_API int xl_url_is_blocked(const uint8_t *url, size_t n) {
-    if (!url || n < 10) return 0;
+    if (!url || n < 4) return 0;
     size_t pos = 0;
-    /* Must start with http:// or https:// */
+    /* Support http://, https://, and protocol-relative //host URLs */
     if (n >= 8 && xl_lower(url[0]) == 'h' && xl_lower(url[1]) == 't' &&
         xl_lower(url[2]) == 't' && xl_lower(url[3]) == 'p') {
         if (xl_lower(url[4]) == 's' && url[5] == ':' && url[6] == '/' && url[7] == '/') {
@@ -237,25 +237,38 @@ XL_SHIELD_API int xl_url_is_blocked(const uint8_t *url, size_t n) {
         } else {
             return 0;
         }
+    } else if (url[0] == '/' && url[1] == '/') {
+        pos = 2;
     } else {
         return 0;
     }
 
+    size_t auth_end = pos;
+    while (auth_end < n && url[auth_end] != '/' && url[auth_end] != '?' && url[auth_end] != '#') {
+        auth_end++;
+    }
+    /* RFC 3986 userinfo: ignore everything up to the last '@' in authority */
     size_t hstart = pos;
+    for (size_t k = pos; k < auth_end; k++) {
+        if (url[k] == '@') hstart = k + 1u;
+    }
     size_t hend = hstart;
-    while (hend < n && url[hend] != '/' && url[hend] != '?' && url[hend] != '#' && url[hend] != ':') {
+    while (hend < auth_end && url[hend] != ':') {
         hend++;
     }
     size_t hlen = hend - hstart;
     if (hlen == 0) return 0;
     const uint8_t *host = url + hstart;
 
-    /* Fast allowlist: localhost, 127.0.0.1, githubassets.com */
+    /* Fast allowlist: localhost and 127.0.0.1 skip all checks;
+       githubassets.com skips AD_DOMAINS only so /pagead/ path checks still run. */
     if ((hlen == 9 && xl_host_ends_with(host, hlen, "localhost", 9)) ||
-        (hlen == 9 && xl_host_ends_with(host, hlen, "127.0.0.1", 9)) ||
-        xl_host_ends_with(host, hlen, "githubassets.com", 16)) {
+        (hlen == 9 && xl_host_ends_with(host, hlen, "127.0.0.1", 9))) {
         return 0;
     }
+    int skip_ad_domains = xl_host_ends_with(host, hlen, "githubassets.com", 16);
+
+    if (!skip_ad_domains) {
 
     static const char *const AD_DOMAINS[] = {
         "doubleclick.net", "googlesyndication.com", "googleadservices.com",
@@ -274,6 +287,7 @@ XL_SHIELD_API int xl_url_is_blocked(const uint8_t *url, size_t n) {
         if (xl_host_ends_with(host, hlen, AD_DOMAINS[d], strlen(AD_DOMAINS[d]))) {
             return 1;
         }
+    }
     }
 
     /* Check path portion for YouTube/Web ad endpoints */

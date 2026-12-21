@@ -58,9 +58,9 @@ def _load_xl_lib() -> Optional[ctypes.CDLL]:
     return None
 
 
+import array as _array
+
 XL_LIB = _load_xl_lib()
-_XL_BUF_CACHE: Dict[Tuple[int, int, float, float], Tuple[Any, Any, Any, Any, Any]] = {}
-_XL_BUF_LOCK = threading.Lock()
 
 
 def xl_layout_and_cull(
@@ -69,32 +69,28 @@ def xl_layout_and_cull(
     scroll_y: float,
     view_h: float,
 ) -> Tuple[List[float], List[float], List[int], int, str]:
-    """Run XL AABB viewport layout & culling (C99 native with cached zero-copy buffers, else bit-exact Python)."""
+    """Run XL AABB viewport layout & culling (C99 native with thread-safe per-call buffers, else Python)."""
     n = len(heights)
     if n == 0:
         return [], [], [], 0, "xl-c99" if XL_LIB else "xl-py-parity"
 
     if XL_LIB is not None:
-        sig = (n, id(heights), float(heights[0]), float(heights[-1]))
-        with _XL_BUF_LOCK:
-            cached = _XL_BUF_CACHE.get(sig)
-            if cached is None:
-                if len(_XL_BUF_CACHE) > 64:
-                    _XL_BUF_CACHE.clear()
-                h_arr = (ctypes.c_float * n)(*heights)
-                m_arr = (ctypes.c_float * n)(*margins)
-                yt_arr = (ctypes.c_float * n)()
-                yb_arr = (ctypes.c_float * n)()
-                vis_arr = (ctypes.c_uint8 * n)()
-                cached = (h_arr, m_arr, yt_arr, yb_arr, vis_arr)
-                _XL_BUF_CACHE[sig] = cached
-            h_arr, m_arr, yt_arr, yb_arr, vis_arr = cached
+        h_buf = _array.array("f", heights)
+        m_buf = _array.array("f", margins)
+        yt_buf = _array.array("f", [0.0]) * n
+        yb_buf = _array.array("f", [0.0]) * n
+        vis_buf = bytearray(n)
+        h_arr = (ctypes.c_float * n).from_buffer(h_buf)
+        m_arr = (ctypes.c_float * n).from_buffer(m_buf)
+        yt_arr = (ctypes.c_float * n).from_buffer(yt_buf)
+        yb_arr = (ctypes.c_float * n).from_buffer(yb_buf)
+        vis_arr = (ctypes.c_uint8 * n).from_buffer(vis_buf)
         n_vis = int(
             XL_LIB.xl_layout_and_cull(
                 h_arr, m_arr, yt_arr, yb_arr, vis_arr, n, float(scroll_y), float(view_h)
             )
         )
-        return list(yt_arr), list(yb_arr), list(vis_arr), n_vis, "xl-c99"
+        return yt_buf.tolist(), yb_buf.tolist(), list(vis_buf), n_vis, "xl-c99"
 
     cursor = 0.0
     v_top = float(scroll_y)
