@@ -148,12 +148,27 @@ class XVMPageEntry:
 
 
 class XVMPageArena:
-    """Strict fixed-RAM sliding window backed by compressed bit-exact pages."""
+    """Strict fixed-RAM sliding window backed by compressed bit-exact pages.
 
-    def __init__(self, budget_bytes: int = 2 * 1024 * 1024, vault_path: Optional[str] = None) -> None:
+    `budget_bytes` caps uncompressed resident payloads; optional `max_backing_bytes`
+    also caps compressed in-RAM `_backing` bytes (LRU eviction, spilling to `vault`
+    if attached). Default `max_backing_bytes=None` preserves backward compatibility.
+    """
+
+    def __init__(
+        self,
+        budget_bytes: int = 2 * 1024 * 1024,
+        vault_path: Optional[str] = None,
+        max_backing_bytes: Optional[int] = None,
+    ) -> None:
         self.budget_bytes = max(4096, int(budget_bytes))
+        self.max_backing_bytes = (
+            max(1, int(max_backing_bytes)) if max_backing_bytes is not None else None
+        )
         self._lock = threading.Lock()
         self._backing: Dict[str, XVMPageEntry] = {}
+        self._backing_bytes = 0
+        self._backing_evictions = 0
         self._resident: Dict[str, bytes] = {}
         self._resident_bytes = 0
         self._peak_resident_bytes = 0
@@ -197,10 +212,46 @@ class XVMPageArena:
         if self._vault is not None:
             self._vault.close()
 
+    def _set_backing_locked(self, url: str, entry: XVMPageEntry) -> None:
+        prev = self._backing.get(url)
+        if prev is not None:
+            self._backing_bytes -= len(prev.compressed)
+        self._backing[url] = entry
+        self._backing_bytes += len(entry.compressed)
+
+    def _enforce_backing_cap_locked(self, protected_url: Optional[str] = None) -> None:
+        if self.max_backing_bytes is None:
+            return
+        while self._backing_bytes > self.max_backing_bytes and self._backing:
+            candidates = [k for k in self._backing if k != protected_url]
+            if not candidates:
+                break
+            non_res = [k for k in candidates if k not in self._resident]
+            pool = non_res if non_res else candidates
+            victim = min(pool, key=lambda k: self._backing[k].last_tick)
+            removed = self._backing.pop(victim)
+            self._backing_bytes -= len(removed.compressed)
+            if victim in self._resident:
+                self._resident_bytes -= len(self._resident.pop(victim))
+                self._evictions += 1
+            self._sem_ram.pop(victim, None)
+            self._backing_evictions += 1
+
     def put(self, url: str, page_obj: Dict[str, Any]) -> Dict[str, Any]:
         raw = json.dumps(page_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         digest = hashlib.sha256(raw).hexdigest()
         comp = zlib.compress(raw, level=6)
+        title = str(page_obj.get("title", url))
+        preview = " ".join(str(b.get("text", ""))[:180] for b in (page_obj.get("blocks") or [])[:12])
+        from xvm_mmap_vault import embed_text_64
+        vec64 = embed_text_64(f"{title} {url} {preview}")
+        if self._vault is not None:
+            try:
+                self._vault.put_raw(url, comp, len(raw), digest)
+                self._vault.index_semantic(url, title, preview)
+            except Exception as exc:
+                import logging
+                logging.getLogger(__name__).debug("XVM vault write failed for %s: %s", url, exc)
         with self._lock:
             self._tick += 1
             entry = XVMPageEntry(
@@ -212,20 +263,10 @@ class XVMPageArena:
                 last_tick=self._tick,
                 created_at=time.time(),
             )
-            self._backing[url] = entry
-            self._admit_resident_locked(url, raw)
-        title = str(page_obj.get("title", url))
-        preview = " ".join(str(b.get("text", ""))[:180] for b in (page_obj.get("blocks") or [])[:12])
-        from xvm_mmap_vault import embed_text_64
-        vec64 = embed_text_64(f"{title} {url} {preview}")
-        with self._lock:
+            self._set_backing_locked(url, entry)
             self._sem_ram[url] = (title[:140], vec64)
-        if self._vault is not None:
-            try:
-                self._vault.put_raw(url, comp, len(raw), digest)
-                self._vault.index_semantic(url, title, preview)
-            except Exception:
-                pass
+            self._admit_resident_locked(url, raw)
+            self._enforce_backing_cap_locked(protected_url=url)
         return {
             "sha256": digest,
             "raw_bytes": len(raw),
@@ -251,8 +292,9 @@ class XVMPageArena:
                             last_tick=self._tick,
                             created_at=time.time(),
                         )
-                        self._backing[url] = entry
+                        self._set_backing_locked(url, entry)
                         self._admit_resident_locked(url, raw)
+                        self._enforce_backing_cap_locked(protected_url=url)
                         self._hits += 1
                         self._verifications += 1
                         return json.loads(raw.decode("utf-8"))
@@ -276,6 +318,9 @@ class XVMPageArena:
     def _admit_resident_locked(self, url: str, raw: bytes) -> None:
         if url in self._resident:
             self._resident_bytes -= len(self._resident.pop(url))
+        # Oversized single page: never wipe existing resident cache if it cannot fit.
+        if len(raw) > self.budget_bytes:
+            return
         # Evict via XL victim scorer until raw fits inside budget_bytes
         while self._resident and (self._resident_bytes + len(raw) > self.budget_bytes):
             keys = list(self._resident.keys())
@@ -287,16 +332,15 @@ class XVMPageArena:
             self._resident_bytes -= len(self._resident.pop(victim))
             self._evictions += 1
 
-        if len(raw) <= self.budget_bytes:
-            self._resident[url] = raw
-            self._resident_bytes += len(raw)
-            if self._resident_bytes > self._peak_resident_bytes:
-                self._peak_resident_bytes = self._resident_bytes
+        self._resident[url] = raw
+        self._resident_bytes += len(raw)
+        if self._resident_bytes > self._peak_resident_bytes:
+            self._peak_resident_bytes = self._resident_bytes
 
     def stats(self) -> Dict[str, Any]:
         with self._lock:
             total_raw = sum(e.raw_bytes for e in self._backing.values())
-            total_comp = sum(len(e.compressed) for e in self._backing.values())
+            total_comp = self._backing_bytes
             pages = [
                 {
                     "url": e.url,
@@ -312,8 +356,11 @@ class XVMPageArena:
             out = {
                 "engine": "xl-c99" if XL_LIB else "xl-py-parity",
                 "budget_bytes": self.budget_bytes,
+                "max_backing_bytes": self.max_backing_bytes,
                 "resident_bytes": self._resident_bytes,
                 "peak_resident_bytes": self._peak_resident_bytes,
+                "backing_bytes": self._backing_bytes,
+                "backing_evictions": self._backing_evictions,
                 "backing_pages": len(self._backing),
                 "resident_pages": len(self._resident),
                 "total_raw_bytes": total_raw,

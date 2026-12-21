@@ -8,7 +8,7 @@
 [![Release Binaries](https://github.com/bahira/xeno-browser/actions/workflows/release-binaries.yml/badge.svg)](https://github.com/bahira/xeno-browser/releases)
 [![GitHub Pages](https://img.shields.io/badge/Downloads-GitHub%20Pages-e0b05c)](https://bahira.github.io/xeno-browser/)
 [![Native C99](https://img.shields.io/badge/Runtimes-3x%20C99%20(-O3%20-Werror)-38bdf8)](kernels/)
-[![Tests](https://img.shields.io/badge/pytest-22%2F22%20PASS-10b981)](tests/)
+[![Tests](https://img.shields.io/badge/pytest-41%2F41%20PASS-10b981)](tests/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 **[Download Binaries (`bahira.github.io/xeno-browser`)](https://bahira.github.io/xeno-browser/)** · **[Quickstart](#quickstart)** · **[XENO vs Chrome Benchmark](#xeno-browser-v41-vs-chrome--threejs-webgl)** · **[Architecture](#architecture)** · **[Modular Extensions](#modular-extension-system)** · **[Honest Limits](#honest-limits--webgl--threejs)**
@@ -114,7 +114,7 @@ cc -O3 -Wall -Wextra -Werror -shared -fPIC kernels/xeno_media_codec.c   -o kerne
 # 2. Launch native desktop window (with isolated profile + persistent XVM mmap vault)
 python xeno_browser.py --desktop --profile default
 
-# 3. Run full test suite (17/17 PASS) & benchmarks
+# 3. Run full test suite (41/41 PASS) & benchmarks
 python -m pytest -v
 python benchmarks/bench_xeno_vs_chrome.py
 ```
@@ -125,4 +125,12 @@ python benchmarks/bench_xeno_vs_chrome.py
 
 - **Three.js / WebGL / Shaders**: Reader mode strips JS and cannot run WebGL. In **Auto-Live Native WebView2 mode**, XENO-Browser delegates rendering to Edge Chromium's hardware-accelerated **Blink + V8 + Direct3D11/ANGLE GPU pipeline** — so **Three.js FPS is identical to Chrome/Edge (not magically faster per WebGL frame)**, while XENO's real advantage is keeping all your *other* reading/reference tabs at **~30 MB RSS instead of 2+ GB**!
 - **Cloudflare / Anti-Bot / Google Login**: XENO never attempts to bypass CAPTCHAs or anti-bot checks. Sites returning HTTP `403`/`503` or listed in `Always-Live` (`google.com`, `accounts.google.com`, `threejs.org`, etc.) automatically hand off to the real **Native WebView2** window where you sign in or complete human verification normally with persistent cookies.
+- **Win32/WebView2 vs Linux**: `xeno_native_host.py` (multi-tab shared `CoreWebView2Environment`, DWM dark titlebar) and Windows shortcut installer are Win32-only; Linux uses Tier 2 (`pywebview`/WebKitGTK) while all 3 C99 kernels (`kernels/*.c`) and XVM/mmap modules are portable.
+- **XVM `_backing` RAM vs `max_backing_bytes`**: `budget_bytes` (default `2 MiB`) caps *uncompressed* `_resident` pages. By default (`max_backing_bytes=None`), compressed `_backing` stays in RAM for fast reload; pass `max_backing_bytes=<bytes>` to strictly cap compressed RAM via LRU eviction (spilling cleanly to the attached `XVMMmapVault`).
+- **`kernels/html_shield.xl` status**: `kernels/html_shield.xl` is a 18-line interface/spec stub (comments only), not compilable XL source; the shipped stripper and URL filter are hand-written C99 in `kernels/xl_html_shield.c`.
+- **Fresh Linux x86_64 measurements (`Intel Xeon @ 2.00 GHz`, GCC 13.3, Python 3.12, branch `fix/xvm-adblock-cache-vault`)**:
+  - `xl_layout_and_cull` (`n=10000`): raw C99 `43.3 µs` (`84.1×` vs Python `3638.0 µs`), thread-safe `array.array` bridge `2086.6 µs` (`1.74×` vs Python, up from `0.22×` before fixing the stale `_XL_BUF_CACHE`).
+  - `xl_html_shield` (`1 MiB` HTML): raw C99 `2.71 ms` (`387.1 MB/s`), Python bridge `3.47 ms` (`302.5 MB/s`); `xl_url_is_blocked` ctypes loop `1973.2 ns/call`.
+  - `xvm_mmap_vault` (`500` pages = `99.1 KiB` disk): `arena.get` median `55.3 µs` (p95 `628.5 µs`), `vault.get` median `29.0 µs` (p95 `59.2 µs`); note Python `mmap` slicing returns `bytes` (copy), not a zero-copy `memoryview`.
+  - `xeno_media` (`XAUD` 5s Tenor Choir): `1.44×` (`298.1` vs `430.7 KB`), `1991×` realtime (`1.11×` vs `zlib`), bit-exact; `XIMG` decode `36.25 ms` (`0.81×` vs PNG, `0.22×` vs `zlib`).
 - **Part of the [XENO-2765 Ecosystem (`bahira/xeno`)](https://github.com/bahira/xeno)** · [`xenocodec` on PyPI](https://pypi.org/project/xenocodec/)

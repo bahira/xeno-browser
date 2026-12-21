@@ -2357,13 +2357,21 @@ def _install_windows_shortcut() -> str:
     args = "" if target.lower().endswith("xeno-browser-windows-x64.exe") else f'"{os.path.abspath(__file__)}" --desktop'
     icon = os.path.join(root, "assets", "xeno_browser.ico")
     ps = (
-        f'$s=(New-Object -COM WScript.Shell).CreateShortcut("{lnk}");'
-        f'$s.TargetPath="{target}";$s.Arguments=\'{args}\';'
-        f'$s.WorkingDirectory="{root}";'
-        + (f'$s.IconLocation="{icon}";' if os.path.isfile(icon) else "")
-        + "$s.Save()"
+        "$s=(New-Object -COM WScript.Shell).CreateShortcut($env:XENO_LNK);"
+        "$s.TargetPath=$env:XENO_TARGET;$s.Arguments=$env:XENO_ARGS;"
+        "$s.WorkingDirectory=$env:XENO_ROOT;"
+        "if($env:XENO_ICON){$s.IconLocation=$env:XENO_ICON};"
+        "$s.Save()"
     )
-    subprocess.run(["powershell", "-NoProfile", "-Command", ps], check=False)
+    ps_env = os.environ.copy()
+    ps_env.update({
+        "XENO_LNK": lnk,
+        "XENO_TARGET": target,
+        "XENO_ARGS": args,
+        "XENO_ROOT": root,
+        "XENO_ICON": icon if os.path.isfile(icon) else "",
+    })
+    subprocess.run(["powershell", "-NoProfile", "-Command", ps], env=ps_env, check=False)
     return lnk
 
 

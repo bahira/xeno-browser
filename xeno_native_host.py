@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""
+r"""
 XENO-Browser v6.3 — Unified Native Win32 / WebView2 Power-User Host.
 
 Features:

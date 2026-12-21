@@ -97,7 +97,9 @@ XL_SHIELD_API size_t xl_html_shield_strip(
     size_t i = 0;
     size_t o = 0;
     int32_t blocked = 0;
+    int skip_stack[64];
     int skip_depth = 0;
+    int overflow_depth = 0;
     int raw_tag_id = 0; /* 1 = inside <script>, 2 = inside <style> */
 
     while (i < n) {
@@ -152,7 +154,17 @@ XL_SHIELD_API size_t xl_html_shield_strip(
             size_t tl = 0;
             int cid = xl_match_skip_tag(html + i + 2u, n - (i + 2u), &tl);
             if (cid != 0) {
-                if (skip_depth > 0) skip_depth--;
+                /* Match closing tag against open skip_stack so e.g. </script> cannot close <nav> */
+                int matched = 0;
+                for (int k = skip_depth - 1; k >= 0; k--) {
+                    if (skip_stack[k] == cid) {
+                        skip_depth = k;
+                        overflow_depth = 0;
+                        matched = 1;
+                        break;
+                    }
+                }
+                if (!matched && overflow_depth > 0) overflow_depth--;
                 i = xl_find_tag_end(html, n, i + 2u + tl, NULL);
                 continue;
             }
@@ -174,13 +186,13 @@ XL_SHIELD_API size_t xl_html_shield_strip(
             int self_close = 0;
             size_t end = xl_find_tag_end(html, n, i + 1u + tl, &self_close);
             blocked++;
-            if (!self_close) {
-                if (oid == 1 || oid == 2) {
-                    if (skip_depth == 0) raw_tag_id = oid;
-                    else skip_depth++;
-                } else {
-                    skip_depth++;
-                }
+            /* HTML5 raw-text elements (<script>, <style>) are never self-closing and
+               must always enter raw_tag_id even when nested inside <noscript> etc. */
+            if (oid == 1 || oid == 2) {
+                raw_tag_id = oid;
+            } else if (!self_close) {
+                if (skip_depth < 64) skip_stack[skip_depth++] = oid;
+                else overflow_depth++;
             }
             i = end;
             continue;
