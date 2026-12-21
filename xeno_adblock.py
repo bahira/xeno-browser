@@ -118,3 +118,16 @@ def classify_media_url(url: str, title: str = "") -> Optional[Dict[str, str]]:
     if AUDIO_EXT_RE.search(url):
         return {"kind": "audio", "url": url, "title": title or url.rsplit("/", 1)[-1]}
     return None
+
+
+_GSUB_SHIELD_INSTANCE = None
+
+
+def classify_url_gsub(url: str) -> str:
+    """Opt-in zero-JS OpenType GSUB (LookupType 4 + 6) URL badge classifier."""
+    global _GSUB_SHIELD_INSTANCE
+    if _GSUB_SHIELD_INSTANCE is None:
+        import xeno_gsub_shield
+        otf, meta = xeno_gsub_shield.build_gsub_shield_otf()
+        _GSUB_SHIELD_INSTANCE = xeno_gsub_shield.GSUBShieldShaper(otf, meta)
+    return _GSUB_SHIELD_INSTANCE.classify(url or "")

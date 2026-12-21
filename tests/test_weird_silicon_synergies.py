@@ -172,3 +172,47 @@ def test_m8_xmvp_and_h264_bipred_cnn_exact():
         mean = sum(buf) / len(buf)
         return sum((b - mean) ** 2 for b in buf) / len(buf)
     assert _var(denoised) < _var(img)
+
+
+def test_m7_gsub_lookup_type6_chaining_context_and_adblock_helper():
+    import xeno_adblock
+
+    otf, meta = xeno_gsub_shield.build_gsub_shield_otf()
+    shaper = xeno_gsub_shield.GSUBShieldShaper(otf, meta)
+    # Verify LookupType 6 Format 3 chaining rules were parsed from binary GSUB
+    assert len(shaper.chain_rules) >= 1
+    assert len(shaper.single_subst) >= 1
+
+    # Contextual chaining: login + verify/confirm -> badge.PHISH; benign login alone -> badge.SAFE
+    assert shaper.classify("https://example.org/login?next=verify") == "badge.PHISH"
+    assert shaper.classify("https://example.org/login/confirm") == "badge.PHISH"
+    assert shaper.classify("https://example.org/login") == "badge.SAFE"
+    assert shaper.classify("https://example.org/account?state=suspended") == "badge.PHISH"
+
+    # Opt-in adblock helper
+    assert xeno_adblock.classify_url_gsub("https://doubleclick.net/ad") == "badge.TRACKER"
+    assert xeno_adblock.classify_url_gsub("https://example.org/login/verify") == "badge.PHISH"
+    assert xeno_adblock.classify_url_gsub("https://github.com/bahira/xeno-browser") == "badge.SAFE"
+
+
+def test_m6_live_browser_pdf_shield_integration():
+    import xeno_browser
+
+    arena = XVMPageArena(budget_bytes=256 * 1024)
+    # Dangerous /JS PDF gets warning block and increments blocked_count
+    bad_pdf = _make_pdf(b"{ 1 0 0 }", b"/OpenAction << /S /JS /JS (alert(1)) >> ")
+    doc_bad = {"url": "https://evil.example/a.pdf", "blocks": [], "blocked_count": 0}
+    xeno_browser._apply_pdf_shield_to_doc(doc_bad, bad_pdf, doc_bad["url"], arena=arena)
+    assert doc_bad["pdf_audit"]["safe"] is False
+    assert "/JS" in doc_bad["pdf_audit"]["blocked_tokens"]
+    assert doc_bad["blocked_count"] >= 2
+    assert "XENO-PDF-SHIELD" in doc_bad["blocks"][0]["text"]
+
+    # Clean Type 4 shader PDF passes audit and renders into XVMPageArena
+    good_pdf = _make_pdf(b"{ 0.5 }")
+    doc_good = {"url": "https://good.example/g.pdf", "blocks": [], "blocked_count": 0}
+    xeno_browser._apply_pdf_shield_to_doc(doc_good, good_pdf, doc_good["url"], arena=arena)
+    assert doc_good["pdf_audit"]["safe"] is True
+    assert doc_good["pdf_audit"]["has_type4"] is True
+    assert doc_good["pdf_audit"]["pdf_type4_rendered"] is True
+    assert arena.get("pdf-type4://https://good.example/g.pdf") is not None
