@@ -260,6 +260,47 @@ class XenoHTMLParser(HTMLParser):
             self._cur_text.append(data)
 
 
+def _apply_pdf_shield_to_doc(
+    doc: Dict[str, Any],
+    raw_bytes: bytes,
+    final_url: str,
+    arena: Optional[XVMPageArena] = None,
+) -> Dict[str, Any]:
+    """Audit raw PDF bytes via XENO-PDF-SHIELD and optionally cache Type-4 preview."""
+    try:
+        import xeno_pdf_shield
+        audit = xeno_pdf_shield.audit_pdf_bytes(raw_bytes)
+        has_type4 = bool(audit.type4_streams)
+        doc["pdf_audit"] = {
+            "safe": audit.safe,
+            "blocked_tokens": list(audit.blocked_names),
+            "image_count": audit.image_count,
+            "has_type4": has_type4,
+            "sha256": audit.sha256,
+        }
+        if not audit.safe:
+            doc["blocked_count"] = int(doc.get("blocked_count", 0)) + len(audit.blocked_names)
+            warn = {
+                "tag": "div",
+                "text": (
+                    "[XENO-PDF-SHIELD] Blocked active PDF content: "
+                    + ", ".join(audit.blocked_names)
+                ),
+                "links": [],
+                "height": 48.0,
+                "margin": 8.0,
+            }
+            doc.setdefault("blocks", []).insert(0, warn)
+        elif has_type4 and arena is not None:
+            rendered = xeno_pdf_shield.render_type4_ppm_and_cache(
+                raw_bytes, arena, f"pdf-type4://{final_url}", width=16, height=16
+            )
+            doc["pdf_audit"]["pdf_type4_rendered"] = bool(rendered.get("ppm_bytes"))
+    except Exception as exc:
+        doc["pdf_audit"] = {"safe": False, "error": str(exc), "blocked_tokens": [], "image_count": 0, "has_type4": False}
+    return doc
+
+
 def parse_html_document(raw_html: str, url: str) -> Dict[str, Any]:
     clean_html, shield_blocked, shield_backend = strip_html_bloat(raw_html)
     parser = XenoHTMLParser(url)
@@ -465,6 +506,7 @@ def fetch_and_parse(url: str, timeout: float = 10.0) -> Dict[str, Any]:
     fetch_ms = round((time.perf_counter() - t0) * 1e3, 1)
     if "application/pdf" in ctype.lower() or final_url.lower().endswith(".pdf"):
         doc = extract_pdf_text(raw_bytes, final_url)
+        _apply_pdf_shield_to_doc(doc, raw_bytes, final_url)
     elif "json" in ctype.lower() or "text/plain" in ctype.lower():
         formatted = text
         if "json" in ctype.lower():
@@ -2357,13 +2399,21 @@ def _install_windows_shortcut() -> str:
     args = "" if target.lower().endswith("xeno-browser-windows-x64.exe") else f'"{os.path.abspath(__file__)}" --desktop'
     icon = os.path.join(root, "assets", "xeno_browser.ico")
     ps = (
-        f'$s=(New-Object -COM WScript.Shell).CreateShortcut("{lnk}");'
-        f'$s.TargetPath="{target}";$s.Arguments=\'{args}\';'
-        f'$s.WorkingDirectory="{root}";'
-        + (f'$s.IconLocation="{icon}";' if os.path.isfile(icon) else "")
-        + "$s.Save()"
+        "$s=(New-Object -COM WScript.Shell).CreateShortcut($env:XENO_LNK);"
+        "$s.TargetPath=$env:XENO_TARGET;$s.Arguments=$env:XENO_ARGS;"
+        "$s.WorkingDirectory=$env:XENO_ROOT;"
+        "if($env:XENO_ICON){$s.IconLocation=$env:XENO_ICON};"
+        "$s.Save()"
     )
-    subprocess.run(["powershell", "-NoProfile", "-Command", ps], check=False)
+    ps_env = os.environ.copy()
+    ps_env.update({
+        "XENO_LNK": lnk,
+        "XENO_TARGET": target,
+        "XENO_ARGS": args,
+        "XENO_ROOT": root,
+        "XENO_ICON": icon if os.path.isfile(icon) else "",
+    })
+    subprocess.run(["powershell", "-NoProfile", "-Command", ps], env=ps_env, check=False)
     return lnk
 
 

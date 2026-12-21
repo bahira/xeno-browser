@@ -97,7 +97,9 @@ XL_SHIELD_API size_t xl_html_shield_strip(
     size_t i = 0;
     size_t o = 0;
     int32_t blocked = 0;
+    int skip_stack[64];
     int skip_depth = 0;
+    int overflow_depth = 0;
     int raw_tag_id = 0; /* 1 = inside <script>, 2 = inside <style> */
 
     while (i < n) {
@@ -152,7 +154,17 @@ XL_SHIELD_API size_t xl_html_shield_strip(
             size_t tl = 0;
             int cid = xl_match_skip_tag(html + i + 2u, n - (i + 2u), &tl);
             if (cid != 0) {
-                if (skip_depth > 0) skip_depth--;
+                /* Match closing tag against open skip_stack so e.g. </script> cannot close <nav> */
+                int matched = 0;
+                for (int k = skip_depth - 1; k >= 0; k--) {
+                    if (skip_stack[k] == cid) {
+                        skip_depth = k;
+                        overflow_depth = 0;
+                        matched = 1;
+                        break;
+                    }
+                }
+                if (!matched && overflow_depth > 0) overflow_depth--;
                 i = xl_find_tag_end(html, n, i + 2u + tl, NULL);
                 continue;
             }
@@ -174,13 +186,13 @@ XL_SHIELD_API size_t xl_html_shield_strip(
             int self_close = 0;
             size_t end = xl_find_tag_end(html, n, i + 1u + tl, &self_close);
             blocked++;
-            if (!self_close) {
-                if (oid == 1 || oid == 2) {
-                    if (skip_depth == 0) raw_tag_id = oid;
-                    else skip_depth++;
-                } else {
-                    skip_depth++;
-                }
+            /* HTML5 raw-text elements (<script>, <style>) are never self-closing and
+               must always enter raw_tag_id even when nested inside <noscript> etc. */
+            if (oid == 1 || oid == 2) {
+                raw_tag_id = oid;
+            } else if (!self_close) {
+                if (skip_depth < 64) skip_stack[skip_depth++] = oid;
+                else overflow_depth++;
             }
             i = end;
             continue;
@@ -225,9 +237,9 @@ static int xl_contains_ci(const uint8_t *hay, size_t hlen, const char *needle, s
 }
 
 XL_SHIELD_API int xl_url_is_blocked(const uint8_t *url, size_t n) {
-    if (!url || n < 10) return 0;
+    if (!url || n < 4) return 0;
     size_t pos = 0;
-    /* Must start with http:// or https:// */
+    /* Support http://, https://, and protocol-relative //host URLs */
     if (n >= 8 && xl_lower(url[0]) == 'h' && xl_lower(url[1]) == 't' &&
         xl_lower(url[2]) == 't' && xl_lower(url[3]) == 'p') {
         if (xl_lower(url[4]) == 's' && url[5] == ':' && url[6] == '/' && url[7] == '/') {
@@ -237,25 +249,38 @@ XL_SHIELD_API int xl_url_is_blocked(const uint8_t *url, size_t n) {
         } else {
             return 0;
         }
+    } else if (url[0] == '/' && url[1] == '/') {
+        pos = 2;
     } else {
         return 0;
     }
 
+    size_t auth_end = pos;
+    while (auth_end < n && url[auth_end] != '/' && url[auth_end] != '?' && url[auth_end] != '#') {
+        auth_end++;
+    }
+    /* RFC 3986 userinfo: ignore everything up to the last '@' in authority */
     size_t hstart = pos;
+    for (size_t k = pos; k < auth_end; k++) {
+        if (url[k] == '@') hstart = k + 1u;
+    }
     size_t hend = hstart;
-    while (hend < n && url[hend] != '/' && url[hend] != '?' && url[hend] != '#' && url[hend] != ':') {
+    while (hend < auth_end && url[hend] != ':') {
         hend++;
     }
     size_t hlen = hend - hstart;
     if (hlen == 0) return 0;
     const uint8_t *host = url + hstart;
 
-    /* Fast allowlist: localhost, 127.0.0.1, githubassets.com */
+    /* Fast allowlist: localhost and 127.0.0.1 skip all checks;
+       githubassets.com skips AD_DOMAINS only so /pagead/ path checks still run. */
     if ((hlen == 9 && xl_host_ends_with(host, hlen, "localhost", 9)) ||
-        (hlen == 9 && xl_host_ends_with(host, hlen, "127.0.0.1", 9)) ||
-        xl_host_ends_with(host, hlen, "githubassets.com", 16)) {
+        (hlen == 9 && xl_host_ends_with(host, hlen, "127.0.0.1", 9))) {
         return 0;
     }
+    int skip_ad_domains = xl_host_ends_with(host, hlen, "githubassets.com", 16);
+
+    if (!skip_ad_domains) {
 
     static const char *const AD_DOMAINS[] = {
         "doubleclick.net", "googlesyndication.com", "googleadservices.com",
@@ -274,6 +299,7 @@ XL_SHIELD_API int xl_url_is_blocked(const uint8_t *url, size_t n) {
         if (xl_host_ends_with(host, hlen, AD_DOMAINS[d], strlen(AD_DOMAINS[d]))) {
             return 1;
         }
+    }
     }
 
     /* Check path portion for YouTube/Web ad endpoints */
