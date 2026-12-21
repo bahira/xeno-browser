@@ -58,6 +58,42 @@ def _load_media_lib() -> Optional[ctypes.CDLL]:
                         ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
                     ]
                     lib.xeno_media_unpack_audio_pcm16.restype = ctypes.c_int
+
+                    for sym in ("xeno_media_mv_bound", "xeno_media_pack_mv_frame",
+                                "xeno_media_unpack_mv_frame", "xeno_media_h264_bipred_conv3x3"):
+                        if hasattr(lib, sym):
+                            if sym == "xeno_media_mv_bound":
+                                lib.xeno_media_mv_bound.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+                                lib.xeno_media_mv_bound.restype = ctypes.c_size_t
+                            elif sym == "xeno_media_pack_mv_frame":
+                                lib.xeno_media_pack_mv_frame.argtypes = [
+                                    ctypes.POINTER(ctypes.c_int8),
+                                    ctypes.POINTER(ctypes.c_int8),
+                                    ctypes.POINTER(ctypes.c_uint8),
+                                    ctypes.c_uint32, ctypes.c_uint32,
+                                    ctypes.c_char_p, ctypes.c_size_t,
+                                ]
+                                lib.xeno_media_pack_mv_frame.restype = ctypes.c_size_t
+                            elif sym == "xeno_media_unpack_mv_frame":
+                                lib.xeno_media_unpack_mv_frame.argtypes = [
+                                    ctypes.c_char_p, ctypes.c_size_t,
+                                    ctypes.POINTER(ctypes.c_int8),
+                                    ctypes.POINTER(ctypes.c_int8),
+                                    ctypes.POINTER(ctypes.c_uint8),
+                                    ctypes.c_size_t,
+                                    ctypes.POINTER(ctypes.c_uint32),
+                                    ctypes.POINTER(ctypes.c_uint32),
+                                ]
+                                lib.xeno_media_unpack_mv_frame.restype = ctypes.c_int
+                            elif sym == "xeno_media_h264_bipred_conv3x3":
+                                lib.xeno_media_h264_bipred_conv3x3.argtypes = [
+                                    ctypes.c_char_p,
+                                    ctypes.c_int32, ctypes.c_int32,
+                                    ctypes.c_int32, ctypes.c_int32,
+                                    ctypes.c_int32, ctypes.c_int32,
+                                    ctypes.c_char_p,
+                                ]
+                                lib.xeno_media_h264_bipred_conv3x3.restype = ctypes.c_int
                     return lib
                 except OSError:
                     continue
@@ -147,3 +183,66 @@ def unpack_xaud_to_wav_bytes(xaud_blob: bytes) -> bytes:
         wf.setframerate(sr)
         wf.writeframes(pcm)
     return buf.getvalue()
+
+
+def pack_mv_frame(mv_dx: list[int], mv_dy: list[int], ref_idx: list[int], w_blk: int, h_blk: int) -> bytes:
+    if MEDIA_LIB is None or not hasattr(MEDIA_LIB, "xeno_media_pack_mv_frame"):
+        raise RuntimeError("Native xeno_media XMVP symbols not compiled/loaded")
+    n = w_blk * h_blk
+    if len(mv_dx) != n or len(mv_dy) != n or len(ref_idx) != n:
+        raise ValueError("MV arrays must match w_blk * h_blk")
+    dx_a = (ctypes.c_int8 * n)(*mv_dx)
+    dy_a = (ctypes.c_int8 * n)(*mv_dy)
+    rf_a = (ctypes.c_uint8 * n)(*ref_idx)
+    bound = int(MEDIA_LIB.xeno_media_mv_bound(w_blk, h_blk))
+    dst = ctypes.create_string_buffer(bound)
+    written = int(MEDIA_LIB.xeno_media_pack_mv_frame(dx_a, dy_a, rf_a, w_blk, h_blk, dst, bound))
+    if written == 0:
+        raise RuntimeError("xeno_media_pack_mv_frame failed")
+    return dst.raw[:written]
+
+
+def unpack_mv_frame(blob: bytes) -> Tuple[list[int], list[int], list[int], int, int]:
+    if MEDIA_LIB is None or not hasattr(MEDIA_LIB, "xeno_media_unpack_mv_frame"):
+        raise RuntimeError("Native xeno_media XMVP symbols not compiled/loaded")
+    if len(blob) < 17 or blob[:4] != b"XMVP":
+        raise ValueError("Invalid XMVP header")
+    w_blk, h_blk = struct.unpack_from("<II", blob, 4)
+    n = w_blk * h_blk
+    dx_a = (ctypes.c_int8 * n)()
+    dy_a = (ctypes.c_int8 * n)()
+    rf_a = (ctypes.c_uint8 * n)()
+    w_o, h_o = ctypes.c_uint32(), ctypes.c_uint32()
+    rc = int(MEDIA_LIB.xeno_media_unpack_mv_frame(blob, len(blob), dx_a, dy_a, rf_a, n, ctypes.byref(w_o), ctypes.byref(h_o)))
+    if rc != 0:
+        raise RuntimeError(f"xeno_media_unpack_mv_frame failed rc={rc}")
+    return list(dx_a), list(dy_a), list(rf_a), int(w_o.value), int(h_o.value)
+
+
+def h264_bipred_conv3x3(
+    plane: bytes, width: int, height: int, w0: int, w1: int, shift_r: int, offset: int
+) -> bytes:
+    if MEDIA_LIB is None or not hasattr(MEDIA_LIB, "xeno_media_h264_bipred_conv3x3"):
+        raise RuntimeError("Native xeno_media H.264 bipred symbol not compiled/loaded")
+    if len(plane) != width * height:
+        raise ValueError("plane size mismatch")
+    out = ctypes.create_string_buffer(len(plane))
+    rc = int(MEDIA_LIB.xeno_media_h264_bipred_conv3x3(plane, width, height, w0, w1, shift_r, offset, out))
+    if rc != 0:
+        raise RuntimeError(f"xeno_media_h264_bipred_conv3x3 failed rc={rc}")
+    return out.raw
+
+
+def h264_denoise_cnn4(plane: bytes, width: int, height: int) -> bytes:
+    """4-layer integer denoising CNN built purely from H.264 §8.4.2.3.2 bipred conv3x3."""
+    layers = [
+        (40, 24, 6, 0),
+        (36, 28, 6, 0),
+        (32, 32, 6, 0),
+        (44, 20, 6, 0),
+    ]
+    cur = plane
+    for w0, w1, r, off in layers:
+        cur = h264_bipred_conv3x3(cur, width, height, w0, w1, r, off)
+    return cur
+

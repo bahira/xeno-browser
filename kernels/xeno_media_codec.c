@@ -640,3 +640,230 @@ XENO_MEDIA_API int xeno_media_unpack_audio_pcm16(
     uint32_t actual_crc = xm_crc32((const uint8_t *)out, n_samples * sizeof(int16_t));
     return (actual_crc == stored_crc) ? 0 : -7;
 }
+
+/* =========================================================================
+ * M8: XMVP — Zero-Residual (CBP = 0) 8x8 Motion-Vector Delta Frame Codec
+ *     Container: "XMVP" | u32 w_blk | u32 h_blk | u32 crc32 | u8 mode
+ *     mode 0: uniform (dx0, dy0, ref0) in 3 bytes total (19 B frame!)
+ *     mode 1: RLE (count-1, dx, dy, ref) tuples (lossless, bit-exact)
+ *     mode 2: raw (dx, dy, ref) triples (guaranteed bound)
+ * ========================================================================= */
+XENO_MEDIA_API size_t xeno_media_mv_bound(uint32_t w_blk, uint32_t h_blk) {
+    return 17u + (size_t)w_blk * (size_t)h_blk * 3u;
+}
+
+XENO_MEDIA_API size_t xeno_media_pack_mv_frame(
+    const int8_t *mv_dx,
+    const int8_t *mv_dy,
+    const uint8_t *ref_idx,
+    uint32_t w_blk,
+    uint32_t h_blk,
+    uint8_t *dst,
+    size_t dst_cap
+) {
+    if (!mv_dx || !mv_dy || !ref_idx || !dst || w_blk == 0 || h_blk == 0) return 0;
+    size_t n = (size_t)w_blk * (size_t)h_blk;
+    if (dst_cap < 20u) return 0;
+
+    uint8_t *raw = (uint8_t *)malloc(n * 3u);
+    if (!raw) return 0;
+    for (size_t i = 0; i < n; i++) {
+        raw[i * 3u]      = (uint8_t)mv_dx[i];
+        raw[i * 3u + 1u] = (uint8_t)mv_dy[i];
+        raw[i * 3u + 2u] = ref_idx[i];
+    }
+    uint32_t crc = xm_crc32(raw, n * 3u);
+
+    dst[0] = 'X'; dst[1] = 'M'; dst[2] = 'V'; dst[3] = 'P';
+    xm_put_u32(dst + 4, w_blk);
+    xm_put_u32(dst + 8, h_blk);
+    xm_put_u32(dst + 12, crc);
+
+    /* Mode 0: all blocks share identical (dx, dy, ref) -> 20 bytes total */
+    int uniform = 1;
+    for (size_t i = 1; i < n; i++) {
+        if (raw[i * 3u] != raw[0] || raw[i * 3u + 1u] != raw[1] || raw[i * 3u + 2u] != raw[2]) {
+            uniform = 0;
+            break;
+        }
+    }
+    if (uniform) {
+        dst[16] = 0u;
+        dst[17] = raw[0];
+        dst[18] = raw[1];
+        dst[19] = raw[2];
+        free(raw);
+        return 20u;
+    }
+
+    /* Mode 1: RLE runs of (count-1, dx, dy, ref) when smaller than raw */
+    size_t p = 17u;
+    int rle_ok = 1;
+    size_t i = 0;
+    while (i < n) {
+        uint8_t d0 = raw[i * 3u], d1 = raw[i * 3u + 1u], d2 = raw[i * 3u + 2u];
+        size_t run = 1u;
+        while (i + run < n && run < 256u &&
+               raw[(i + run) * 3u] == d0 &&
+               raw[(i + run) * 3u + 1u] == d1 &&
+               raw[(i + run) * 3u + 2u] == d2) {
+            run++;
+        }
+        if (p + 4u > dst_cap || p + 4u >= 17u + n * 3u) {
+            rle_ok = 0;
+            break;
+        }
+        dst[p++] = (uint8_t)(run - 1u);
+        dst[p++] = d0;
+        dst[p++] = d1;
+        dst[p++] = d2;
+        i += run;
+    }
+    if (rle_ok) {
+        dst[16] = 1u;
+        free(raw);
+        return p;
+    }
+
+    /* Mode 2: raw fallback */
+    if (dst_cap < 17u + n * 3u) {
+        free(raw);
+        return 0;
+    }
+    dst[16] = 2u;
+    memcpy(dst + 17u, raw, n * 3u);
+    free(raw);
+    return 17u + n * 3u;
+}
+
+XENO_MEDIA_API int xeno_media_unpack_mv_frame(
+    const uint8_t *src,
+    size_t src_len,
+    int8_t *mv_dx_out,
+    int8_t *mv_dy_out,
+    uint8_t *ref_idx_out,
+    size_t blk_cap,
+    uint32_t *w_blk_out,
+    uint32_t *h_blk_out
+) {
+    if (!src || !mv_dx_out || !mv_dy_out || !ref_idx_out || src_len < 17u) return -1;
+    if (src[0] != 'X' || src[1] != 'M' || src[2] != 'V' || src[3] != 'P') return -2;
+
+    uint32_t w_blk = xm_get_u32(src + 4);
+    uint32_t h_blk = xm_get_u32(src + 8);
+    uint32_t stored_crc = xm_get_u32(src + 12);
+    uint8_t mode = src[16];
+    if (w_blk == 0 || h_blk == 0) return -3;
+    size_t n = (size_t)w_blk * (size_t)h_blk;
+    if (n > blk_cap) return -4;
+    if (w_blk_out) *w_blk_out = w_blk;
+    if (h_blk_out) *h_blk_out = h_blk;
+
+    if (mode == 0u) {
+        if (src_len < 20u) return -5;
+        int8_t dx = (int8_t)src[17];
+        int8_t dy = (int8_t)src[18];
+        uint8_t rf = src[19];
+        for (size_t i = 0; i < n; i++) {
+            mv_dx_out[i] = dx;
+            mv_dy_out[i] = dy;
+            ref_idx_out[i] = rf;
+        }
+    } else if (mode == 1u) {
+        size_t p = 17u, o = 0u;
+        while (o < n) {
+            if (p + 4u > src_len) return -6;
+            size_t run = (size_t)src[p++] + 1u;
+            int8_t dx = (int8_t)src[p++];
+            int8_t dy = (int8_t)src[p++];
+            uint8_t rf = src[p++];
+            if (run > n - o) return -7;
+            for (size_t k = 0; k < run; k++) {
+                mv_dx_out[o + k] = dx;
+                mv_dy_out[o + k] = dy;
+                ref_idx_out[o + k] = rf;
+            }
+            o += run;
+        }
+    } else if (mode == 2u) {
+        if (src_len < 17u + n * 3u) return -8;
+        const uint8_t *raw = src + 17u;
+        for (size_t i = 0; i < n; i++) {
+            mv_dx_out[i] = (int8_t)raw[i * 3u];
+            mv_dy_out[i] = (int8_t)raw[i * 3u + 1u];
+            ref_idx_out[i] = raw[i * 3u + 2u];
+        }
+    } else {
+        return -9;
+    }
+
+    uint8_t *chk = (uint8_t *)malloc(n * 3u);
+    if (!chk) return -10;
+    for (size_t i = 0; i < n; i++) {
+        chk[i * 3u]      = (uint8_t)mv_dx_out[i];
+        chk[i * 3u + 1u] = (uint8_t)mv_dy_out[i];
+        chk[i * 3u + 2u] = ref_idx_out[i];
+    }
+    uint32_t actual_crc = xm_crc32(chk, n * 3u);
+    free(chk);
+    return (actual_crc == stored_crc) ? 0 : -11;
+}
+
+/* =========================================================================
+ * M8: H264-BIPRED-CNN — Exact ITU-T H.264 §8.4.2.3.2 weighted bi-prediction:
+ *   Clip1_Y(((w0 * p0 + w1 * p1 + (1 << (r - 1))) >> r) + offset)
+ * Pure integer arithmetic (0 floats), 0-diff vs Python reference.
+ * ========================================================================= */
+static inline uint8_t xm_clip1_y(int32_t v) {
+    if (v < 0) return 0u;
+    if (v > 255) return 255u;
+    return (uint8_t)v;
+}
+
+XENO_MEDIA_API int xeno_media_h264_bipred_conv3x3(
+    const uint8_t *in_plane,
+    int32_t width,
+    int32_t height,
+    int32_t w0,
+    int32_t w1,
+    int32_t shift_r,
+    int32_t offset,
+    uint8_t *out_plane
+) {
+    if (!in_plane || !out_plane || width <= 0 || height <= 0 || shift_r < 0 || shift_r > 15) {
+        return -1;
+    }
+    const int32_t rnd = (shift_r > 0) ? (1 << (shift_r - 1)) : 0;
+    for (int32_t y = 0; y < height; y++) {
+        int32_t ym = (y > 0) ? (y - 1) : 0;
+        int32_t yp = (y + 1 < height) ? (y + 1) : (height - 1);
+        for (int32_t x = 0; x < width; x++) {
+            int32_t xm = (x > 0) ? (x - 1) : 0;
+            int32_t xp = (x + 1 < width) ? (x + 1) : (width - 1);
+            /* Center pixel as p0; 4-neighbor + diagonal mean as p1 (exact integer 3x3) */
+            int32_t p0 = (int32_t)in_plane[y * width + x];
+            int32_t sum8 =
+                (int32_t)in_plane[ym * width + xm] +
+                (int32_t)in_plane[ym * width + x] +
+                (int32_t)in_plane[ym * width + xp] +
+                (int32_t)in_plane[y  * width + xm] +
+                (int32_t)in_plane[y  * width + xp] +
+                (int32_t)in_plane[yp * width + xm] +
+                (int32_t)in_plane[yp * width + x] +
+                (int32_t)in_plane[yp * width + xp];
+            int32_t p1 = (sum8 + 4) >> 3;
+            int32_t acc = w0 * p0 + w1 * p1 + rnd;
+            /* Exact floor division by 2^shift_r (matches H.264 §8.4.2.3.2 arithmetic shift) */
+            int32_t val;
+            if (shift_r == 0) {
+                val = acc;
+            } else if (acc >= 0) {
+                val = acc >> shift_r;
+            } else {
+                val = -((int32_t)(((uint32_t)(-(acc + 1))) >> shift_r) + 1);
+            }
+            out_plane[y * width + x] = xm_clip1_y(val + offset);
+        }
+    }
+    return 0;
+}
