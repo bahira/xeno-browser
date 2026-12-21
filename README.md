@@ -1,6 +1,6 @@
 <div align="center">
 
-# XENO-Browser v5.0
+# XENO-Browser v6.6+
 
 **Auto-Hybrid Hyper-Accelerated Desktop & Media Browser — 3 Native C99 Runtimes (`XL` + `XENO-MEDIA v2`) · `XVM mmap` · Split-View · PDF Reader · Offline Pins · E2E Sync · Windows DWM Dark Mode**
 
@@ -114,10 +114,46 @@ cc -O3 -Wall -Wextra -Werror -shared -fPIC kernels/xeno_media_codec.c   -o kerne
 # 2. Launch native desktop window (with isolated profile + persistent XVM mmap vault)
 python xeno_browser.py --desktop --profile default
 
-# 3. Run full test suite (41/41 PASS) & benchmarks
+# 3. Run full test suite (46/46 PASS) & benchmarks
 python -m pytest -v
 python benchmarks/bench_xeno_vs_chrome.py
 ```
+
+---
+
+---
+
+## Clean-Room Milestones `M6`–`M8` (2026-12-21, PR #4 `eb34f54`)
+
+**`46/46` pytest PASS** (CI + GitHub Pages green). Live interactive `GSUB-SHIELD` tester at **[bahira.github.io/xeno-browser](https://bahira.github.io/xeno-browser/)**.
+
+```mermaid
+flowchart LR
+  Input["Web Page / PDF / URL"] --> PDF["M6 XENO-PDF-SHIELD<br/>blocks /JS & #XX escapes"]
+  Input --> GSUB["M7 XENO-GSUB-SHIELD<br/>920 B .otf LT4 + LT6 Fmt 3"]
+  Input --> Media["M8 XMVP (4.80 kbps) +<br/>H264-BIPRED-CNN (0.78 ms)"]
+  PDF --> Arena["XVMPageArena (rss_delta=0.00 MiB)"]
+```
+
+| Milestone | Measured Result | Key Capability |
+| :--- | :--- | :--- |
+| **`M6` `XENO-PDF-SHIELD`** | **Live-wired** (`_apply_pdf_shield_to_doc`) | Blocks `/JS`, `/JavaScript`, `/OpenAction`, `/AA`, `/Launch`, `/RichMedia`, `/EmbeddedFiles` (incl. `#XX` hex escapes); renders safe `/FunctionType 4` PPM into `XVMPageArena` |
+| **`M7` `XENO-GSUB-SHIELD`** | **`920 B .otf`**, **`13.00 µs/call` (`76 920 urls/s`)** | OpenType 1.9 `GSUB` `LookupType 4` + `LookupType 6 Format 3` chaining (`login`+`verify`/`confirm` → `PHISH`, `login` alone → `SAFE`); opt-in `classify_url_gsub(url)` |
+| **`M8` `XMVP` & `H264-BIPRED-CNN`** | 720p `CBP=0`: **`20 B/frame (4.80 kbps @ 30 fps)`**, **`5 347 / 5 694 FPS`** | ITU-T H.264 §8.4.2.3.2 integer `conv3x3` **`0.78 ms/layer (83.7 Mpx/s, 0 diff)`** |
+| **Linux Runtime & Vault** | `xl_layout_and_cull` `13.82 → 2.09 ms` (`6.6×` faster bridge) | `xl_html_shield` `387.1 MB/s` C99 (`302.5 MB/s` bridge); `max_backing_bytes=2 MiB` → `rss_delta=0.00 MiB`; `XAUD` `1.44×` (`1 991×` RT) |
+
+## XENO Ecosystem
+
+| Repository | Role | Live GitHub Pages |
+| :--- | :--- | :--- |
+| **[`bahira/bahira.github.io`](https://github.com/bahira/bahira.github.io)** | Ecosystem Observatory Hub & Top 10 `M1`–`M10` Portal | **[bahira.github.io](https://bahira.github.io/)** |
+| **[`bahira/xeno`](https://github.com/bahira/xeno)** | Lossless `BF16` codec, `XPv4-ADAPTIVE`, `XENO-PTE`, `XENO-LAZARUS`, CUDA `sm_75+`, Lean 4 | **[bahira.github.io/xeno](https://bahira.github.io/xeno/)** |
+| **[`bahira/xeno-lang`](https://github.com/bahira/xeno-lang)** | `XL` v1.4.2 AI-native language → C99 / AVX-512 `vpternlogd` / CUDA `lop3` / WGSL | **[bahira.github.io/xeno-lang](https://bahira.github.io/xeno-lang/)** |
+| **[`bahira/xeno-osfs`](https://github.com/bahira/xeno-osfs)** | Transparent compressed VFS (`LD_PRELOAD` / Win32 IAT), `XENO-PTE`, `XENO-LAZARUS`, `XVM` | **[bahira.github.io/xeno-osfs](https://bahira.github.io/xeno-osfs/)** |
+| **[`bahira/SpearVM`](https://github.com/bahira/SpearVM)** | CPU SIMD math, `SPUR-64` & `SPUR-TERNLOG` W^X JIT, `SPUR-KAN`, `XPv4` | **[bahira.github.io/SpearVM](https://bahira.github.io/SpearVM/)** |
+| **[`bahira/xeno-browser`](https://github.com/bahira/xeno-browser)** | Auto-hybrid browser, `PDF-SHIELD`, `GSUB-SHIELD`, `XMVP`, `H264-BIPRED-CNN` | **[bahira.github.io/xeno-browser](https://bahira.github.io/xeno-browser/)** |
+| **[`bahira/kernel-forge`](https://github.com/bahira/kernel-forge)** | Certified minimax kernels (Bernstein + exact rational) & `KILO-PDF` `/FunctionType 4` | **[bahira.github.io/kernel-forge](https://bahira.github.io/kernel-forge/)** |
+| **[`bahira/xeno-kernel`](https://github.com/bahira/xeno-kernel)** | Bare-metal UEFI x86-64 microkernel decoding `XENO` containers (`xeno_core.h`) | **[bahira.github.io/xeno-kernel](https://bahira.github.io/xeno-kernel/)** |
 
 ---
 
@@ -127,7 +163,7 @@ python benchmarks/bench_xeno_vs_chrome.py
 - **Cloudflare / Anti-Bot / Google Login**: XENO never attempts to bypass CAPTCHAs or anti-bot checks. Sites returning HTTP `403`/`503` or listed in `Always-Live` (`google.com`, `accounts.google.com`, `threejs.org`, etc.) automatically hand off to the real **Native WebView2** window where you sign in or complete human verification normally with persistent cookies.
 - **Win32/WebView2 vs Linux**: `xeno_native_host.py` (multi-tab shared `CoreWebView2Environment`, DWM dark titlebar) and Windows shortcut installer are Win32-only; Linux uses Tier 2 (`pywebview`/WebKitGTK) while all 3 C99 kernels (`kernels/*.c`) and XVM/mmap modules are portable.
 - **XVM `_backing` RAM vs `max_backing_bytes`**: `budget_bytes` (default `2 MiB`) caps *uncompressed* `_resident` pages. By default (`max_backing_bytes=None`), compressed `_backing` stays in RAM for fast reload; pass `max_backing_bytes=<bytes>` to strictly cap compressed RAM via LRU eviction (spilling cleanly to the attached `XVMMmapVault`).
-- **`kernels/html_shield.xl` status**: `kernels/html_shield.xl` is a 18-line interface/spec stub (comments only), not compilable XL source; the shipped stripper and URL filter are hand-written C99 in `kernels/xl_html_shield.c`.
+- **`kernels/html_shield.xl` status**: Upgraded to **real compilable XL source** in PR #4 (`eb34f54`), alongside the high-speed C99 stripper in `kernels/xl_html_shield.c`.
 - **Fresh Linux x86_64 measurements (`Intel Xeon @ 2.00 GHz`, GCC 13.3, Python 3.12, branch `fix/xvm-adblock-cache-vault`)**:
   - `xl_layout_and_cull` (`n=10000`): raw C99 `43.3 µs` (`84.1×` vs Python `3638.0 µs`), thread-safe `array.array` bridge `2086.6 µs` (`1.74×` vs Python, up from `0.22×` before fixing the stale `_XL_BUF_CACHE`).
   - `xl_html_shield` (`1 MiB` HTML): raw C99 `2.71 ms` (`387.1 MB/s`), Python bridge `3.47 ms` (`302.5 MB/s`); `xl_url_is_blocked` ctypes loop `1973.2 ns/call`.
