@@ -1,0 +1,49 @@
+{
+  "desktop_window_alive": true,
+  "xeno_python_engine_rss_mb": 83.0,
+  "xeno_webview2_children": 1,
+  "xeno_webview2_rss_mb": 70.3,
+  "xeno_total_desktop_rss_mb": 153.3,
+  "chrome_processes": 18,
+  "chrome_total_rss_mb": 2527.4,
+  "ram_savings_vs_chrome_x": 16.5,
+  "api_checks": {
+    "health": {
+      "status": "ok",
+      "version": "5.0",
+      "profile": "default",
+      "modules_loaded": 3,
+      "xeno_media": "xeno-tans11-5lane",
+      "xl_html_shield": "xl-shield-c99"
+    },
+    "health_ms": 21.49,
+    "jingle_decode_ms": 12.72,
+    "jingle_codec_hdr": "xaud-tans11-5lane",
+    "jingle_kb": 430.7,
+    "ingest_dom": {
+      "ingested": true,
+      "url": "https://x.com/home",
+      "blocks": 2,
+      "pack_meta": {
+        "sha256": "9d987bf6e2d2fcfc958823e3e3d0e7cef7fda3189edbf18ea49282b7a9c8e8d3",
+        "raw_bytes": 397,
+        "compressed_bytes": 250,
+        "ratio_pct": 62.97
+      }
+    },
+    "ingest_dom_ms": 7.88,
+    "xpv4_search": {
+      "query": "Logged in verification",
+      "results": [
+        {
+          "url": "https://x.com/home",
+          "title": "X Home",
+          "score": 0.465,
+          "source": "xvm-mmap"
+        }
+      ]
+    },
+    "xpv4_search_ms": 4.0,
+    "modules": 3
+  }
+}

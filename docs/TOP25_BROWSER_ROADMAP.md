@@ -31,8 +31,8 @@
 20. ✅ **XVM `mmap` Persistent Disk Vault + `XPv4` 64-D Semantic `Ctrl+K` Search** (`64 µs` SHA-256 restore, `30 MB` RSS = `69.3×` lighter than Chrome).
 21. ✅ **Thread-Safe Per-Origin HTTP/1.1 Keep-Alive + Gzip Pool** (`5.56×` faster Cold Fetch on GitHub).
 
-## Tier 5 — Next Horizon (`v5.0` Future Releases)
-22. ⬜ **Native C99 / Rust Host Shell (`< 3 MB` binary, `< 80 ms` cold start)** replacing PyInstaller wrapper.
-23. ⬜ **Windows Authenticode Code Signing** to eliminate SmartScreen "Unknown publisher" prompts for third-party users.
-24. ⬜ **True Embedded Multi-Tab WebView2 Child Surfaces** (render Live GPU tabs inside the main frame instead of spawning a companion window).
-25. ⬜ **Split-View Dual Pane (Reader Left + Live/Media Right)** for side-by-side research & video playback.
+## Tier 5 — Next Horizon *(state audited 2026-12-22, see `docs/STATUS_2026-12-22.md`)*
+22. ◐ **Native C99 / Rust Host Shell** — PARTIAL: native Win32/WebView2 host shipped in v6.0 (`native_host/`, unified multi-tab), but the distributed binary is still a PyInstaller wrapper (~17.5 MB, not `< 3 MB`).
+23. ⬜ **Windows Authenticode Code Signing** — CONFIRMED never done (2026-12-22): `codesign_identity=None` in the local spec, no signing step in `.github/workflows/release-binaries.yml`, no cert in repo. Requires a paid certificate; decision pending.
+24. ✅ **True Embedded Multi-Tab WebView2 Child Surfaces** — shipped in v6.0 (unified native multi-tab host, shared cookies, 26/26 PASS).
+25. ✅ **Split-View Dual Pane** — shipped in v6.2 (native Split-View + floating Always-on-Top PiP, 29/29 PASS).
