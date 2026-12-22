@@ -530,7 +530,7 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
     def px(v: int) -> int:
         return int(round(v * dpi_scale))
 
-    form.Text = f"XENO-Browser v6.6 — Full Context Menus · HiDPI · Live Favicons · C99 Shield · Arc Workspaces [{profile_name}]"
+    form.Text = f"XENO-Browser v6.7 — PDF/GSUB Shields · H.264 CNN · Full Context Menus · HiDPI · C99 Shield · Arc Workspaces [{profile_name}]"
     form.Size = Size(px(1440), px(900))
     form.MinimumSize = Size(px(900), px(580))
     form.BackColor = c_bg

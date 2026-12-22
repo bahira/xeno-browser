@@ -1,6 +1,6 @@
 <div align="center">
 
-# XENO-Browser v6.6+
+# XENO-Browser v6.7+
 
 **Auto-Hybrid Hyper-Accelerated Desktop & Media Browser — 3 Native C99 Runtimes (`XL` + `XENO-MEDIA v2`) · `XVM mmap` · Split-View · PDF Reader · Offline Pins · E2E Sync · Windows DWM Dark Mode**
 
