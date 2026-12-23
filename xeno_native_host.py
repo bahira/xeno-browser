@@ -1209,9 +1209,11 @@ def _run_unified_win32_host_sta(
     form.AutoScaleMode = getattr(AutoScaleMode, "None")
     dpi_scale = 1.0
     try:
-        sys_dpi = int(ctypes.windll.user32.GetDpiForSystem())
-        if sys_dpi >= 96:
-            dpi_scale = float(sys_dpi) / 96.0
+        _windll = getattr(ctypes, "windll", None)
+        if _windll is not None:
+            sys_dpi = int(_windll.user32.GetDpiForSystem())
+            if sys_dpi >= 96:
+                dpi_scale = float(sys_dpi) / 96.0
     except Exception:
         try:
             dpi_scale = max(1.0, float(form.DeviceDpi) / 96.0)
@@ -4547,9 +4549,13 @@ def _run_unified_win32_host_sta(
                                 MessageBoxIcon.Warning,
                             ) != DialogResult.Yes:
                                 return
-                        os.startfile(p)
+                        _startfile = getattr(os, "startfile", None)
+                        if _startfile is not None:
+                            _startfile(p)
                     else:
-                        os.startfile(os.path.dirname(p) or profile_dir)
+                        _startfile = getattr(os, "startfile", None)
+                        if _startfile is not None:
+                            _startfile(os.path.dirname(p) or profile_dir)
                 except Exception as exc:
                     MessageBox.Show(str(exc), "XENO", MessageBoxButtons.OK, MessageBoxIcon.Warning)
 
@@ -4581,7 +4587,9 @@ def _run_unified_win32_host_sta(
                 folder = str(daily.get_setting("download_dir") or "") if daily is not None else ""
                 folder = folder or os.path.join(profile_dir, "downloads")
                 os.makedirs(folder, exist_ok=True)
-                os.startfile(folder)
+                _startfile = getattr(os, "startfile", None)
+                if _startfile is not None:
+                    _startfile(folder)
             except Exception as exc:
                 MessageBox.Show(str(exc), "XENO", MessageBoxButtons.OK, MessageBoxIcon.Warning)
 
