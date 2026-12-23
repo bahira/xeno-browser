@@ -123,7 +123,7 @@ def test_v62_workspaces_isolation_bookmarks_and_host_prefs(tmp_path):
     # Host prefs persistence (sidebar + auto-sleep + active workspace)
     save_host_prefs(base, {"auto_sleep_minutes": 15, "sidebar_visible": False, "active_workspace": "dev"})
     loaded = load_host_prefs(base)
-    assert loaded == {"auto_sleep_minutes": 15, "sidebar_visible": False, "active_workspace": "dev"}
+    assert loaded == {"auto_sleep_minutes": 15, "sidebar_visible": False, "active_workspace": "dev", "zoom_by_site": {}}
 
 
 def test_v63_native_webview2_network_adblock_shield():

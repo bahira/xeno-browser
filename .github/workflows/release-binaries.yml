@@ -12,6 +12,9 @@ jobs:
   build-binary:
     name: Build binary (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    env:
+      WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+      WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
     strategy:
       fail-fast: false
       matrix:
@@ -76,6 +79,8 @@ jobs:
           fi
           python -m PyInstaller --onefile --clean ${WINDOW_FLAG} ${ICON_FLAG} --name "${{ matrix.artifact }}" \
             --add-data "assets/xeno_icons_sheet.png${SEP}assets" \
+            --add-data "assets/xeno_browser.ico${SEP}assets" \
+            --add-data "assets/xeno_browser_icon.png${SEP}assets" \
             --add-data "assets/xeno_jingle.xaud${SEP}assets" \
             --add-data "assets/xeno_jingle.wav${SEP}assets" \
             --add-data "modules${SEP}modules" \
@@ -90,6 +95,21 @@ jobs:
             mv "dist/${{ matrix.artifact }}.exe" "dist/${{ matrix.artifact }}"
           fi
           ls -lh dist/
+      - name: Sign Windows binary (Authenticode)
+        if: ${{ matrix.is_win && env.WINDOWS_CERT_PFX_BASE64 != '' }}
+        shell: pwsh
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP 'xeno.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) { throw 'signtool.exe not found' }
+          & $signtool sign /f $pfx /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "dist/${{ matrix.artifact }}"
+          if ($LASTEXITCODE -ne 0) { throw "signtool failed: $LASTEXITCODE" }
+          Remove-Item $pfx -Force
+          $sig = Get-AuthenticodeSignature "dist/${{ matrix.artifact }}"
+          if ($sig.Status -ne 'Valid') { throw "Signature not valid: $($sig.Status)" }
+          Write-Host "Signed: $($sig.SignerCertificate.Subject)"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}

@@ -2350,9 +2350,16 @@ def _find_app_mode_browser() -> Optional[str]:
     return None
 
 
+_PORTABLE_MODE = False
+
+
 def _persistent_profile_dir(name: str = "WebView2Profile") -> str:
-    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-    path = os.path.join(base, "XENO-Browser", name)
+    if _PORTABLE_MODE:
+        anchor = os.path.abspath(sys.executable) if getattr(sys, "frozen", False) else os.path.abspath(__file__)
+        base = os.path.join(os.path.dirname(anchor), "XENO-Portable")
+    else:
+        base = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "XENO-Browser")
+    path = os.path.join(base, name)
     os.makedirs(path, exist_ok=True)
     return path
 
@@ -2536,9 +2543,12 @@ def main() -> int:
     ap.add_argument("--persist", dest="persist", action="store_true", default=is_frozen, help="Enable persistent XVM mmap disk vault")
     ap.add_argument("--vault-path", default=None, help="Custom path for XVM mmap vault file")
     ap.add_argument("--profile", default="default", help="Isolated user profile name (default, work, personal, ...)")
+    ap.add_argument("--portable", action="store_true", help="Store profile + vault next to the executable (XENO-Portable/)")
     ap.add_argument("--install-shortcut", action="store_true", help="Create a native Windows Desktop shortcut with XENO icon and exit")
     ap.add_argument("--update", action="store_true", help="Check GitHub Releases, verify SHA-256, and self-update executable")
     args = ap.parse_args()
+    global _PORTABLE_MODE
+    _PORTABLE_MODE = bool(args.portable)
 
     if args.update:
         res = apply_self_update(current_version=CURRENT_VERSION, relaunch=False)

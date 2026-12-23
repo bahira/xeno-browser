@@ -112,7 +112,7 @@ def _apply_dwm_dark_to_hwnd(hwnd: int) -> None:
         pass
 
 
-def _normalize_nav_url(raw: str) -> str:
+def _normalize_nav_url(raw: str, search_template: str = "") -> str:
     s = (raw or "").strip()
     if not s:
         return "https://www.google.com/"
@@ -121,7 +121,8 @@ def _normalize_nav_url(raw: str) -> str:
     if " " not in s and ("." in s or s.startswith(("localhost", "127.0.0.1"))):
         scheme = "http://" if s.startswith(("localhost", "127.0.0.1")) else "https://"
         return scheme + s
-    return "https://www.google.com/search?q=" + urllib.parse.quote_plus(s)
+    tpl = search_template if "{q}" in (search_template or "") else "https://www.google.com/search?q={q}"
+    return tpl.replace("{q}", urllib.parse.quote_plus(s))
 
 
 def sanitize_workspace_id(ws_id: str) -> str:
@@ -148,6 +149,7 @@ def load_host_prefs(base_profile_dir: str) -> Dict[str, Any]:
         "auto_sleep_minutes": 10,
         "sidebar_visible": True,
         "active_workspace": "perso",
+        "zoom_by_site": {},
     }
     if not os.path.isfile(path):
         return dict(defaults)
@@ -161,6 +163,16 @@ def load_host_prefs(base_profile_dir: str) -> Dict[str, Any]:
             out["sidebar_visible"] = data["sidebar_visible"]
         if isinstance(data.get("active_workspace"), str):
             out["active_workspace"] = sanitize_workspace_id(data["active_workspace"])
+        if isinstance(data.get("zoom_by_site"), dict):
+            clean_zoom = {}
+            for k, v in data["zoom_by_site"].items():
+                try:
+                    z = float(v)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(k, str) and k and 0.25 <= z <= 5.0:
+                    clean_zoom[k] = round(z, 2)
+            out["zoom_by_site"] = clean_zoom
         return out
     except Exception:
         return dict(defaults)
@@ -324,6 +336,17 @@ PALETTE_COMMANDS: List[Dict[str, str]] = [
     {"kind": "cmd", "id": "ws_perso", "label": "🏠 Switch Workspace → Perso", "keywords": "workspace perso profile"},
     {"kind": "cmd", "id": "ws_travail", "label": "💼 Switch Workspace → Travail", "keywords": "workspace travail work profile"},
     {"kind": "cmd", "id": "ws_dev", "label": "⚡ Switch Workspace → Dev", "keywords": "workspace dev code profile"},
+    {"kind": "cmd", "id": "find_page", "label": "🔎 Find in Page (Ctrl+F)", "keywords": "find search page"},
+    {"kind": "cmd", "id": "print_page", "label": "🖨 Print Page (Ctrl+P)", "keywords": "print pdf paper"},
+    {"kind": "cmd", "id": "zoom_in", "label": "🔍 Zoom In (Ctrl++)", "keywords": "zoom in bigger"},
+    {"kind": "cmd", "id": "zoom_out", "label": "🔍 Zoom Out (Ctrl+-)", "keywords": "zoom out smaller"},
+    {"kind": "cmd", "id": "zoom_reset", "label": "🔍 Reset Zoom (Ctrl+0)", "keywords": "zoom reset 100"},
+    {"kind": "cmd", "id": "open_settings", "label": "⚙ Settings (Ctrl+,)", "keywords": "settings preferences options"},
+    {"kind": "cmd", "id": "open_history", "label": "🕘 History (Ctrl+H)", "keywords": "history visited"},
+    {"kind": "cmd", "id": "open_downloads", "label": "⬇ Downloads (Ctrl+J)", "keywords": "downloads files"},
+    {"kind": "cmd", "id": "private_tab", "label": "🕶 New Private Tab (Ctrl+Shift+N)", "keywords": "private incognito inprivate"},
+    {"kind": "cmd", "id": "check_updates", "label": "⬆ Check for Updates", "keywords": "update upgrade release version"},
+    {"kind": "cmd", "id": "toggle_fullscreen", "label": "⛶ Toggle Fullscreen (F11)", "keywords": "fullscreen f11 immersive"},
 ]
 
 
@@ -453,8 +476,10 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
             AutoScaleMode,
             BorderStyle,
             Button,
+            CheckBox,
             Clipboard,
             ContextMenuStrip,
+            DialogResult,
             DockStyle,
             FlatStyle,
             FlowDirection,
@@ -466,11 +491,15 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
             Keys,
             Label,
             ListBox,
+            MessageBox,
+            MessageBoxButtons,
+            MessageBoxIcon,
             Orientation,
             Padding,
             Panel,
             PictureBox,
             PictureBoxSizeMode,
+            SendKeys,
             SplitContainer,
             TextBox,
             TextImageRelation,
@@ -491,6 +520,12 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
 
     os.makedirs(profile_dir, exist_ok=True)
     host_prefs = load_host_prefs(profile_dir)
+    try:
+        from xeno_daily_driver import DailyDriverStore
+        daily: Any = DailyDriverStore(profile_dir)
+    except Exception as exc:
+        daily = None
+        print(f"[xeno-host] daily-driver store disabled: {exc}", flush=True)
 
     c_bg = Color.FromArgb(6, 7, 10)
     c_bar = Color.FromArgb(13, 16, 23)
@@ -500,6 +535,7 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
     c_brass = Color.FromArgb(242, 201, 125)
     c_cyan = Color.FromArgb(56, 189, 248)
     c_emerald = Color.FromArgb(52, 211, 153)
+    c_amber = Color.FromArgb(245, 158, 11)
     c_text = Color.FromArgb(243, 239, 230)
     c_muted = Color.FromArgb(139, 147, 167)
 
@@ -570,12 +606,18 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         return bmp
 
     root = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    icon_keepalive: List[Any] = []
+    png_path = os.path.join(root, "assets", "xeno_browser_icon.png")
     ico_path = os.path.join(root, "assets", "xeno_browser.ico")
-    if os.path.isfile(ico_path):
-        try:
+    try:
+        if os.path.isfile(png_path):
+            _ibmp = Bitmap(png_path)
+            icon_keepalive.append(_ibmp)
+            form.Icon = Icon.FromHandle(_ibmp.GetHicon())
+        elif os.path.isfile(ico_path):
             form.Icon = Icon(ico_path)
-        except Exception:
-            pass
+    except Exception:
+        pass
 
     def make_btn(
         text: str,
@@ -794,6 +836,8 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         current_ws[0] = "perso"
 
     is_fullscreen = [False]
+    manual_fs = [False]
+    element_fs = [False]
     bm_visible = [True]
     split_open = [False]
     shield_enabled = [True]
@@ -827,6 +871,109 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         url_box.Width = max(px(180), form.ClientSize.Width - px(745))
         if not split_container.Panel2Collapsed:
             split_url_box.Width = max(px(140), split_container.Panel2.Width - px(104))
+
+    zoom_map: Dict[str, float] = host_prefs.setdefault("zoom_by_site", {})
+
+    def _site_origin(u: str) -> str:
+        p = urllib.parse.urlparse(u or "")
+        return f"{p.scheme}://{p.netloc}".lower() if p.scheme and p.netloc else ""
+
+    def _zoom_for(u: str) -> float:
+        try:
+            return max(0.25, min(5.0, float(zoom_map.get(_site_origin(u), 1.0))))
+        except Exception:
+            return 1.0
+
+    def _apply_site_zoom(wv: Any, u: str) -> None:
+        try:
+            if wv is not None and not wv.IsDisposed:
+                wv.ZoomFactor = _zoom_for(u)
+        except Exception:
+            pass
+
+    def _zoom_active(delta: float) -> None:
+        tlist = _cur_tabs()
+        if not tlist:
+            return
+        t = tlist[_cur_idx()]
+        origin = _site_origin(str(t.get("url") or ""))
+        if not origin:
+            return
+        z = 1.0 if delta == 0 else max(0.25, min(5.0, _zoom_for(t["url"]) + delta))
+        if abs(z - 1.0) < 1e-6:
+            zoom_map.pop(origin, None)
+        else:
+            zoom_map[origin] = round(z, 2)
+        host_prefs["zoom_by_site"] = zoom_map
+        save_host_prefs(profile_dir, host_prefs)
+        _apply_site_zoom(t.get("wv"), t["url"])
+
+    def _home_url() -> str:
+        try:
+            return str(daily.get_setting("home_page") or "https://github.com/bahira/xeno") if daily is not None else "https://github.com/bahira/xeno"
+        except Exception:
+            return "https://github.com/bahira/xeno"
+
+    def _print_active() -> None:
+        try:
+            tlist = _cur_tabs()
+            if tlist and _cur_idx() < len(tlist):
+                wv = tlist[_cur_idx()].get("wv")
+                if wv is not None and wv.CoreWebView2 is not None:
+                    wv.CoreWebView2.ShowPrintUI()
+        except Exception as exc:
+            print(f"[xeno-host] print error: {exc}", flush=True)
+
+    def _check_updates_interactive() -> None:
+        def _worker() -> None:
+            try:
+                from xeno_updater import check_latest_release
+                info = check_latest_release()
+            except Exception as exc:
+                info = {"error": str(exc)}
+
+            def _ui() -> None:
+                if "error" in info:
+                    MessageBox.Show(f"Update check failed: {info['error']}", "XENO", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+                    return
+                if not info.get("update_available"):
+                    MessageBox.Show(f"XENO {info.get('current')} is up to date.", "XENO", MessageBoxButtons.OK, MessageBoxIcon.Information)
+                    return
+                if MessageBox.Show(
+                    f"XENO {info.get('latest_tag')} is available (current {info.get('current')}). Install now?",
+                    "XENO Update",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question,
+                ) != DialogResult.Yes:
+                    return
+                if not info.get("is_frozen"):
+                    MessageBox.Show("Dev mode: run `git pull` manually, then restart.", "XENO", MessageBoxButtons.OK, MessageBoxIcon.Information)
+                    return
+
+                def _apply() -> None:
+                    try:
+                        from xeno_updater import apply_self_update
+                        res = apply_self_update()
+                        msg = "Update installed. XENO will restart." if res.get("updated") else str(res.get("reason") or res)
+                    except Exception as exc:
+                        msg = f"Update failed: {exc}"
+
+                    def _show() -> None:
+                        MessageBox.Show(msg, "XENO Update", MessageBoxButtons.OK, MessageBoxIcon.Information)
+
+                    try:
+                        form.BeginInvoke(System.Action(_show))
+                    except Exception:
+                        pass
+
+                threading.Thread(target=_apply, daemon=True).start()
+
+            try:
+                form.BeginInvoke(System.Action(_ui))
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _update_shield_btn() -> None:
         if shield_enabled[0]:
@@ -1072,7 +1219,7 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         aidx = _cur_idx()
         for idx, t in enumerate(tlist):
             is_cur = (idx == aidx)
-            lbl = " " + (t["title"] or t["url"] or "Tab")[:20]
+            lbl = (" 🕶 " if t.get("private") else " ") + (t["title"] or t["url"] or "Tab")[:20]
             if len(tlist) > 1:
                 lbl += "  ×"
             tab_icon = _vec_bmp("sleep", COLOR_MUTED, 15) if t.get("sleeping") else _get_cached_fav_bmp(t["url"], t.get("favicon_uri", ""))
@@ -1194,7 +1341,13 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
             try:
                 if wv.IsDisposed:
                     return
-                init_task = wv.EnsureCoreWebView2Async(env)
+                if tab.get("private"):
+                    opts = env.CreateCoreWebView2ControllerOptions()
+                    opts.IsInPrivateModeEnabled = True
+                    tab["_controller_options"] = opts
+                    init_task = wv.EnsureCoreWebView2Async(env, opts)
+                else:
+                    init_task = wv.EnsureCoreWebView2Async(env)
             except Exception as exc:
                 print(f"[xeno-host] EnsureCoreWebView2Async error ({initial_url}): {exc}", flush=True)
                 return
@@ -1217,6 +1370,20 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
                         core.Settings.AreDevToolsEnabled = True
                         core.Settings.IsStatusBarEnabled = False
                         try:
+                            pw_auto = bool(daily.get_setting("password_autosave", True)) if daily is not None else True
+                            core.Settings.IsPasswordAutosaveEnabled = pw_auto
+                            core.Settings.IsGeneralAutofillEnabled = True
+                        except Exception:
+                            pass
+                        try:
+                            dl_dir = os.path.join(profile_dir, "downloads")
+                            if daily is not None:
+                                dl_dir = str(daily.get_setting("download_dir") or "") or dl_dir
+                            os.makedirs(dl_dir, exist_ok=True)
+                            core.Profile.DefaultDownloadFolderPath = dl_dir
+                        except Exception:
+                            pass
+                        try:
                             from Microsoft.Web.WebView2.Core import CoreWebView2PreferredColorScheme  # type: ignore
                             core.Profile.PreferredColorScheme = CoreWebView2PreferredColorScheme.Dark
                         except Exception:
@@ -1232,7 +1399,19 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
                             try:
                                 ok = bool(e.IsSuccess)
                                 u_now = str(core.Source or tab["url"])
+                                _apply_site_zoom(wv, u_now)
                                 print(f"[xeno-host] NAV {'OK' if ok else 'ERR'} ({ws_id}): {u_now}", flush=True)
+                                if (
+                                    ok
+                                    and daily is not None
+                                    and not tab.get("private")
+                                    and u_now.startswith(("http://", "https://"))
+                                    and not u_now.startswith(local_server_url.rstrip("/"))
+                                ):
+                                    try:
+                                        daily.record_visit(u_now, str(core.DocumentTitle or tab["title"] or ""))
+                                    except Exception:
+                                        pass
                                 # Silent background XPv4 semantic auto-indexing for Ctrl+K!
                                 now_t = time.time()
                                 if (
@@ -1306,13 +1485,120 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
                             except Exception:
                                 pass
 
+                        def _on_failed(_s: Any, e: Any) -> None:
+                            try:
+                                print(
+                                    f"[xeno-host] PROCESS FAILED ({ws_id}): kind={e.ProcessFailedKind} reason={e.Reason} exit={e.ExitCode}",
+                                    flush=True,
+                                )
+                            except Exception:
+                                pass
+
+                            def _recover() -> None:
+                                try:
+                                    if not wv.IsDisposed:
+                                        wv.Reload()
+                                        return
+                                except Exception:
+                                    pass
+                                try:
+                                    add_tab(tab["url"], switch=True, ws_id=ws_id)
+                                except Exception:
+                                    pass
+
+                            try:
+                                form.BeginInvoke(System.Action(_recover))
+                            except Exception:
+                                pass
+
+                        def _on_perm(_s: Any, args: Any) -> None:
+                            try:
+                                if daily is None:
+                                    return
+                                origin = str(args.Uri or "")
+                                kind = str(args.PermissionKind or "").lower()
+                                decision = daily.permission_for(origin, kind)
+                                if decision not in ("allow", "block"):
+                                    return
+                                from Microsoft.Web.WebView2.Core import CoreWebView2PermissionState  # type: ignore
+                                args.State = (
+                                    CoreWebView2PermissionState.Allow
+                                    if decision == "allow"
+                                    else CoreWebView2PermissionState.Deny
+                                )
+                                args.Handled = True
+                            except Exception:
+                                pass
+
+                        def _on_download(_s: Any, args: Any) -> None:
+                            try:
+                                if daily is None:
+                                    return
+                                op = args.DownloadOperation
+                                if op is None:
+                                    return
+                                path_holder = [str(args.ResultFilePath or "")]
+
+                                def _record() -> None:
+                                    try:
+                                        daily.record_download(
+                                            str(op.Uri or ""),
+                                            str(args.ResultFilePath or path_holder[0]),
+                                            str(op.State),
+                                            int(op.TotalBytesToReceive),
+                                            int(op.BytesReceived),
+                                        )
+                                    except Exception:
+                                        pass
+
+                                _record()
+
+                                def _on_state(_s2: Any, _e2: Any) -> None:
+                                    path_holder[0] = str(args.ResultFilePath or path_holder[0])
+                                    _record()
+
+                                op.StateChanged += _on_state
+                                tab.setdefault("_dl_handlers", []).append(_on_state)
+                            except Exception:
+                                pass
+
+                        def _on_fs_element(_s: Any, _e: Any) -> None:
+                            try:
+                                on = bool(core.ContainsFullScreenElement)
+                            except Exception:
+                                on = False
+                            element_fs[0] = on
+
+                            def _apply_fs() -> None:
+                                _set_fullscreen(manual_fs[0] or element_fs[0])
+
+                            try:
+                                form.BeginInvoke(System.Action(_apply_fs))
+                            except Exception:
+                                pass
+
                         # Keep strong Python references so GC never collects event handlers
-                        tab["_handlers"] = (_on_start, _on_done, _on_nav, _on_title, _on_new_win, _on_favicon)
+                        tab["_handlers"] = (
+                            _on_start, _on_done, _on_nav, _on_title, _on_new_win, _on_favicon, _on_failed, _on_perm, _on_download, _on_fs_element,
+                        )
                         core.NavigationStarting += _on_start
                         core.NavigationCompleted += _on_done
                         core.SourceChanged += _on_nav
                         core.DocumentTitleChanged += _on_title
                         core.NewWindowRequested += _on_new_win
+                        try:
+                            core.ProcessFailed += _on_failed
+                        except Exception:
+                            pass
+                        try:
+                            core.PermissionRequested += _on_perm
+                            core.DownloadStarting += _on_download
+                        except Exception:
+                            pass
+                        try:
+                            core.ContainsFullScreenElementChanged += _on_fs_element
+                        except Exception:
+                            pass
                         try:
                             core.FaviconChanged += _on_favicon
                         except Exception:
@@ -1405,6 +1691,7 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         _hide_all_primary_webviews()
         if cur["wv"] is not None:
             cur["wv"].Visible = True
+            _apply_site_zoom(cur["wv"], cur["url"])
         url_box.Text = cur["url"]
         _update_lock(cur["url"])
         refresh_sidebar_tabs()
@@ -1424,7 +1711,7 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
             _set_cur_idx(len(tlist) - 1)
         switch_tab(_cur_idx())
 
-    def add_tab(url: str, switch: bool = True, ws_id: Optional[str] = None) -> None:
+    def add_tab(url: str, switch: bool = True, ws_id: Optional[str] = None, private: bool = False) -> None:
         target_ws = ws_id or current_ws[0]
         wv = WebView2()
         wv.Dock = DockStyle.Fill
@@ -1437,6 +1724,7 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
             "title": urllib.parse.urlparse(url).hostname or "XENO",
             "sleeping": False,
             "pinned": False,
+            "private": private,
             "last_active_ts": time.time(),
         }
         workspace_tabs[target_ws].append(tab)
@@ -1463,7 +1751,7 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
                     add_tab(u, switch=(i == 0), ws_id=ws_id)
             else:
                 bms = load_workspace_bookmarks(profile_dir, ws_id)
-                first_url = bms[0]["url"] if bms else "https://www.google.com/"
+                first_url = bms[0]["url"] if bms else _home_url()
                 add_tab(first_url, switch=True, ws_id=ws_id)
         else:
             switch_tab(_cur_idx())
@@ -1474,7 +1762,7 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         tlist = _cur_tabs()
         if not tlist:
             return
-        u = _normalize_nav_url(raw)
+        u = _normalize_nav_url(raw, str(daily.get_setting("search_engine") or "") if daily is not None else "")
         cur = tlist[_cur_idx()]
         cur["last_active_ts"] = time.time()
         if cur.get("sleeping"):
@@ -1678,18 +1966,27 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         save_host_prefs(profile_dir, host_prefs)
         _resize_url_box()
 
-    def toggle_fullscreen() -> None:
-        is_fullscreen[0] = not is_fullscreen[0]
-        if is_fullscreen[0]:
+    def _set_fullscreen(on: bool) -> None:
+        on = bool(on)
+        if bool(is_fullscreen[0]) == on:
+            return
+        is_fullscreen[0] = on
+        if on:
+            form.WindowState = FormWindowState.Normal
+            form.FormBorderStyle = getattr(FormBorderStyle, "None")
             top_panel.Visible = False
             sidebar_panel.Visible = False
-            form.FormBorderStyle = getattr(FormBorderStyle, "None")
             form.WindowState = FormWindowState.Maximized
         else:
+            form.WindowState = FormWindowState.Normal
+            form.FormBorderStyle = FormBorderStyle.Sizable
             top_panel.Visible = True
             sidebar_panel.Visible = bool(host_prefs.get("sidebar_visible", True))
-            form.FormBorderStyle = FormBorderStyle.Sizable
-            form.WindowState = FormWindowState.Normal
+            _resize_url_box()
+
+    def toggle_fullscreen() -> None:
+        manual_fs[0] = not manual_fs[0]
+        _set_fullscreen(manual_fs[0] or element_fs[0])
 
     def toggle_bookmarks_bar() -> None:
         bm_visible[0] = not bm_visible[0]
@@ -1797,6 +2094,35 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
                     toggle_sidebar()
                 elif cid == "extract_dom":
                     extract_live_dom_to_xeno()
+                elif cid == "find_page":
+                    try:
+                        tlist = _cur_tabs()
+                        wv = tlist[_cur_idx()].get("wv") if tlist else None
+                        if wv is not None:
+                            wv.Focus()
+                            SendKeys.Send("^f")
+                    except Exception:
+                        pass
+                elif cid == "print_page":
+                    _print_active()
+                elif cid == "zoom_in":
+                    _zoom_active(+0.1)
+                elif cid == "zoom_out":
+                    _zoom_active(-0.1)
+                elif cid == "zoom_reset":
+                    _zoom_active(0.0)
+                elif cid == "open_settings":
+                    open_settings_dialog()
+                elif cid == "open_history":
+                    open_history_dialog()
+                elif cid == "open_downloads":
+                    open_downloads_dialog()
+                elif cid == "private_tab":
+                    open_private_tab()
+                elif cid == "check_updates":
+                    _check_updates_interactive()
+                elif cid == "toggle_fullscreen":
+                    toggle_fullscreen()
                 elif cid and cid.startswith("ws_"):
                     switch_workspace(cid[3:])
 
@@ -1821,6 +2147,284 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         pal.Shown += lambda _s2, _e2: (_render_list(), qbox.Focus())
         pal.ShowDialog(form)
 
+    # --- Daily-driver dialogs: Settings / History / Downloads / Private tab ---
+    def _dialog_form(title: str, w: int, h: int) -> Any:
+        d = Form()
+        d.Text = title
+        d.Size = Size(px(w), px(h))
+        d.StartPosition = FormStartPosition.CenterParent
+        d.BackColor = c_side
+        d.ForeColor = c_text
+        d.Font = f_ui
+        d.MinimizeBox = False
+        d.MaximizeBox = False
+        d.FormBorderStyle = FormBorderStyle.FixedDialog
+        return d
+
+    def _apply_live_settings() -> None:
+        if daily is None:
+            return
+        try:
+            dl = str(daily.get_setting("download_dir") or "") or os.path.join(profile_dir, "downloads")
+            os.makedirs(dl, exist_ok=True)
+        except Exception:
+            dl = os.path.join(profile_dir, "downloads")
+        pw = bool(daily.get_setting("password_autosave", True))
+        for tlist in workspace_tabs.values():
+            for t in tlist:
+                wv2 = t.get("wv")
+                try:
+                    if wv2 is not None and wv2.CoreWebView2 is not None:
+                        wv2.CoreWebView2.Profile.DefaultDownloadFolderPath = dl
+                        wv2.CoreWebView2.Settings.IsPasswordAutosaveEnabled = pw
+                except Exception:
+                    pass
+
+    def open_settings_dialog(_s: Any = None, _e: Any = None) -> None:
+        d = _dialog_form("XENO Settings", 760, 400)
+        panel = Panel()
+        panel.Dock = DockStyle.Fill
+        d.Controls.Add(panel)
+        entries = [
+            ("search_engine", "Search engine ({q})"),
+            ("home_page", "Home page"),
+            ("download_dir", "Download folder"),
+        ]
+        boxes: Dict[str, Any] = {}
+        y = 16
+        for key, text in entries:
+            lbl = Label()
+            lbl.Text = text
+            lbl.SetBounds(px(14), px(y + 4), px(190), px(22))
+            lbl.ForeColor = c_muted
+            tb = TextBox()
+            tb.SetBounds(px(210), px(y), px(520), px(24))
+            tb.BackColor = c_bg
+            tb.ForeColor = c_text
+            tb.BorderStyle = BorderStyle.FixedSingle
+            tb.Font = f_mono
+            try:
+                tb.Text = str(daily.get_setting(key, "") if daily is not None else "")
+            except Exception:
+                pass
+            panel.Controls.Add(lbl)
+            panel.Controls.Add(tb)
+            boxes[key] = tb
+            y += 38
+        chk = CheckBox()
+        chk.Text = "Save passwords"
+        chk.SetBounds(px(210), px(y), px(220), px(24))
+        chk.ForeColor = c_text
+        try:
+            chk.Checked = bool(daily.get_setting("password_autosave", True)) if daily is not None else True
+        except Exception:
+            chk.Checked = True
+        panel.Controls.Add(chk)
+        y += 44
+
+        def _save(_s2: Any = None, _e2: Any = None) -> None:
+            if daily is not None:
+                for k, tb in boxes.items():
+                    daily.set_setting(k, tb.Text.strip())
+                daily.set_setting("password_autosave", bool(chk.Checked))
+            _apply_live_settings()
+            d.Close()
+
+        btn_save = make_btn("Save", 90, fg=c_brass, height=30)
+        btn_save.SetBounds(px(210), px(y), px(90), px(30))
+        btn_save.Click += _save
+        btn_close = make_btn("Close", 90, fg=c_muted, height=30)
+        btn_close.SetBounds(px(640), px(y), px(90), px(30))
+        btn_close.Click += lambda _s2, _e2: d.Close()
+        panel.Controls.Add(btn_save)
+        panel.Controls.Add(btn_close)
+
+        def _clear(kind: str) -> None:
+            if daily is None:
+                return
+            if MessageBox.Show(f"Clear {kind}?", "XENO", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes:
+                return
+            if kind == "history":
+                daily.clear_history()
+            elif kind == "downloads":
+                daily.clear_downloads()
+            elif kind == "permissions":
+                daily.clear_permissions()
+
+        x = 14
+        for kind in ("history", "downloads", "permissions"):
+            b = make_btn(f"Clear {kind}", 118, fg=c_amber, height=28)
+            b.SetBounds(px(x), px(y + 36), px(118), px(28))
+            b.Click += (lambda k: lambda _s2, _e2: _clear(k))(kind)
+            panel.Controls.Add(b)
+            x += 124
+
+        def _clear_browsing_data(_s2: Any = None, _e2: Any = None) -> None:
+            if MessageBox.Show(
+                "Clear cache, cookies and site data for ALL sites? You will be logged out everywhere.",
+                "XENO",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+            ) != DialogResult.Yes:
+                return
+            for tlist in workspace_tabs.values():
+                for t in tlist:
+                    wv2 = t.get("wv")
+                    try:
+                        if wv2 is not None and wv2.CoreWebView2 is not None:
+                            wv2.CoreWebView2.Profile.ClearBrowsingDataAsync()
+                    except Exception:
+                        pass
+
+        b_upd = make_btn("Check updates", 118, fg=c_cyan, height=28)
+        b_upd.SetBounds(px(400), px(y + 36), px(118), px(28))
+        b_upd.Click += lambda _s2, _e2: _check_updates_interactive()
+        b_wipe = make_btn("Clear browsing data", 150, fg=c_amber, height=28)
+        b_wipe.SetBounds(px(524), px(y + 36), px(150), px(28))
+        b_wipe.Click += _clear_browsing_data
+        panel.Controls.Add(b_upd)
+        panel.Controls.Add(b_wipe)
+        d.ShowDialog(form)
+
+    def open_history_dialog(_s: Any = None, _e: Any = None) -> None:
+        d = _dialog_form("XENO History", 900, 600)
+        lb = ListBox()
+        lb.Dock = DockStyle.Fill
+        lb.BackColor = c_bg
+        lb.ForeColor = c_text
+        lb.Font = f_mono
+        lb.BorderStyle = BorderStyle.FixedSingle
+        q = TextBox()
+        q.Dock = DockStyle.Top
+        q.BackColor = c_bg
+        q.ForeColor = c_text
+        q.BorderStyle = BorderStyle.FixedSingle
+        q.Font = f_mono
+        bottom = Panel()
+        bottom.Dock = DockStyle.Bottom
+        bottom.Height = px(44)
+        items_state: List[Dict[str, Any]] = []
+
+        def _refresh() -> None:
+            items_state[:] = daily.list_history(500, q.Text) if daily is not None else []
+            lb.Items.Clear()
+            for it in items_state:
+                try:
+                    ts = time.strftime("%Y-%m-%d %H:%M", time.localtime(int(it.get("ts") or 0)))
+                except Exception:
+                    ts = "?"
+                lb.Items.Add(f"{ts}  {(it.get('title') or '')[:48]:<48}  {(it.get('url') or '')[:70]}")
+
+        def _open(_s2: Any = None, _e2: Any = None) -> None:
+            idx = lb.SelectedIndex
+            if 0 <= idx < len(items_state):
+                add_tab(items_state[idx]["url"], switch=True)
+                d.Close()
+
+        def _clear(_s2: Any = None, _e2: Any = None) -> None:
+            if daily is None:
+                return
+            if MessageBox.Show("Clear all history?", "XENO", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes:
+                daily.clear_history()
+                _refresh()
+
+        b_open = make_btn("Open", 90, fg=c_brass, height=30)
+        b_open.SetBounds(px(8), px(6), px(90), px(30))
+        b_open.Click += _open
+        b_clear = make_btn("Clear", 90, fg=c_amber, height=30)
+        b_clear.SetBounds(px(104), px(6), px(90), px(30))
+        b_clear.Click += _clear
+        b_close = make_btn("Close", 90, fg=c_muted, height=30)
+        b_close.SetBounds(px(200), px(6), px(90), px(30))
+        b_close.Click += lambda _s2, _e2: d.Close()
+        bottom.Controls.Add(b_open)
+        bottom.Controls.Add(b_clear)
+        bottom.Controls.Add(b_close)
+        q.TextChanged += lambda _s2, _e2: _refresh()
+        lb.DoubleClick += _open
+        d.Controls.Add(lb)
+        d.Controls.Add(bottom)
+        d.Controls.Add(q)
+        d.Shown += lambda _s2, _e2: (_refresh(), q.Focus())
+        d.ShowDialog(form)
+
+    def open_downloads_dialog(_s: Any = None, _e: Any = None) -> None:
+        d = _dialog_form("XENO Downloads", 900, 540)
+        lb = ListBox()
+        lb.Dock = DockStyle.Fill
+        lb.BackColor = c_bg
+        lb.ForeColor = c_text
+        lb.Font = f_mono
+        lb.BorderStyle = BorderStyle.FixedSingle
+        bottom = Panel()
+        bottom.Dock = DockStyle.Bottom
+        bottom.Height = px(44)
+        items_state: List[Dict[str, Any]] = []
+
+        def _refresh() -> None:
+            items_state[:] = daily.list_downloads(300) if daily is not None else []
+            lb.Items.Clear()
+            for it in items_state:
+                try:
+                    mb = float(it.get("bytes_received") or 0) / (1024.0 * 1024.0)
+                    tot = float(it.get("bytes_total") or 0) / (1024.0 * 1024.0)
+                except Exception:
+                    mb, tot = 0.0, 0.0
+                lb.Items.Add(f"{(it.get('state') or ''):<11} {mb:7.1f}/{tot:7.1f} MB  {it.get('path')}")
+
+        def _open(_s2: Any = None, _e2: Any = None) -> None:
+            idx = lb.SelectedIndex
+            if 0 <= idx < len(items_state):
+                p = str(items_state[idx].get("path") or "")
+                try:
+                    if os.path.isfile(p):
+                        os.startfile(p)  # type: ignore[attr-defined]
+                    else:
+                        os.startfile(os.path.dirname(p) or profile_dir)  # type: ignore[attr-defined]
+                except Exception as exc:
+                    MessageBox.Show(str(exc), "XENO", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+
+        def _folder(_s2: Any = None, _e2: Any = None) -> None:
+            try:
+                folder = str(daily.get_setting("download_dir") or "") if daily is not None else ""
+                folder = folder or os.path.join(profile_dir, "downloads")
+                os.makedirs(folder, exist_ok=True)
+                os.startfile(folder)  # type: ignore[attr-defined]
+            except Exception as exc:
+                MessageBox.Show(str(exc), "XENO", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+
+        def _clear(_s2: Any = None, _e2: Any = None) -> None:
+            if daily is None:
+                return
+            if MessageBox.Show("Clear download list?", "XENO", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes:
+                daily.clear_downloads()
+                _refresh()
+
+        b_open = make_btn("Open", 90, fg=c_brass, height=30)
+        b_open.SetBounds(px(8), px(6), px(90), px(30))
+        b_open.Click += _open
+        b_folder = make_btn("Folder", 90, fg=c_cyan, height=30)
+        b_folder.SetBounds(px(104), px(6), px(90), px(30))
+        b_folder.Click += _folder
+        b_clear = make_btn("Clear", 90, fg=c_amber, height=30)
+        b_clear.SetBounds(px(200), px(6), px(90), px(30))
+        b_clear.Click += _clear
+        b_close = make_btn("Close", 90, fg=c_muted, height=30)
+        b_close.SetBounds(px(296), px(6), px(90), px(30))
+        b_close.Click += lambda _s2, _e2: d.Close()
+        bottom.Controls.Add(b_open)
+        bottom.Controls.Add(b_folder)
+        bottom.Controls.Add(b_clear)
+        bottom.Controls.Add(b_close)
+        lb.DoubleClick += _open
+        d.Controls.Add(lb)
+        d.Controls.Add(bottom)
+        d.Shown += lambda _s2, _e2: _refresh()
+        d.ShowDialog(form)
+
+    def open_private_tab(_s: Any = None, _e: Any = None) -> None:
+        add_tab(_home_url(), switch=True, private=True)
+
     # Build Workspace Switcher Buttons with crisp vector icons
     _ws_icon_map = {"perso": "ws_perso", "travail": "ws_travail", "dev": "ws_dev"}
     _ws_short_name = {"perso": " Perso", "travail": " Travail", "dev": " Dev"}
@@ -1841,7 +2445,7 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
 
     # Wire Events
     btn_sidebar.Click += toggle_sidebar
-    btn_new_tab_side.Click += lambda _s, _e: add_tab("https://www.google.com/", switch=True)
+    btn_new_tab_side.Click += lambda _s, _e: add_tab(_home_url(), switch=True)
     btn_autosleep.Click += cycle_autosleep
     btn_star.Click += bookmark_active_tab
     btn_go.Click += lambda _s, _e: navigate_active(url_box.Text)
@@ -1872,6 +2476,30 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         elif e.Control and e.Shift and e.KeyCode == Keys.P:
             e.SuppressKeyPress = True
             open_floating_pip()
+        elif e.Control and e.KeyCode == Keys.P:
+            e.SuppressKeyPress = True
+            _print_active()
+        elif e.Control and e.Shift and e.KeyCode == Keys.N:
+            e.SuppressKeyPress = True
+            open_private_tab()
+        elif e.Control and e.KeyCode == Keys.H:
+            e.SuppressKeyPress = True
+            open_history_dialog()
+        elif e.Control and e.KeyCode == Keys.J:
+            e.SuppressKeyPress = True
+            open_downloads_dialog()
+        elif e.Control and e.KeyCode == Keys.Oemcomma:
+            e.SuppressKeyPress = True
+            open_settings_dialog()
+        elif e.Control and e.KeyCode in (Keys.Oemplus, Keys.Add):
+            e.SuppressKeyPress = True
+            _zoom_active(+0.1)
+        elif e.Control and e.KeyCode in (Keys.OemMinus, Keys.Subtract):
+            e.SuppressKeyPress = True
+            _zoom_active(-0.1)
+        elif e.Control and e.KeyCode in (Keys.D0, Keys.NumPad0):
+            e.SuppressKeyPress = True
+            _zoom_active(0.0)
         elif e.Control and e.KeyCode == Keys.K:
             e.SuppressKeyPress = True
             open_command_palette()
@@ -1883,7 +2511,7 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
             toggle_split_view()
         elif e.Control and e.KeyCode == Keys.T:
             e.SuppressKeyPress = True
-            add_tab("https://www.google.com/", switch=True)
+            add_tab(_home_url(), switch=True)
         elif e.Control and e.KeyCode == Keys.W:
             e.SuppressKeyPress = True
             close_tab(_cur_idx())
@@ -1930,7 +2558,7 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
             for wid, tlist in workspace_tabs.items():
                 if tlist:
                     ws_sess = os.path.join(workspace_profile_dir(profile_dir, wid), "session_tabs.json")
-                    save_session_tabs(ws_sess, [t["url"] for t in tlist], workspace_active[wid], local_prefix=local_server_url.rstrip("/"))
+                    save_session_tabs(ws_sess, [t["url"] for t in tlist if not t.get("private")], workspace_active[wid], local_prefix=local_server_url.rstrip("/"))
             save_host_prefs(profile_dir, host_prefs)
         except Exception:
             pass
@@ -1946,7 +2574,7 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
             for u in saved[:8]:
                 add_tab(u, switch=False, ws_id=ws_id)
         else:
-            add_tab("https://www.google.com/", switch=False, ws_id=ws_id)
+            add_tab(_home_url(), switch=False, ws_id=ws_id)
         refresh_workspace_bookmarks()
         refresh_sidebar_tabs()
 
