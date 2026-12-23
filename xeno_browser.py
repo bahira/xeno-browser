@@ -2467,7 +2467,7 @@ class _DesktopBridge:
             return _open_persistent_live_window(url)
 
 
-def _run_desktop_window(url: str, profile_name: str = "default") -> bool:
+def _run_desktop_window(url: str, profile_name: str = "default", open_url: str = "") -> bool:
     """
     Launch XENO-Browser directly in a standalone unified native dark desktop window.
     Tier 1 (Windows): Unified Multi-Tab Win32 + Shared CoreWebView2Environment host (xeno_native_host.py)
@@ -2480,7 +2480,7 @@ def _run_desktop_window(url: str, profile_name: str = "default") -> bool:
         try:
             from xeno_native_host import run_unified_win32_host
 
-            if run_unified_win32_host(url, profile_dir=profile, profile_name=profile_name):
+            if run_unified_win32_host(url, profile_dir=profile, profile_name=profile_name, open_url=open_url):
                 return True
         except Exception as exc:
             print(f"[xeno-browser v6.0] Unified Win32 host fallback ({exc})", flush=True)
@@ -2532,6 +2532,12 @@ def _run_desktop_window(url: str, profile_name: str = "default") -> bool:
 
 def main() -> int:
     is_frozen = bool(getattr(sys, "frozen", False))
+    if sys.stdout is None or sys.stderr is None:
+        # PyInstaller --windowed builds have no console streams; argparse would crash
+        # with AttributeError on any usage error instead of reporting it.
+        _null_stream = open(os.devnull, "w", encoding="utf-8")
+        sys.stdout = sys.stdout or _null_stream
+        sys.stderr = sys.stderr or _null_stream
     ap = argparse.ArgumentParser(description="XENO-Browser v2 (XL + XVM + Media Theater)")
     ap.add_argument("--host", default=DEFAULT_HOST)
     ap.add_argument("--port", type=int, default=None, help="Bind port (default: 0 in desktop mode, 8780 in server mode)")
@@ -2546,9 +2552,16 @@ def main() -> int:
     ap.add_argument("--portable", action="store_true", help="Store profile + vault next to the executable (XENO-Portable/)")
     ap.add_argument("--install-shortcut", action="store_true", help="Create a native Windows Desktop shortcut with XENO icon and exit")
     ap.add_argument("--update", action="store_true", help="Check GitHub Releases, verify SHA-256, and self-update executable")
+    ap.add_argument("target", nargs="?", default=None, help="URL or file to open (passed by Windows when XENO is the default handler)")
     args = ap.parse_args()
     global _PORTABLE_MODE
     _PORTABLE_MODE = bool(args.portable)
+
+    open_url = ""
+    if args.target:
+        open_url = args.target
+        if not open_url.lower().startswith(("http://", "https://", "file://")):
+            open_url = ("file:///" + os.path.abspath(open_url).replace("\\", "/")) if os.path.exists(open_url) else normalize_input_url(open_url)
 
     if args.update:
         res = apply_self_update(current_version=CURRENT_VERSION, relaunch=False)
@@ -2579,7 +2592,7 @@ def main() -> int:
         srv_thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.25}, daemon=True)
         srv_thread.start()
         try:
-            launched = _run_desktop_window(url, profile_name=prof)
+            launched = _run_desktop_window(url, profile_name=prof, open_url=open_url)
             if not launched:
                 webbrowser.open(url)
                 srv_thread.join()

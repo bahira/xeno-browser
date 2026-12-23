@@ -150,6 +150,7 @@ def load_host_prefs(base_profile_dir: str) -> Dict[str, Any]:
         "sidebar_visible": True,
         "active_workspace": "perso",
         "zoom_by_site": {},
+        "window_bounds": {},
     }
     if not os.path.isfile(path):
         return dict(defaults)
@@ -173,6 +174,19 @@ def load_host_prefs(base_profile_dir: str) -> Dict[str, Any]:
                 if isinstance(k, str) and k and 0.25 <= z <= 5.0:
                     clean_zoom[k] = round(z, 2)
             out["zoom_by_site"] = clean_zoom
+        if isinstance(data.get("window_bounds"), dict):
+            wb = data["window_bounds"]
+            clean_wb = {}
+            for k in ("width", "height"):
+                try:
+                    v = int(wb.get(k) or 0)
+                except (TypeError, ValueError):
+                    v = 0
+                if v > 0:
+                    clean_wb[k] = v
+            if wb.get("maximized") is True:
+                clean_wb["maximized"] = True
+            out["window_bounds"] = clean_wb
         return out
     except Exception:
         return dict(defaults)
@@ -345,6 +359,7 @@ PALETTE_COMMANDS: List[Dict[str, str]] = [
     {"kind": "cmd", "id": "open_history", "label": "🕘 History (Ctrl+H)", "keywords": "history visited"},
     {"kind": "cmd", "id": "open_downloads", "label": "⬇ Downloads (Ctrl+J)", "keywords": "downloads files"},
     {"kind": "cmd", "id": "private_tab", "label": "🕶 New Private Tab (Ctrl+Shift+N)", "keywords": "private incognito inprivate"},
+    {"kind": "cmd", "id": "reopen_tab", "label": "↩ Reopen Closed Tab (Ctrl+Shift+T)", "keywords": "reopen undo close tab"},
     {"kind": "cmd", "id": "check_updates", "label": "⬆ Check for Updates", "keywords": "update upgrade release version"},
     {"kind": "cmd", "id": "toggle_fullscreen", "label": "⛶ Toggle Fullscreen (F11)", "keywords": "fullscreen f11 immersive"},
 ]
@@ -412,19 +427,31 @@ def save_session_tabs(path: str, urls: List[str], active_idx: int, local_prefix:
         json.dump({"urls": cleaned[:24], "active": max(0, active_idx)}, fh, indent=2)
 
 
-def load_session_tabs(path: str) -> List[str]:
+def load_session_state(path: str) -> Tuple[List[str], int]:
     if not os.path.isfile(path):
-        return []
+        return [], 0
     try:
         with open(path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
-        urls = [str(u) for u in (data.get("urls") or []) if isinstance(u, str) and u.startswith(("http://", "https://"))]
-        return urls[:24]
+        urls = [str(u) for u in (data.get("urls") or []) if isinstance(u, str) and u.startswith(("http://", "https://"))][:24]
+        try:
+            active = int(data.get("active") or 0)
+        except (TypeError, ValueError):
+            active = 0
+        if urls:
+            active = max(0, min(len(urls) - 1, active))
+        else:
+            active = 0
+        return urls, active
     except Exception:
-        return []
+        return [], 0
 
 
-def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name: str = "default") -> bool:
+def load_session_tabs(path: str) -> List[str]:
+    return load_session_state(path)[0]
+
+
+def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name: str = "default", open_url: str = "") -> bool:
     """Launch the unified multi-workspace native Win32 + WebView2 host on a dedicated .NET STA thread."""
     if sys.platform != "win32":
         return False
@@ -453,7 +480,7 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
 
     def _sta_entry() -> None:
         try:
-            result[0] = _run_unified_win32_host_sta(local_server_url, profile_dir, profile_name)
+            result[0] = _run_unified_win32_host_sta(local_server_url, profile_dir, profile_name, open_url)
         except Exception as exc:
             print(f"[xeno-host v6.3] STA host crashed: {exc}", flush=True)
 
@@ -465,7 +492,7 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
     return result[0]
 
 
-def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile_name: str = "default") -> bool:
+def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile_name: str = "default", open_url: str = "") -> bool:
     """Runs inside a dedicated .NET STA thread."""
     try:
         import System  # type: ignore
@@ -569,6 +596,15 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
     form.Text = f"XENO-Browser v6.7 — PDF/GSUB Shields · H.264 CNN · Full Context Menus · HiDPI · C99 Shield · Arc Workspaces [{profile_name}]"
     form.Size = Size(px(1440), px(900))
     form.MinimumSize = Size(px(900), px(580))
+    try:
+        _wb = host_prefs.get("window_bounds") or {}
+        _ww, _wh = int(_wb.get("width") or 0), int(_wb.get("height") or 0)
+        if _ww >= px(900) and _wh >= px(580):
+            form.Size = Size(_ww, _wh)
+        if _wb.get("maximized"):
+            form.WindowState = FormWindowState.Maximized
+    except Exception:
+        pass
     form.BackColor = c_bg
     form.ForeColor = c_text
     form.KeyPreview = True
@@ -845,6 +881,7 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
     split_wv_holder: Dict[str, Any] = {"wv": None, "ws": None}
     pip_forms: List[Any] = []
     ws_buttons: Dict[str, Any] = {}
+    closed_tabs: List[Dict[str, Any]] = []
 
     def _cur_tabs() -> List[Dict[str, Any]]:
         return workspace_tabs[current_ws[0]]
@@ -1408,10 +1445,11 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
                                     and u_now.startswith(("http://", "https://"))
                                     and not u_now.startswith(local_server_url.rstrip("/"))
                                 ):
-                                    try:
-                                        daily.record_visit(u_now, str(core.DocumentTitle or tab["title"] or ""))
-                                    except Exception:
-                                        pass
+                                    hist_title = str(core.DocumentTitle or tab["title"] or "")
+                                    threading.Thread(
+                                        target=lambda u=u_now, t=hist_title: daily.record_visit(u, t),
+                                        daemon=True,
+                                    ).start()
                                 # Silent background XPv4 semantic auto-indexing for Ctrl+K!
                                 now_t = time.time()
                                 if (
@@ -1701,6 +1739,8 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         if len(tlist) <= 1:
             return
         t = tlist.pop(idx)
+        closed_tabs.append({"url": str(t.get("url") or ""), "ws_id": current_ws[0], "private": bool(t.get("private"))})
+        del closed_tabs[:-25]
         try:
             if t["wv"] is not None:
                 primary_host.Controls.Remove(t["wv"])
@@ -1710,6 +1750,18 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         if _cur_idx() >= len(tlist):
             _set_cur_idx(len(tlist) - 1)
         switch_tab(_cur_idx())
+
+    def reopen_closed_tab() -> None:
+        while closed_tabs:
+            rec = closed_tabs.pop()
+            u = str(rec.get("url") or "")
+            if not u:
+                continue
+            ws = str(rec.get("ws_id") or current_ws[0])
+            if ws != current_ws[0]:
+                switch_workspace(ws)
+            add_tab(u, switch=True, private=bool(rec.get("private")))
+            return
 
     def add_tab(url: str, switch: bool = True, ws_id: Optional[str] = None, private: bool = False) -> None:
         target_ws = ws_id or current_ws[0]
@@ -1735,6 +1787,17 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
                 refresh_sidebar_tabs()
         _init_tab_webview(tab, url, target_ws)
 
+    def add_sleeping_tab(url: str, ws_id: str) -> None:
+        workspace_tabs[ws_id].append({
+            "wv": None,
+            "url": url,
+            "title": urllib.parse.urlparse(url).hostname or "XENO",
+            "sleeping": True,
+            "pinned": False,
+            "private": False,
+            "last_active_ts": time.time(),
+        })
+
     def switch_workspace(ws_id: str) -> None:
         ws_id = sanitize_workspace_id(ws_id)
         if ws_id not in workspace_tabs:
@@ -1745,10 +1808,12 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
 
         if not workspace_tabs[ws_id]:
             ws_session = os.path.join(workspace_profile_dir(profile_dir, ws_id), "session_tabs.json")
-            saved = load_session_tabs(ws_session)
+            saved, saved_active = load_session_state(ws_session)
             if saved:
-                for i, u in enumerate(saved[:8]):
-                    add_tab(u, switch=(i == 0), ws_id=ws_id)
+                for u in saved[:8]:
+                    add_sleeping_tab(u, ws_id)
+                workspace_active[ws_id] = max(0, min(len(workspace_tabs[ws_id]) - 1, saved_active))
+                switch_tab(workspace_active[ws_id])
             else:
                 bms = load_workspace_bookmarks(profile_dir, ws_id)
                 first_url = bms[0]["url"] if bms else _home_url()
@@ -2119,6 +2184,8 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
                     open_downloads_dialog()
                 elif cid == "private_tab":
                     open_private_tab()
+                elif cid == "reopen_tab":
+                    reopen_closed_tab()
                 elif cid == "check_updates":
                     _check_updates_interactive()
                 elif cid == "toggle_fullscreen":
@@ -2482,6 +2549,9 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         elif e.Control and e.Shift and e.KeyCode == Keys.N:
             e.SuppressKeyPress = True
             open_private_tab()
+        elif e.Control and e.Shift and e.KeyCode == Keys.T:
+            e.SuppressKeyPress = True
+            reopen_closed_tab()
         elif e.Control and e.KeyCode == Keys.H:
             e.SuppressKeyPress = True
             open_history_dialog()
@@ -2559,6 +2629,15 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
                 if tlist:
                     ws_sess = os.path.join(workspace_profile_dir(profile_dir, wid), "session_tabs.json")
                     save_session_tabs(ws_sess, [t["url"] for t in tlist if not t.get("private")], workspace_active[wid], local_prefix=local_server_url.rstrip("/"))
+            try:
+                rb = form.RestoreBounds if form.WindowState == FormWindowState.Maximized else form.Bounds
+                host_prefs["window_bounds"] = {
+                    "width": int(rb.Width),
+                    "height": int(rb.Height),
+                    "maximized": form.WindowState == FormWindowState.Maximized,
+                }
+            except Exception:
+                pass
             save_host_prefs(profile_dir, host_prefs)
         except Exception:
             pass
@@ -2567,14 +2646,17 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         _apply_dwm_dark_to_hwnd(int(form.Handle.ToInt64()))
         _resize_url_box()
         ws_id = current_ws[0]
-        add_tab(local_server_url, switch=True, ws_id=ws_id)
         ws_sess = os.path.join(workspace_profile_dir(profile_dir, ws_id), "session_tabs.json")
-        saved = load_session_tabs(ws_sess)
+        saved, saved_active = load_session_state(ws_sess)
         if saved:
             for u in saved[:8]:
-                add_tab(u, switch=False, ws_id=ws_id)
+                add_sleeping_tab(u, ws_id)
+            workspace_active[ws_id] = max(0, min(len(workspace_tabs[ws_id]) - 1, saved_active))
+            switch_tab(workspace_active[ws_id])
         else:
-            add_tab(_home_url(), switch=False, ws_id=ws_id)
+            add_tab(_home_url(), switch=True, ws_id=ws_id)
+        if open_url:
+            add_tab(open_url, switch=True, ws_id=ws_id)
         refresh_workspace_bookmarks()
         refresh_sidebar_tabs()
 

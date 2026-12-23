@@ -214,3 +214,15 @@ def test_prefs_bookmarks_and_always_live_persistence(tmp_path):
     s2 = PrefsStore(p)
     assert any(b["url"] == "https://arxiv.org/abs/2501.00001" for b in s2.get()["bookmarks"])
     assert s2.is_always_live("https://github.com/bahira/xeno") is True
+
+def test_main_argparse_error_without_console_streams(monkeypatch):
+    # PyInstaller --windowed: stdout/stderr are None; a bad CLI argument must exit
+    # cleanly with SystemExit instead of crashing on AttributeError('NoneType' . write).
+    import pytest
+    import xeno_browser
+
+    monkeypatch.setattr(sys, "argv", ["xeno_browser.py", "--not-a-real-flag"])
+    monkeypatch.setattr(sys, "stdout", None)
+    monkeypatch.setattr(sys, "stderr", None)
+    with pytest.raises(SystemExit):
+        xeno_browser.main()
