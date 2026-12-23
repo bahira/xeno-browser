@@ -7,44 +7,48 @@
  * semantic parsing.
  *
  * Build:
- *   Windows: gcc -O3 -Wall -Wextra -Werror -shared kernels/xl_html_shield.c -o kernels/xl_html_shield.dll
- *   Linux:   cc  -O3 -Wall -Wextra -Werror -shared -fPIC kernels/xl_html_shield.c -o kernels/libxl_html_shield.so
- *   macOS:   cc  -O3 -Wall -Wextra -Werror -shared -fPIC kernels/xl_html_shield.c -o kernels/libxl_html_shield.dylib
+ *   Linux:   cc  -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xl_html_shield.c -o kernels/libxl_html_shield.so
+ *   macOS:   cc  -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xl_html_shield.c -o kernels/libxl_html_shield.dylib
+ *   Windows: gcc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared kernels/xl_html_shield.c -o kernels/xl_html_shield.dll
  * ========================================================================= */
 
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
-#ifdef _WIN32
-#define XL_SHIELD_API __declspec(dllexport)
-#else
-#define XL_SHIELD_API __attribute__((visibility("default")))
-#endif
+#include "xeno_kernels.h"
+
+#define XL_SKIP_STACK_CAP 64
+#define XL_NUM_SKIP_TAGS  10
 
 static inline uint8_t xl_lower(uint8_t c) {
     return (c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32u) : c;
 }
 
 static inline int xl_is_tag_delim(uint8_t c) {
-    return (c == '>' || c == '/' || c == ' ' || c == '\t' || c == '\n' || c == '\r');
+    return (c == '>' || c == '/' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f');
 }
 
-/* Match tag name case-insensitively at s[0..len-1]; returns tag ID (1..10) or 0.
+static inline int xl_is_ascii_ws(uint8_t c) {
+    return (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v');
+}
+
+/* Match tag name case-insensitively at s[0..rem-1]; returns tag ID (1..10) or 0.
  * ID 1 = script, 2 = style (raw-text tags: only closed by matching </script> or </style>),
  * ID 3..10 = nestable skip tags. */
 static int xl_match_skip_tag(const uint8_t *s, size_t rem, size_t *tag_len_out) {
-    static const char *const TAGS[10] = {
+    static const char *const TAGS[XL_NUM_SKIP_TAGS] = {
         "script", "style", "noscript", "svg", "template",
         "nav", "header", "footer", "aside", "form"
     };
-    static const size_t LENS[10] = { 6, 5, 8, 3, 8, 3, 6, 6, 5, 4 };
+    static const size_t LENS[XL_NUM_SKIP_TAGS] = { 6u, 5u, 8u, 3u, 8u, 3u, 6u, 6u, 5u, 4u };
 
-    for (int id = 0; id < 10; id++) {
+    for (int id = 0; id < XL_NUM_SKIP_TAGS; id++) {
         size_t tl = LENS[id];
         if (rem > tl && xl_is_tag_delim(s[tl])) {
             int ok = 1;
-            for (size_t k = 0; k < tl; k++) {
+            for (size_t k = 0u; k < tl; k++) {
                 if (xl_lower(s[k]) != (uint8_t)TAGS[id][k]) {
                     ok = 0;
                     break;
@@ -61,12 +65,12 @@ static int xl_match_skip_tag(const uint8_t *s, size_t rem, size_t *tag_len_out) 
 
 /* Advance past '>' of a tag, respecting quotes when not inside raw-text mode. */
 static size_t xl_find_tag_end(const uint8_t *html, size_t n, size_t pos, int *self_closing) {
-    uint8_t quote = 0;
+    uint8_t quote = 0u;
     size_t i = pos;
     while (i < n) {
         uint8_t c = html[i];
-        if (quote) {
-            if (c == quote) quote = 0;
+        if (quote != 0u) {
+            if (c == quote) quote = 0u;
         } else {
             if (c == '"' || c == '\'') {
                 quote = c;
@@ -83,48 +87,65 @@ static size_t xl_find_tag_end(const uint8_t *html, size_t n, size_t pos, int *se
     return n;
 }
 
-XL_SHIELD_API size_t xl_html_shield_strip(
+/* Advance past '>' of a raw-text closing tag without quote tracking. */
+static size_t xl_find_tag_end_raw(const uint8_t *html, size_t n, size_t pos) {
+    if (pos >= n) return n;
+    const uint8_t *gt = (const uint8_t *)memchr(html + pos, '>', n - pos);
+    return gt ? (size_t)(gt - html) + 1u : n;
+}
+
+/* Copy up to chunk bytes into out (memmove-safe for in-place out == html). */
+static size_t xl_emit_bytes(uint8_t *out, size_t o, size_t out_cap, const uint8_t *src, size_t chunk) {
+    if (o >= out_cap) return 0u;
+    size_t avail = out_cap - o;
+    size_t copy_n = (chunk <= avail) ? chunk : avail;
+    if (copy_n > 0u) {
+        memmove(out + o, src, copy_n);
+    }
+    return copy_n;
+}
+
+XENO_KERNEL_API size_t xl_html_shield_strip_bounded(
     const uint8_t *html,
     size_t n,
     uint8_t *out,
+    size_t out_cap,
     int32_t *blocked_out
 ) {
-    if (!html || !out || n == 0) {
+    if (!html || !out || n == 0u || out_cap == 0u) {
         if (blocked_out) *blocked_out = 0;
-        return 0;
+        return 0u;
     }
 
-    size_t i = 0;
-    size_t o = 0;
+    size_t i = 0u;
+    size_t o = 0u;
     int32_t blocked = 0;
-    int skip_stack[64];
+    int skip_stack[XL_SKIP_STACK_CAP];
     int skip_depth = 0;
     int overflow_depth = 0;
+    int overflow_id_counts[XL_NUM_SKIP_TAGS + 1];
+    memset(overflow_id_counts, 0, sizeof(overflow_id_counts));
     int raw_tag_id = 0; /* 1 = inside <script>, 2 = inside <style> */
 
-    while (i < n) {
+    while (i < n && o < out_cap) {
+        size_t rem = n - i;
         if (html[i] != '<') {
+            const uint8_t *next = (const uint8_t *)memchr(html + i, '<', rem);
+            size_t chunk = next ? (size_t)(next - (html + i)) : rem;
             if (skip_depth == 0 && raw_tag_id == 0) {
-                /* Fast copy until next '<' */
-                const uint8_t *next = (const uint8_t *)memchr(html + i, '<', n - i);
-                size_t chunk = next ? (size_t)(next - (html + i)) : (n - i);
-                memcpy(out + o, html + i, chunk);
-                o += chunk;
-                i += chunk;
-            } else {
-                const uint8_t *next = (const uint8_t *)memchr(html + i, '<', n - i);
-                i = next ? (size_t)(next - html) : n;
+                o += xl_emit_bytes(out, o, out_cap, html + i, chunk);
             }
+            i += chunk;
             continue;
         }
 
         /* Inside <script> or <style>: only exit on matching </script> or </style> */
         if (raw_tag_id != 0) {
-            if (i + 2u < n && html[i + 1u] == '/') {
-                size_t tl = 0;
-                int cid = xl_match_skip_tag(html + i + 2u, n - (i + 2u), &tl);
+            if (rem > 2u && html[i + 1u] == '/') {
+                size_t tl = 0u;
+                int cid = xl_match_skip_tag(html + i + 2u, rem - 2u, &tl);
                 if (cid == raw_tag_id) {
-                    i = xl_find_tag_end(html, n, i + 2u + tl, NULL);
+                    i = xl_find_tag_end_raw(html, n, i + 2u + tl);
                     raw_tag_id = 0;
                     continue;
                 }
@@ -134,82 +155,97 @@ XL_SHIELD_API size_t xl_html_shield_strip(
         }
 
         /* HTML comment <!-- ... --> */
-        if (i + 3u < n && html[i + 1u] == '!' && html[i + 2u] == '-' && html[i + 3u] == '-') {
+        if (rem > 3u && html[i + 1u] == '!' && html[i + 2u] == '-' && html[i + 3u] == '-') {
             size_t j = i + 4u;
-            while (j + 2u < n) {
+            int closed = 0;
+            while (n - j > 2u) {
                 if (html[j] == '-' && html[j + 1u] == '-' && html[j + 2u] == '>') {
                     j += 3u;
+                    closed = 1;
                     break;
                 }
                 j++;
             }
-            if (j + 2u >= n && !(j >= 3u && html[j - 1u] == '>')) j = n;
-            blocked++;
+            if (!closed) {
+                j = n;
+            }
+            if (blocked < INT32_MAX) blocked++;
             i = j;
             continue;
         }
 
         /* Closing tag </...> */
-        if (i + 1u < n && html[i + 1u] == '/') {
-            size_t tl = 0;
-            int cid = xl_match_skip_tag(html + i + 2u, n - (i + 2u), &tl);
+        if (rem > 1u && html[i + 1u] == '/') {
+            size_t tl = 0u;
+            int cid = (rem > 2u) ? xl_match_skip_tag(html + i + 2u, rem - 2u, &tl) : 0;
             if (cid != 0) {
-                /* Match closing tag against open skip_stack so e.g. </script> cannot close <nav> */
-                int matched = 0;
-                for (int k = skip_depth - 1; k >= 0; k--) {
-                    if (skip_stack[k] == cid) {
-                        skip_depth = k;
-                        overflow_depth = 0;
-                        matched = 1;
-                        break;
+                if (overflow_depth > 0) {
+                    /* Only decrement overflow for a tag ID actually pushed past stack cap.
+                       Never pop skip_stack or clear overflow_depth while overflow tags remain. */
+                    if (cid >= 1 && cid <= XL_NUM_SKIP_TAGS && overflow_id_counts[cid] > 0) {
+                        overflow_id_counts[cid]--;
+                        overflow_depth--;
+                    }
+                } else {
+                    for (int k = skip_depth - 1; k >= 0; k--) {
+                        if (skip_stack[k] == cid) {
+                            skip_depth = k;
+                            break;
+                        }
                     }
                 }
-                if (!matched && overflow_depth > 0) overflow_depth--;
                 i = xl_find_tag_end(html, n, i + 2u + tl, NULL);
                 continue;
             }
+            size_t end = xl_find_tag_end(html, n, i + 1u, NULL);
             if (skip_depth == 0) {
-                size_t end = xl_find_tag_end(html, n, i + 1u, NULL);
-                memcpy(out + o, html + i, end - i);
-                o += (end - i);
-                i = end;
-            } else {
-                i = xl_find_tag_end(html, n, i + 1u, NULL);
+                o += xl_emit_bytes(out, o, out_cap, html + i, end - i);
             }
+            i = end;
             continue;
         }
 
         /* Opening tag <...> */
-        size_t tl = 0;
-        int oid = xl_match_skip_tag(html + i + 1u, n - (i + 1u), &tl);
+        size_t tl = 0u;
+        int oid = (rem > 1u) ? xl_match_skip_tag(html + i + 1u, rem - 1u, &tl) : 0;
         if (oid != 0) {
             int self_close = 0;
             size_t end = xl_find_tag_end(html, n, i + 1u + tl, &self_close);
-            blocked++;
+            if (blocked < INT32_MAX) blocked++;
             /* HTML5 raw-text elements (<script>, <style>) are never self-closing and
                must always enter raw_tag_id even when nested inside <noscript> etc. */
             if (oid == 1 || oid == 2) {
                 raw_tag_id = oid;
             } else if (!self_close) {
-                if (skip_depth < 64) skip_stack[skip_depth++] = oid;
-                else overflow_depth++;
+                if (skip_depth < XL_SKIP_STACK_CAP) {
+                    skip_stack[skip_depth++] = oid;
+                } else if (overflow_depth < INT_MAX && oid >= 1 && oid <= XL_NUM_SKIP_TAGS) {
+                    overflow_depth++;
+                    overflow_id_counts[oid]++;
+                }
             }
             i = end;
             continue;
         }
 
+        size_t end = xl_find_tag_end(html, n, i + 1u, NULL);
         if (skip_depth == 0) {
-            size_t end = xl_find_tag_end(html, n, i + 1u, NULL);
-            memcpy(out + o, html + i, end - i);
-            o += (end - i);
-            i = end;
-        } else {
-            i = xl_find_tag_end(html, n, i + 1u, NULL);
+            o += xl_emit_bytes(out, o, out_cap, html + i, end - i);
         }
+        i = end;
     }
 
     if (blocked_out) *blocked_out = blocked;
     return o;
+}
+
+XENO_KERNEL_API size_t xl_html_shield_strip(
+    const uint8_t *html,
+    size_t n,
+    uint8_t *out,
+    int32_t *blocked_out
+) {
+    return xl_html_shield_strip_bounded(html, n, out, n, blocked_out);
 }
 
 /* =========================================================================
@@ -220,43 +256,53 @@ static int xl_host_ends_with(const uint8_t *host, size_t hlen, const char *dom, 
     if (hlen < dlen) return 0;
     if (hlen > dlen && host[hlen - dlen - 1u] != '.') return 0;
     const uint8_t *tail = host + (hlen - dlen);
-    for (size_t k = 0; k < dlen; k++) {
+    for (size_t k = 0u; k < dlen; k++) {
         if (xl_lower(tail[k]) != (uint8_t)dom[k]) return 0;
     }
     return 1;
 }
 
 static int xl_contains_ci(const uint8_t *hay, size_t hlen, const char *needle, size_t nlen) {
-    if (nlen == 0 || hlen < nlen) return 0;
-    for (size_t i = 0; i + nlen <= hlen; i++) {
-        size_t k = 0;
+    if (nlen == 0u || hlen < nlen) return 0;
+    size_t limit = hlen - nlen;
+    for (size_t i = 0u; i <= limit; i++) {
+        size_t k = 0u;
         while (k < nlen && xl_lower(hay[i + k]) == (uint8_t)needle[k]) k++;
         if (k == nlen) return 1;
     }
     return 0;
 }
 
-XL_SHIELD_API int xl_url_is_blocked(const uint8_t *url, size_t n) {
-    if (!url || n < 4) return 0;
-    size_t pos = 0;
+XENO_KERNEL_API int xl_url_is_blocked(const uint8_t *url, size_t n) {
+    if (!url) return 0;
+    while (n > 0u && xl_is_ascii_ws(url[0])) {
+        url++;
+        n--;
+    }
+    while (n > 0u && xl_is_ascii_ws(url[n - 1u])) {
+        n--;
+    }
+    if (n < 4u) return 0;
+    size_t pos = 0u;
     /* Support http://, https://, and protocol-relative //host URLs */
-    if (n >= 8 && xl_lower(url[0]) == 'h' && xl_lower(url[1]) == 't' &&
+    if (n >= 8u && xl_lower(url[0]) == 'h' && xl_lower(url[1]) == 't' &&
         xl_lower(url[2]) == 't' && xl_lower(url[3]) == 'p') {
         if (xl_lower(url[4]) == 's' && url[5] == ':' && url[6] == '/' && url[7] == '/') {
-            pos = 8;
+            pos = 8u;
         } else if (url[4] == ':' && url[5] == '/' && url[6] == '/') {
-            pos = 7;
+            pos = 7u;
         } else {
             return 0;
         }
     } else if (url[0] == '/' && url[1] == '/') {
-        pos = 2;
+        pos = 2u;
     } else {
         return 0;
     }
 
     size_t auth_end = pos;
-    while (auth_end < n && url[auth_end] != '/' && url[auth_end] != '?' && url[auth_end] != '#') {
+    while (auth_end < n && url[auth_end] != '/' && url[auth_end] != '\\' &&
+           url[auth_end] != '?' && url[auth_end] != '#') {
         auth_end++;
     }
     /* RFC 3986 userinfo: ignore everything up to the last '@' in authority */
@@ -264,48 +310,63 @@ XL_SHIELD_API int xl_url_is_blocked(const uint8_t *url, size_t n) {
     for (size_t k = pos; k < auth_end; k++) {
         if (url[k] == '@') hstart = k + 1u;
     }
+    /* Handle bracketed IPv6 literal hosts (e.g. [::1]:8080) */
     size_t hend = hstart;
-    while (hend < auth_end && url[hend] != ':') {
-        hend++;
-    }
-    size_t hlen = hend - hstart;
-    if (hlen == 0) return 0;
-    const uint8_t *host = url + hstart;
-
-    /* Fast allowlist: localhost and 127.0.0.1 skip all checks;
-       githubassets.com skips AD_DOMAINS only so /pagead/ path checks still run. */
-    if ((hlen == 9 && xl_host_ends_with(host, hlen, "localhost", 9)) ||
-        (hlen == 9 && xl_host_ends_with(host, hlen, "127.0.0.1", 9))) {
-        return 0;
-    }
-    int skip_ad_domains = xl_host_ends_with(host, hlen, "githubassets.com", 16);
-
-    if (!skip_ad_domains) {
-
-    static const char *const AD_DOMAINS[] = {
-        "doubleclick.net", "googlesyndication.com", "googleadservices.com",
-        "googletagmanager.com", "google-analytics.com", "analytics.google.com",
-        "facebook.net", "ads.twitter.com", "static.ads-twitter.com",
-        "taboola.com", "outbrain.com", "criteo.com", "adnxs.com",
-        "scorecardresearch.com", "quantserve.com", "hotjar.com",
-        "mixpanel.com", "segment.io", "amplitude.com", "newrelic.com",
-        "sentry.io", "amazon-adsystem.com", "pubmatic.com",
-        "rubiconproject.com", "openx.net", "casalemedia.com",
-        "adsrvr.org", "moatads.com", "ads.tiktok.com", "ads.linkedin.com",
-        "adservice.google.com"
-    };
-    const size_t n_doms = sizeof(AD_DOMAINS) / sizeof(AD_DOMAINS[0]);
-    for (size_t d = 0; d < n_doms; d++) {
-        if (xl_host_ends_with(host, hlen, AD_DOMAINS[d], strlen(AD_DOMAINS[d]))) {
-            return 1;
+    if (hstart < auth_end && url[hstart] == '[') {
+        size_t close_b = hstart + 1u;
+        while (close_b < auth_end && url[close_b] != ']') {
+            close_b++;
+        }
+        if (close_b >= auth_end) {
+            return 0;
+        }
+        hend = close_b + 1u;
+    } else {
+        while (hend < auth_end && url[hend] != ':') {
+            hend++;
         }
     }
+    size_t hlen = hend - hstart;
+    const uint8_t *host = url + hstart;
+    /* Strip trailing FQDN dot(s) so doubleclick.net. matches doubleclick.net */
+    while (hlen > 0u && host[hlen - 1u] == '.') {
+        hlen--;
+    }
+    if (hlen == 0u) return 0;
+
+    /* Fast allowlist: localhost, 127.0.0.1, and [::1] skip all checks;
+       githubassets.com skips AD_DOMAINS only so /pagead/ path checks still run. */
+    if ((hlen == 9u && xl_host_ends_with(host, hlen, "localhost", 9u)) ||
+        (hlen == 9u && xl_host_ends_with(host, hlen, "127.0.0.1", 9u)) ||
+        (hlen == 5u && xl_host_ends_with(host, hlen, "[::1]", 5u))) {
+        return 0;
+    }
+    int skip_ad_domains = xl_host_ends_with(host, hlen, "githubassets.com", 16u);
+
+    if (!skip_ad_domains) {
+        static const char *const AD_DOMAINS[] = {
+            "doubleclick.net", "googlesyndication.com", "googleadservices.com",
+            "googletagmanager.com", "google-analytics.com", "analytics.google.com",
+            "facebook.net", "ads.twitter.com", "ads-twitter.com",
+            "taboola.com", "outbrain.com", "criteo.com", "adnxs.com",
+            "scorecardresearch.com", "quantserve.com", "hotjar.com",
+            "mixpanel.com", "segment.io", "amplitude.com", "newrelic.com",
+            "sentry.io", "amazon-adsystem.com", "pubmatic.com",
+            "rubiconproject.com", "openx.net", "casalemedia.com",
+            "adsrvr.org", "moatads.com", "ads.tiktok.com", "ads.linkedin.com",
+            "adservice.google.com"
+        };
+        const size_t n_doms = sizeof(AD_DOMAINS) / sizeof(AD_DOMAINS[0]);
+        for (size_t d = 0u; d < n_doms; d++) {
+            if (xl_host_ends_with(host, hlen, AD_DOMAINS[d], strlen(AD_DOMAINS[d]))) {
+                return 1;
+            }
+        }
     }
 
     /* Check path portion for YouTube/Web ad endpoints */
-    size_t pstart = hend;
-    while (pstart < n && url[pstart] != '/') pstart++;
-    if (pstart < n) {
+    size_t pstart = auth_end;
+    if (pstart < n && (url[pstart] == '/' || url[pstart] == '\\')) {
         size_t pend = pstart;
         while (pend < n && url[pend] != '?' && url[pend] != '#') pend++;
         const uint8_t *path = url + pstart;
@@ -314,7 +375,7 @@ XL_SHIELD_API int xl_url_is_blocked(const uint8_t *url, size_t n) {
             "/pagead/", "/api/stats/ads", "/ptracking", "/adserver", "/doubleclick", "/ads/js/"
         };
         const size_t n_paths = sizeof(AD_PATHS) / sizeof(AD_PATHS[0]);
-        for (size_t p = 0; p < n_paths; p++) {
+        for (size_t p = 0u; p < n_paths; p++) {
             if (xl_contains_ci(path, plen, AD_PATHS[p], strlen(AD_PATHS[p]))) {
                 return 1;
             }

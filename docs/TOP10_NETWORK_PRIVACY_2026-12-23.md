@@ -2,7 +2,21 @@
 
 > Question : « VPN intégré via cloudflared, onion et autres magies noires ? »
 > Verdict court : **oui pour un proxy/Tor par workspace**, **non pour un vrai VPN L3 embarqué** sans driver noyau/admin.
-> Rien n'a été implémenté pour ce document à ce stade ; il définit le périmètre technique.
+> **Statut au 2026-12-23 (après Round 1 & 2)** : la fondation pure-Python et l'intégration UI/WebView2 sont **implémentées** dans [`xeno_network_profile.py`](../xeno_network_profile.py) et [`xeno_native_host.py`](../xeno_native_host.py) (voir §0 ci-dessous). Les binaires/cycles de vie Tor externes restent à livrer.
+
+## 0. État d'implémentation vérifié (Round 1 & 2, 2026-12-23)
+
+| Brique | Statut | Détail vérifié dans le dépôt |
+|---|---|---|
+| **N1 core (`NetworkProfile`)** | ✅ Implémenté | `xeno_network_profile.py` : dataclass + validation stricte + persistance `DailyDriverStore`, constructeur d'arguments Chromium/WebView2 sûr, `--host-resolver-rules="..."` quoté (`xeno_network_profile.py:248`). |
+| **N2 / N5 helpers pure-Python** | ✅ Implémenté | Générateur `torrc`, formatage cookie auth, parseurs bootstrap/circuits, détecteur proxy local Cloudflare WARP, helpers `.onion` / `Onion-Location`, `Referer` trim. |
+| **Intégration WebView2 par workspace** | ✅ Implémenté | `CoreWebView2EnvironmentOptions` appliqué par workspace (`xeno_native_host.py:2322-2324`), filtrage `.onion` sur **onglet principal, Split-View et PiP**, kill-switch fail-closed + erreurs proxifiées. |
+| **UI Paramètres Network Privacy** | ✅ Implémenté | Boutons **`Test Proxy`**, **`Detect WARP`**, et avertissement honnête `HONEST_TOR_WARNING` verbatim (`xeno_native_host.py:4132-4171`). |
+| **Hygiène `FaviconStore`** | ✅ Implémenté | Gardes S2/disque/SSRF, skipping `.onion` et onglets privés/non-persistants (`xeno_native_host.py:1992-2018`). |
+| **Cycle de vie `tor.exe`** | ☐ Non implémenté | Aucun binaire `tor.exe` embarqué, ni démarrage/arrêt géré. |
+| **`ControlPort` live (`NEWNYM`)** | ☐ Non implémenté | Pas encore de client socket actif vers `ControlPort` 9051. |
+| **Listener réponse `Onion-Location`** | ☐ Non implémenté | Parseur présent, mais pas de bandeau live branché sur `WebResourceResponseReceived`. |
+| **Binaires bridges `obfs4` / `Snowflake`** | ☐ Non implémenté | Aucun transport enfichable (`lyrebird` / `snowflake-client`) embarqué. |
 
 ## 1. Démystification : qui fait quoi
 

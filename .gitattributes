@@ -1,0 +1,18 @@
+* text=auto
+.githooks/* text eol=lf
+*.sh text eol=lf
+*.c text eol=lf
+*.h text eol=lf
+*.xl text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.ps1 text eol=crlf
+*.png binary
+*.ico binary
+*.gif binary
+*.wav binary
+*.xaud binary
+*.dll binary
+*.so binary
+*.dylib binary
+*.exe binary

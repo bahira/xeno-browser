@@ -6,15 +6,39 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  preflight:
+    name: Preflight version check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Verify release tag matches xeno_updater.CURRENT_VERSION
+        run: |
+          python - <<'PYEOF'
+          import os
+          import re
+          import sys
+
+          with open("xeno_updater.py", encoding="utf-8") as fh:
+              m = re.search(r'CURRENT_VERSION\s*=\s*"([^"]+)"', fh.read())
+          assert m, "CURRENT_VERSION not found in xeno_updater.py"
+          expected_ver = m.group(1)
+          ref = os.environ.get("GITHUB_REF_NAME", "")
+          if ref.startswith("v") and ref != expected_ver:
+              print(f"Tag mismatch: ref={ref} vs xeno_updater.CURRENT_VERSION={expected_ver}", file=sys.stderr)
+              raise SystemExit(1)
+          print(f"Preflight OK: ref={ref or '(dispatch)'} version={expected_ver}")
+          PYEOF
+
   build-binary:
     name: Build binary (${{ matrix.os }})
+    needs: [preflight]
     runs-on: ${{ matrix.os }}
-    env:
-      WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
-      WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
     strategy:
       fail-fast: false
       matrix:
@@ -29,88 +53,166 @@ jobs:
             artifact: xeno-browser-macos-arm64
             is_win: false
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Compile native C99 XL, HTML-Shield & XENO-Media runtimes (Linux/macOS)
         if: ${{ !matrix.is_win }}
         run: |
           if [ "$(uname)" = "Darwin" ]; then
-            cc -O3 -Wall -Wextra -Werror -shared -fPIC kernels/xl_browser_runtime.c -o kernels/libxl_browser.dylib
-            cc -O3 -Wall -Wextra -Werror -shared -fPIC kernels/xl_html_shield.c -o kernels/libxl_html_shield.dylib
-            cc -O3 -Wall -Wextra -Werror -shared -fPIC kernels/xeno_media_codec.c -o kernels/libxeno_media.dylib
+            cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xl_browser_runtime.c -o kernels/libxl_browser.dylib
+            cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xl_html_shield.c -o kernels/libxl_html_shield.dylib
+            cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xeno_media_codec.c -o kernels/libxeno_media.dylib
           else
-            cc -O3 -Wall -Wextra -Werror -shared -fPIC kernels/xl_browser_runtime.c -o kernels/libxl_browser.so
-            cc -O3 -Wall -Wextra -Werror -shared -fPIC kernels/xl_html_shield.c -o kernels/libxl_html_shield.so
-            cc -O3 -Wall -Wextra -Werror -shared -fPIC kernels/xeno_media_codec.c -o kernels/libxeno_media.so
+            cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xl_browser_runtime.c -o kernels/libxl_browser.so
+            cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xl_html_shield.c -o kernels/libxl_html_shield.so
+            cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xeno_media_codec.c -o kernels/libxeno_media.so
           fi
       - name: Compile native C99 XL, HTML-Shield & XENO-Media runtimes (Windows)
         if: ${{ matrix.is_win }}
         shell: pwsh
         run: |
-          gcc -O3 -Wall -Wextra -Werror -shared kernels/xl_browser_runtime.c -o kernels/xl_browser.dll
-          gcc -O3 -Wall -Wextra -Werror -shared kernels/xl_html_shield.c -o kernels/xl_html_shield.dll
-          gcc -O3 -Wall -Wextra -Werror -shared kernels/xeno_media_codec.c -o kernels/xeno_media.dll
+          gcc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared kernels/xl_browser_runtime.c -o kernels/xl_browser.dll
+          gcc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared kernels/xl_html_shield.c -o kernels/xl_html_shield.dll
+          gcc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared kernels/xeno_media_codec.c -o kernels/xeno_media.dll
       - name: Build standalone single-file binary via PyInstaller
         shell: bash
         run: |
-          python -m pip install -q pyinstaller pywebview
-          WINDOW_FLAG=""
-          ICON_FLAG=""
-          if [ "${{ matrix.is_win }}" = "true" ]; then
-            SEP=";"
-            XL_DATA="kernels/xl_browser.dll${SEP}kernels"
-            XS_DATA="kernels/xl_html_shield.dll${SEP}kernels"
-            XM_DATA="kernels/xeno_media.dll${SEP}kernels"
-            WINDOW_FLAG="--windowed"
-            ICON_FLAG="--icon assets/xeno_browser.ico"
-          elif [ "$(uname)" = "Darwin" ]; then
-            SEP=":"
-            XL_DATA="kernels/libxl_browser.dylib${SEP}kernels"
-            XS_DATA="kernels/libxl_html_shield.dylib${SEP}kernels"
-            XM_DATA="kernels/libxeno_media.dylib${SEP}kernels"
-            WINDOW_FLAG="--windowed"
-          else
-            SEP=":"
-            XL_DATA="kernels/libxl_browser.so${SEP}kernels"
-            XS_DATA="kernels/libxl_html_shield.so${SEP}kernels"
-            XM_DATA="kernels/libxeno_media.so${SEP}kernels"
-          fi
-          python -m PyInstaller --onefile --clean ${WINDOW_FLAG} ${ICON_FLAG} --name "${{ matrix.artifact }}" \
-            --add-data "assets/xeno_icons_sheet.png${SEP}assets" \
-            --add-data "assets/xeno_browser.ico${SEP}assets" \
-            --add-data "assets/xeno_browser_icon.png${SEP}assets" \
-            --add-data "assets/xeno_jingle.xaud${SEP}assets" \
-            --add-data "assets/xeno_jingle.wav${SEP}assets" \
-            --add-data "modules${SEP}modules" \
-            --add-data "${XL_DATA}" \
-            --add-data "${XS_DATA}" \
-            --add-data "${XM_DATA}" \
-            --exclude-module numpy --exclude-module PIL --exclude-module tkinter --exclude-module pytest \
-            --exclude-module PyQt5 --exclude-module PyQt6 --exclude-module PySide6 \
-            xeno_browser.py
-          # On Windows PyInstaller appends .exe if not already present; normalize path
+          python -m pip install -q pyinstaller pywebview pillow pypdf
+          XENO_BINARY_NAME="${{ matrix.artifact }}" python -m PyInstaller --clean --noconfirm xeno-browser.spec
           if [ -f "dist/${{ matrix.artifact }}.exe" ]; then
             mv "dist/${{ matrix.artifact }}.exe" "dist/${{ matrix.artifact }}"
           fi
+          test -f "dist/${{ matrix.artifact }}"
           ls -lh dist/
+      - name: Smoke test built binary (/api/health & security checks)
+        shell: bash
+        run: |
+          python - <<'PYEOF'
+          import json
+          import os
+          import re
+          import socket
+          import subprocess
+          import sys
+          import tempfile
+          import time
+          import urllib.error
+          import urllib.request
+
+          artifact = os.path.abspath(os.path.join("dist", "${{ matrix.artifact }}"))
+          with open("xeno_updater.py", encoding="utf-8") as fh:
+              m = re.search(r'CURRENT_VERSION\s*=\s*"([^"]+)"', fh.read())
+          assert m, "CURRENT_VERSION not found in xeno_updater.py"
+          expected_ver = m.group(1)
+
+          with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+              sock.bind(("127.0.0.1", 0))
+              port = sock.getsockname()[1]
+          base = f"http://127.0.0.1:{port}"
+
+          with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as out_fh, \
+               tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as err_fh:
+              proc = subprocess.Popen(
+                  [artifact, "--server", "--port", str(port)],
+                  stdout=out_fh,
+                  stderr=err_fh,
+                  text=True,
+              )
+
+              def _dump_logs() -> str:
+                  out_fh.seek(0)
+                  err_fh.seek(0)
+                  return f"STDOUT:\n{out_fh.read()}\nSTDERR:\n{err_fh.read()}"
+
+              try:
+                  data = None
+                  last_err = None
+                  for _ in range(40):
+                      if proc.poll() is not None:
+                          raise RuntimeError(f"Binary exited early ({proc.returncode}):\n{_dump_logs()}")
+                      try:
+                          with urllib.request.urlopen(f"{base}/api/health", timeout=2) as resp:
+                              data = json.loads(resp.read().decode("utf-8"))
+                          break
+                      except Exception as exc:
+                          last_err = exc
+                          time.sleep(0.5)
+                  if data is None:
+                      raise RuntimeError(f"Health endpoint unreachable: {last_err}\n{_dump_logs()}")
+                  print("Health check:", json.dumps(data))
+                  assert data.get("status") == "ok", data
+                  assert data.get("version") == expected_ver, (data.get("version"), expected_ver)
+                  assert int(data.get("modules_loaded", 0)) >= 3, data
+                  assert data.get("xl_browser") == "xl-c99", data
+                  assert data.get("xeno_media") == "xeno-tans11-5lane", data
+                  assert data.get("xl_html_shield") == "xl-shield-c99", data
+                  assert data.get("url_shield") == "xl-url-shield-c99", data
+
+                  # Security check: GET /api/update-apply must return 405 Method Not Allowed
+                  try:
+                      with urllib.request.urlopen(f"{base}/api/update-apply", timeout=2) as resp:
+                          raise AssertionError(f"Expected 405 for GET /api/update-apply, got {resp.status}")
+                  except urllib.error.HTTPError as exc:
+                      assert exc.code == 405, f"Expected 405 for GET /api/update-apply, got {exc.code}"
+
+                  # Security check: POST /api/navigate without token must return 403 Forbidden
+                  req = urllib.request.Request(
+                      f"{base}/api/navigate",
+                      data=b'{"url":"https://example.com"}',
+                      headers={"Content-Type": "application/json"},
+                      method="POST",
+                  )
+                  try:
+                      with urllib.request.urlopen(req, timeout=2) as resp:
+                          raise AssertionError(f"Expected 403 for unauthenticated POST /api/navigate, got {resp.status}")
+                  except urllib.error.HTTPError as exc:
+                      assert exc.code == 403, f"Expected 403 for unauthenticated POST /api/navigate, got {exc.code}"
+                  print("Smoke security checks passed: GET /api/update-apply -> 405, POST /api/navigate -> 403")
+              finally:
+                  if proc.poll() is None:
+                      if sys.platform == "win32":
+                          subprocess.run(
+                              ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                              check=False,
+                              stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL,
+                          )
+                          try:
+                              proc.wait(timeout=5)
+                          except subprocess.TimeoutExpired:
+                              pass
+                      else:
+                          proc.terminate()
+                          try:
+                              proc.wait(timeout=5)
+                          except subprocess.TimeoutExpired:
+                              proc.kill()
+                              proc.wait(timeout=5)
+          PYEOF
       - name: Sign Windows binary (Authenticode)
         if: ${{ matrix.is_win && env.WINDOWS_CERT_PFX_BASE64 != '' }}
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         shell: pwsh
         run: |
           $pfx = Join-Path $env:RUNNER_TEMP 'xeno.pfx'
-          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
-          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -First 1 -ExpandProperty FullName
-          if (-not $signtool) { throw 'signtool.exe not found' }
-          & $signtool sign /f $pfx /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "dist/${{ matrix.artifact }}"
-          if ($LASTEXITCODE -ne 0) { throw "signtool failed: $LASTEXITCODE" }
-          Remove-Item $pfx -Force
+          try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+            $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -First 1 -ExpandProperty FullName
+            if (-not $signtool) { throw 'signtool.exe not found' }
+            & $signtool sign /f $pfx /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "dist/${{ matrix.artifact }}"
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed: $LASTEXITCODE" }
+          } finally {
+            if (Test-Path $pfx) { Remove-Item $pfx -Force }
+          }
           $sig = Get-AuthenticodeSignature "dist/${{ matrix.artifact }}"
           if ($sig.Status -ne 'Valid') { throw "Signature not valid: $($sig.Status)" }
           Write-Host "Signed: $($sig.SignerCertificate.Subject)"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
           path: dist/${{ matrix.artifact }}
@@ -118,23 +220,38 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs: [build-binary]
-    if: always() && (needs.build-binary.result == 'success' || needs.build-binary.result == 'failure')
+    if: needs.build-binary.result == 'success'
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true
-      - name: Generate SHA-256 checksums
+      - name: Verify expected artifacts & generate SHA-256 checksums
         run: |
           cd release-assets
+          for f in xeno-browser-windows-x64.exe xeno-browser-linux-x64 xeno-browser-macos-arm64; do
+            test -s "$f" || { echo "Missing required artifact: $f" >&2; exit 1; }
+          done
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Upload binaries to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          CURRENT_VER="$(python3 -c 'import re; s=open("xeno_updater.py",encoding="utf-8").read(); m=re.search(r"CURRENT_VERSION\s*=\s*\"([^\"]+)\"", s); assert m; print(m.group(1))')"
           TAG="${GITHUB_REF_NAME}"
-          if [[ "$TAG" != v* ]]; then TAG="v3.0.1"; fi
-          gh release view "$TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1 || gh release create "$TAG" -R "${GITHUB_REPOSITORY}" --title "XENO-Browser $TAG (Standalone XL + XVM mmap + XENO-MEDIA Binaries)" --notes "Standalone single-file binaries embedding the compiled C99 XL runtime, XL HTML/Ad-Shield scanner, XENO-MEDIA tANS-11 lossless codec, XVM 2 MiB + mmap persistent vault, Native WebView2 desktop window, and 5s Tenor Choir Jingle."
+          if [[ "$TAG" == v* ]]; then
+            if [[ "$TAG" != "$CURRENT_VER" ]]; then
+              echo "Tag mismatch: ref=$TAG vs xeno_updater.CURRENT_VERSION=$CURRENT_VER" >&2
+              exit 1
+            fi
+          else
+            TAG="$CURRENT_VER"
+          fi
+          NOTES="Standalone single-file binaries for XENO-Browser ${TAG} embedding the C99 XL runtime, XL HTML/URL Ad-Shield, XENO-MEDIA tANS-11 lossless codec, XVM 2 MiB + mmap persistent vault, native desktop WebView host, built-in modules, and SHA256SUMS.txt."
+          gh release view "$TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1 || gh release create "$TAG" -R "${GITHUB_REPOSITORY}" --title "XENO-Browser ${TAG}" --notes "$NOTES"
           gh release upload "$TAG" release-assets/* -R "${GITHUB_REPOSITORY}" --clobber

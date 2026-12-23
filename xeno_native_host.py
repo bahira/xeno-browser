@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 r"""
-XENO-Browser v6.3 — Unified Native Win32 / WebView2 Power-User Host.
+XENO-Browser v6.7+ — Unified Native Win32 / WebView2 Power-User Host.
 
 Features:
   - ONE single native dark Obsidian Windows window (DWM Immersive Dark Titlebar #06070a)
@@ -22,11 +22,23 @@ import json
 import os
 import re
 import sys
+import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
+
+try:
+    from xeno_daily_driver import normalize_origin as _dd_normalize_origin
+except Exception:
+    _dd_normalize_origin = None  # type: ignore
+
+try:
+    from xeno_updater import CURRENT_VERSION as XENO_CURRENT_VERSION
+except Exception:
+    XENO_CURRENT_VERSION = "v6.7.0"
 
 
 AUTO_SLEEP_CHOICES: Tuple[int, ...] = (5, 10, 15, 30, 0)  # 0 = Off
@@ -101,13 +113,17 @@ def _apply_dwm_dark_to_hwnd(hwnd: int) -> None:
         return
     try:
         dwmapi = ctypes.windll.dwmapi
+        fn = dwmapi.DwmSetWindowAttribute
+        fn.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+        fn.restype = ctypes.c_long
+        h = ctypes.c_void_p(int(hwnd))
         dark = ctypes.c_int(1)
         caption_bgr = ctypes.c_int(0x000A0706)  # #06070a
         text_bgr = ctypes.c_int(0x00E6EFF3)     # #f3efe6
-        dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark), ctypes.sizeof(dark))
-        dwmapi.DwmSetWindowAttribute(hwnd, 19, ctypes.byref(dark), ctypes.sizeof(dark))
-        dwmapi.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(caption_bgr), ctypes.sizeof(caption_bgr))
-        dwmapi.DwmSetWindowAttribute(hwnd, 36, ctypes.byref(text_bgr), ctypes.sizeof(text_bgr))
+        fn(h, 20, ctypes.byref(dark), ctypes.sizeof(dark))
+        fn(h, 19, ctypes.byref(dark), ctypes.sizeof(dark))
+        fn(h, 35, ctypes.byref(caption_bgr), ctypes.sizeof(caption_bgr))
+        fn(h, 36, ctypes.byref(text_bgr), ctypes.sizeof(text_bgr))
     except Exception:
         pass
 
@@ -143,6 +159,491 @@ def get_workspace_def(workspace_id: str) -> Dict[str, Any]:
     return WORKSPACE_DEFS[0]
 
 
+def _atomic_write_json(path: str, payload: Any, indent: int = 2) -> None:
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=parent or None)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=indent)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _normalize_origin_url(url: str) -> str:
+    if _dd_normalize_origin is not None:
+        return str(_dd_normalize_origin(url) or "")
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    if "://" not in raw:
+        raw = "https://" + raw
+    try:
+        parts = urllib.parse.urlsplit(raw)
+        host = (parts.hostname or "").lower()
+        port = parts.port
+    except ValueError:
+        return ""
+    if not host:
+        return ""
+    scheme = (parts.scheme or "https").lower()
+    if (scheme == "https" and port == 443) or (scheme == "http" and port == 80):
+        port = None
+    netloc = host if port is None else f"{host}:{port}"
+    return f"{scheme}://{netloc}"
+
+
+def compute_nav_layout(
+    client_width: int,
+    pad_left: int,
+    pad_right: int,
+    left_widths: List[int],
+    right_widths: List[int],
+    url_margin_h: int = 0,
+    min_url_width: int = 140,
+) -> Dict[str, Any]:
+    """Deterministic manual layout for the nav bar: left group, flexible URL box, right group."""
+    w_left = sum(max(0, int(w)) for w in left_widths)
+    w_right = sum(max(0, int(w)) for w in right_widths)
+    avail = int(client_width) - int(pad_left) - int(pad_right)
+    url_width = max(int(min_url_width), avail - w_left - w_right - int(url_margin_h))
+    left_xs: List[int] = []
+    x = int(pad_left)
+    for w in left_widths:
+        left_xs.append(x)
+        x += max(0, int(w))
+    url_x = x
+    right_xs: List[int] = []
+    xr = int(client_width) - int(pad_right) - w_right
+    for w in right_widths:
+        right_xs.append(xr)
+        xr += max(0, int(w))
+    return {
+        "left_xs": left_xs,
+        "url_x": url_x,
+        "url_width": url_width,
+        "right_xs": right_xs,
+    }
+
+
+def clamp_window_bounds(
+    bounds: Dict[str, Any],
+    work_areas: List[Tuple[int, int, int, int]],
+    min_w: int = 900,
+    min_h: int = 580,
+) -> Dict[str, Any]:
+    """Clamp restored window bounds to the intersecting display's working area."""
+    if not work_areas:
+        work_areas = [(0, 0, max(1440, min_w), max(900, min_h))]
+    try:
+        req_w = int(bounds.get("width") or 0)
+    except (TypeError, ValueError):
+        req_w = 0
+    try:
+        req_h = int(bounds.get("height") or 0)
+    except (TypeError, ValueError):
+        req_h = 0
+    has_xy = "x" in bounds and "y" in bounds and bounds.get("x") is not None and bounds.get("y") is not None
+    req_x: Optional[int] = None
+    req_y: Optional[int] = None
+    if has_xy:
+        try:
+            req_x = int(bounds["x"])
+            req_y = int(bounds["y"])
+        except (TypeError, ValueError):
+            req_x = req_y = None
+
+    chosen = work_areas[0]
+    if req_x is not None and req_y is not None:
+        cx = req_x + max(1, req_w) // 2
+        cy = req_y + max(1, req_h) // 2
+        for wa in work_areas:
+            wx, wy, ww, wh = wa
+            if wx <= cx < wx + ww and wy <= cy < wy + wh:
+                chosen = wa
+                break
+
+    wx, wy, ww, wh = chosen
+    eff_min_w = min(max(1, int(min_w)), max(1, ww))
+    eff_min_h = min(max(1, int(min_h)), max(1, wh))
+    w = max(eff_min_w, min(req_w if req_w > 0 else ww, max(1, ww)))
+    h = max(eff_min_h, min(req_h if req_h > 0 else wh, max(1, wh)))
+
+    out_x: Optional[int] = None
+    out_y: Optional[int] = None
+    if req_x is not None and req_y is not None:
+        out_x = max(wx, min(req_x, wx + max(0, ww - w)))
+        out_y = max(wy, min(req_y, wy + max(0, wh - h)))
+
+    return {
+        "width": w,
+        "height": h,
+        "x": out_x,
+        "y": out_y,
+        "maximized": bool(bounds.get("maximized") is True),
+    }
+
+
+def filter_history_suggestions(rows: List[Dict[str, Any]], limit: int = 8) -> List[Tuple[str, str]]:
+    """Deduplicate history rows by URL and format up to ``limit`` (label, url) suggestions."""
+    out: List[Tuple[str, str]] = []
+    seen = set()
+    cap = max(0, int(limit))
+    if cap == 0:
+        return out
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        u = str(row.get("url") or "").strip()
+        if not u or u in seen:
+            continue
+        seen.add(u)
+        label = str(row.get("title") or "").strip()[:48] or u
+        out.append((label, u))
+        if len(out) >= cap:
+            break
+    return out
+
+
+def should_index_tab(
+    url: str,
+    *,
+    private: bool,
+    local_prefix: str = "",
+    last_indexed_ts: float = 0.0,
+    now_ts: float = 0.0,
+    cooldown_sec: float = 120.0,
+    persist_allowed: bool = True,
+) -> bool:
+    """Return True only when a tab navigation is safe and due for XPv4 indexing."""
+    if private or not persist_allowed:
+        return False
+    u = (url or "").strip()
+    if not u.startswith(("http://", "https://")):
+        return False
+    pref = (local_prefix or "").rstrip("/")
+    if pref and u.startswith(pref):
+        return False
+    if last_indexed_ts > 0.0 and (float(now_ts) - float(last_indexed_ts)) <= float(cooldown_sec):
+        return False
+    return True
+
+
+def safe_byte_count(val: Any) -> int:
+    """Convert potentially None/invalid WebView2 byte counters to a non-negative int."""
+    if val is None or isinstance(val, bool):
+        return 0
+    try:
+        n = int(float(val))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return n if n > 0 else 0
+
+
+def download_progress_pct(bytes_received: Any, bytes_total: Any) -> Optional[int]:
+    """Return clamped 0..100 integer progress percentage, or None when total is unknown."""
+    total = safe_byte_count(bytes_total)
+    if total <= 0:
+        return None
+    recv = safe_byte_count(bytes_received)
+    return max(0, min(100, int((recv * 100) // total)))
+
+
+def format_download_row(entry: Dict[str, Any]) -> str:
+    """Format a download store record for display in the Downloads dialog."""
+    state = str(entry.get("state") or "")[:11]
+    recv = safe_byte_count(entry.get("bytes_received"))
+    total = safe_byte_count(entry.get("bytes_total"))
+    pct = download_progress_pct(recv, total)
+    pct_str = f"{pct:3d}%" if pct is not None else " --%"
+    mb = float(recv) / (1024.0 * 1024.0)
+    tot_mb = float(total) / (1024.0 * 1024.0)
+    path = str(entry.get("path") or "")
+    return f"{state:<11} {pct_str}  {mb:6.1f}/{tot_mb:6.1f} MB  {path}"
+
+
+_SAFE_HOVER_SCHEMES = ("http://", "https://", "mailto:", "ftp://")
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]+")
+DANGEROUS_DOWNLOAD_EXTS: Tuple[str, ...] = (".exe", ".msi", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".lnk", ".scr")
+MAX_INGEST_DOM_BYTES: int = 2 * 1024 * 1024 - 4096
+
+
+def sanitize_hover_url(raw: Any) -> str:
+    """Sanitize a hovered link URL received from page JS before displaying in chrome UI."""
+    if not isinstance(raw, str):
+        return ""
+    cleaned = _CTRL_CHARS_RE.sub("", raw).strip()
+    if not cleaned or not cleaned.lower().startswith(_SAFE_HOVER_SCHEMES):
+        return ""
+    return cleaned[:240]
+
+
+def is_dangerous_download_ext(path: str) -> bool:
+    """Return True for executable/script extensions requiring confirmation before open."""
+    if not isinstance(path, str) or not path.strip():
+        return False
+    return os.path.splitext(path.strip())[1].lower() in DANGEROUS_DOWNLOAD_EXTS
+
+
+def _build_ingest_dom_payload(url: str, title: str, html: str, max_bytes: int = MAX_INGEST_DOM_BYTES) -> bytes:
+    """Serialize an /api/ingest-dom JSON payload guaranteed to stay within ``max_bytes``."""
+    safe_url = str(url or "")
+    safe_title = str(title or "")
+    safe_html = str(html or "")
+    cap = max(256, int(max_bytes))
+    encoded = json.dumps({"url": safe_url, "title": safe_title, "html": safe_html}).encode("utf-8")
+    if len(encoded) <= cap:
+        return encoded
+    lo, hi = 0, len(safe_html)
+    best = json.dumps({"url": safe_url, "title": safe_title, "html": ""}).encode("utf-8")
+    if len(best) > cap:
+        return best
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand = json.dumps({"url": safe_url, "title": safe_title, "html": safe_html[:mid]}).encode("utf-8")
+        if len(cand) <= cap:
+            best = cand
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
+
+
+def resolve_env_args_plan(prof: Any, base_args: str, probe_fn: Any = None) -> Tuple[bool, str, str]:
+    """Resolve WebView2 browser args fail-closed for a workspace NetworkProfile.
+
+    Returns ``(ok, browser_args, error_reason)``.
+    - Missing/None profile fails closed.
+    - Dead Tor proxy (regardless of kill_switch) or unhealthy kill-switch proxy fails closed.
+    - Any error in ``build_browser_args`` on a proxied kind fails closed even when ``kill_switch=False``.
+    """
+    if prof is None:
+        return False, "", "Workspace network profile is unavailable (fail-closed)."
+
+    try:
+        import xeno_network_profile as _np
+        proxied_kinds = getattr(_np, "PROXIED_KINDS", frozenset({"socks5", "http", "tor", "warp"}))
+        builder = getattr(_np, "build_browser_args", None)
+        default_probe = getattr(_np, "probe_proxy_health", None)
+    except Exception as exc:
+        return False, "", f"xeno_network_profile module unavailable (fail-closed): {exc}"
+
+    is_dict = isinstance(prof, dict)
+    kind = str(prof.get("kind", "") if is_dict else getattr(prof, "kind", "")).strip().lower()
+    kill_sw = bool(prof.get("kill_switch", False) if is_dict else getattr(prof, "kill_switch", False))
+    is_proxied = kind in proxied_kinds
+
+    active_probe = probe_fn if probe_fn is not None else default_probe
+    if (kill_sw or kind == "tor") and active_probe is not None:
+        try:
+            health = active_probe(prof)
+        except Exception as exc:
+            health = {"ok": False, "error": str(exc)}
+        healthy = bool(health.get("ok", True)) if isinstance(health, dict) else bool(health)
+        if not healthy:
+            err = (
+                str(health.get("reason") or health.get("error") or "Proxy health check failed")
+                if isinstance(health, dict)
+                else "Proxy health check failed"
+            )
+            return False, "", f"Proxy kill-switch blocked direct connection: {err}"
+
+    if builder is None:
+        if kill_sw or is_proxied:
+            return False, "", f"build_browser_args unavailable for proxied profile kind={kind!r}"
+        return True, base_args, ""
+
+    try:
+        built = builder(prof, base_args)
+    except Exception as exc:
+        if kill_sw or is_proxied:
+            return False, "", f"Proxy arg build failed for kind={kind!r}: {exc}"
+        return False, "", f"Network profile arg build failed for kind={kind!r}: {exc}"
+
+    if isinstance(built, str) and built.strip():
+        return True, built, ""
+    if isinstance(built, (list, tuple)):
+        joined = " ".join(str(x) for x in built if x).strip()
+        if joined:
+            return True, joined, ""
+    if kill_sw or is_proxied:
+        return False, "", f"Empty browser args returned for proxied profile kind={kind!r}"
+    return True, base_args, ""
+
+
+def is_bookmarked(bookmarks: List[Dict[str, Any]], url: str) -> bool:
+    """Return True if ``url`` is present in ``bookmarks``."""
+    target = (url or "").strip()
+    if not target:
+        return False
+    return any(str(b.get("url") or "").strip() == target for b in bookmarks if isinstance(b, dict))
+
+
+def toggle_bookmark(
+    bookmarks: List[Dict[str, str]],
+    url: str,
+    title: str = "",
+) -> Tuple[List[Dict[str, str]], bool]:
+    """Toggle ``url`` in ``bookmarks``. Returns ``(updated_list, is_now_bookmarked)``."""
+    target = (url or "").strip()
+    if not target:
+        return [dict(b) for b in bookmarks], False
+    if is_bookmarked(bookmarks, target):
+        return [dict(b) for b in bookmarks if str(b.get("url") or "").strip() != target], False
+    label = (title or target).strip()[:24] or target[:24]
+    return [{"title": label, "url": target}] + [dict(b) for b in bookmarks], True
+
+
+def filter_session_tabs(
+    tabs: List[Dict[str, Any]],
+    local_prefix: str = "",
+    active_idx: int = 0,
+) -> Tuple[List[str], int]:
+    """Drop private/local/empty tabs and remap ``active_idx`` to the surviving list."""
+    pref = (local_prefix or "").rstrip("/")
+    kept: List[str] = []
+    new_active: Optional[int] = None
+    last_kept_before_active = 0
+    for idx, tab in enumerate(tabs):
+        if not isinstance(tab, dict) or tab.get("private"):
+            continue
+        u = str(tab.get("url") or "").strip()
+        if not u or (pref and u.startswith(pref)):
+            continue
+        pos = len(kept)
+        kept.append(u)
+        if idx == active_idx:
+            new_active = pos
+        elif idx < active_idx:
+            last_kept_before_active = pos
+    if not kept:
+        return [], 0
+    if new_active is None:
+        new_active = last_kept_before_active
+    kept = kept[:24]
+    new_active = max(0, min(len(kept) - 1, new_active))
+    return kept, new_active
+
+
+def format_tab_badge(private: bool = False, muted: bool = False) -> str:
+    """Compose sidebar tab indicator badges so private and muted never hide each other."""
+    parts: List[str] = []
+    if private:
+        parts.append("🕶")
+    if muted:
+        parts.append("🔇")
+    return (" " + " ".join(parts) + " ") if parts else " "
+
+
+_DIGIT_KEY_MAP: Dict[str, str] = {f"D{i}": f"tab_{i}" for i in range(1, 10)}
+
+
+def match_shortcut(ctrl: bool, shift: bool, alt: bool, key_name: str) -> Optional[str]:
+    """Map keyboard modifiers + WinForms Keys name to an action, enforcing modifier exclusivity.
+
+    Crucially, ``Ctrl+Alt`` (Windows French AZERTY AltGr) NEVER triggers ``Ctrl+*`` or ``Alt+*`` shortcuts.
+    """
+    if ctrl and alt:
+        return None
+    k = (key_name or "").strip()
+    if not k:
+        return None
+
+    if not ctrl and not shift and not alt:
+        if k == "Escape":
+            return "escape"
+        if k == "F5":
+            return "reload"
+        if k == "F11":
+            return "fullscreen"
+        return None
+
+    if alt and not ctrl and not shift:
+        if k == "Left":
+            return "back"
+        if k == "Right":
+            return "forward"
+        return None
+
+    if ctrl and shift and not alt:
+        if k == "B":
+            return "toggle_bookmarks"
+        if k == "P":
+            return "open_pip"
+        if k == "N":
+            return "private_tab"
+        if k == "T":
+            return "reopen_tab"
+        if k == "Tab":
+            return "prev_tab"
+        if k == "Delete":
+            return "clear_data"
+        if k in ("Oemplus", "Add"):
+            return "zoom_in"
+        return None
+
+    if ctrl and not shift and not alt:
+        if k in _DIGIT_KEY_MAP:
+            return _DIGIT_KEY_MAP[k]
+        if k in ("Oemplus", "Add"):
+            return "zoom_in"
+        if k in ("OemMinus", "Subtract"):
+            return "zoom_out"
+        if k in ("D0", "NumPad0"):
+            return "zoom_reset"
+        if k in ("OemPipe", "Oem5"):
+            return "toggle_split"
+        return {
+            "P": "print",
+            "H": "history",
+            "J": "downloads",
+            "Oemcomma": "settings",
+            "K": "command_palette",
+            "B": "toggle_sidebar",
+            "T": "new_tab",
+            "W": "close_tab",
+            "L": "focus_url",
+            "Tab": "next_tab",
+            "R": "reload",
+            "D": "toggle_bookmark",
+        }.get(k)
+
+    return None
+
+
+def build_clear_plan(
+    *,
+    history: bool = False,
+    downloads: bool = False,
+    permissions: bool = False,
+    site_data: bool = False,
+) -> Dict[str, bool]:
+    """Normalize selected Clear Browsing Data checkboxes into an explicit action plan."""
+    return {
+        "clear_history": bool(history),
+        "clear_downloads": bool(downloads),
+        "clear_permissions": bool(permissions),
+        "clear_site_data": bool(site_data),
+    }
+
+
+def should_prompt_session_restore(clean_exit: bool, startup_pref: str, saved_urls: List[str]) -> bool:
+    """Return True when startup should offer a non-blocking session restore prompt."""
+    if not saved_urls:
+        return False
+    if not clean_exit:
+        return True
+    return (startup_pref or "").strip().lower() == "ask"
+
+
 def load_host_prefs(base_profile_dir: str) -> Dict[str, Any]:
     path = os.path.join(base_profile_dir, "host_prefs.json")
     defaults = {
@@ -157,8 +658,10 @@ def load_host_prefs(base_profile_dir: str) -> Dict[str, Any]:
     try:
         with open(path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
+        if not isinstance(data, dict):
+            return dict(defaults)
         out = dict(defaults)
-        if isinstance(data.get("auto_sleep_minutes"), int) and data["auto_sleep_minutes"] >= 0:
+        if isinstance(data.get("auto_sleep_minutes"), int) and not isinstance(data.get("auto_sleep_minutes"), bool) and data["auto_sleep_minutes"] >= 0:
             out["auto_sleep_minutes"] = data["auto_sleep_minutes"]
         if isinstance(data.get("sidebar_visible"), bool):
             out["sidebar_visible"] = data["sidebar_visible"]
@@ -176,7 +679,7 @@ def load_host_prefs(base_profile_dir: str) -> Dict[str, Any]:
             out["zoom_by_site"] = clean_zoom
         if isinstance(data.get("window_bounds"), dict):
             wb = data["window_bounds"]
-            clean_wb = {}
+            clean_wb: Dict[str, Any] = {}
             for k in ("width", "height"):
                 try:
                     v = int(wb.get(k) or 0)
@@ -184,6 +687,12 @@ def load_host_prefs(base_profile_dir: str) -> Dict[str, Any]:
                     v = 0
                 if v > 0:
                     clean_wb[k] = v
+            for k in ("x", "y"):
+                if k in wb and wb.get(k) is not None and not isinstance(wb.get(k), bool):
+                    try:
+                        clean_wb[k] = int(wb[k])
+                    except (TypeError, ValueError):
+                        pass
             if wb.get("maximized") is True:
                 clean_wb["maximized"] = True
             out["window_bounds"] = clean_wb
@@ -193,10 +702,8 @@ def load_host_prefs(base_profile_dir: str) -> Dict[str, Any]:
 
 
 def save_host_prefs(base_profile_dir: str, prefs: Dict[str, Any]) -> None:
-    os.makedirs(base_profile_dir, exist_ok=True)
     path = os.path.join(base_profile_dir, "host_prefs.json")
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(prefs, fh, indent=2)
+    _atomic_write_json(path, prefs, indent=2)
 
 
 def load_workspace_bookmarks(base_profile_dir: str, workspace_id: str) -> List[Dict[str, str]]:
@@ -206,8 +713,13 @@ def load_workspace_bookmarks(base_profile_dir: str, workspace_id: str) -> List[D
         try:
             with open(path, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
-            if isinstance(data, list) and data:
-                return [{"title": str(b.get("title", "")), "url": str(b.get("url", ""))} for b in data if b.get("url")]
+            if isinstance(data, list):
+                cleaned = [
+                    {"title": str(b.get("title", "")), "url": str(b.get("url", ""))}
+                    for b in data
+                    if isinstance(b, dict) and b.get("url")
+                ]
+                return cleaned
         except Exception:
             pass
     return [dict(b) for b in get_workspace_def(workspace_id)["default_bookmarks"]]
@@ -215,10 +727,8 @@ def load_workspace_bookmarks(base_profile_dir: str, workspace_id: str) -> List[D
 
 def save_workspace_bookmarks(base_profile_dir: str, workspace_id: str, bookmarks: List[Dict[str, str]]) -> None:
     ws_dir = workspace_profile_dir(base_profile_dir, workspace_id)
-    os.makedirs(ws_dir, exist_ok=True)
     path = os.path.join(ws_dir, "bookmarks.json")
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(bookmarks[:24], fh, indent=2)
+    _atomic_write_json(path, bookmarks[:24], indent=2)
 
 
 def find_idle_tabs_to_sleep(
@@ -356,6 +866,8 @@ PALETTE_COMMANDS: List[Dict[str, str]] = [
     {"kind": "cmd", "id": "zoom_out", "label": "🔍 Zoom Out (Ctrl+-)", "keywords": "zoom out smaller"},
     {"kind": "cmd", "id": "zoom_reset", "label": "🔍 Reset Zoom (Ctrl+0)", "keywords": "zoom reset 100"},
     {"kind": "cmd", "id": "open_settings", "label": "⚙ Settings (Ctrl+,)", "keywords": "settings preferences options"},
+    {"kind": "cmd", "id": "open_permissions", "label": "🔒 Manage Site Permissions", "keywords": "permissions camera mic allow block site"},
+    {"kind": "cmd", "id": "clear_data", "label": "🧹 Clear Browsing Data (Ctrl+Shift+Delete)", "keywords": "clear delete history cache cookies browsing data"},
     {"kind": "cmd", "id": "open_history", "label": "🕘 History (Ctrl+H)", "keywords": "history visited"},
     {"kind": "cmd", "id": "open_downloads", "label": "⬇ Downloads (Ctrl+J)", "keywords": "downloads files"},
     {"kind": "cmd", "id": "private_tab", "label": "🕶 New Private Tab (Ctrl+Shift+N)", "keywords": "private incognito inprivate"},
@@ -394,12 +906,12 @@ def build_command_palette_results(
         u = str(h.get("url") or "")
         if not u:
             continue
-        t = str(h.get("title") or u)
+        hit_title = str(h.get("title") or u)
         score = float(h.get("score", 0.0))
         out.append({
             "kind": "history",
             "url": u,
-            "label": f"⚡ XPv4 ({score:.2f}) {t[:42]} — {u[:44]}",
+            "label": f"⚡ XPv4 ({score:.2f}) {hit_title[:42]} — {u[:44]}",
         })
 
     # 3. Quick commands
@@ -418,13 +930,16 @@ def build_command_palette_results(
     return out[:18]
 
 
-def save_session_tabs(path: str, urls: List[str], active_idx: int, local_prefix: str = "") -> None:
-    cleaned = [u for u in urls if u and (not local_prefix or not u.startswith(local_prefix))]
-    parent = os.path.dirname(os.path.abspath(path))
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump({"urls": cleaned[:24], "active": max(0, active_idx)}, fh, indent=2)
+def save_session_tabs(
+    path: str,
+    urls: List[str],
+    active_idx: int,
+    local_prefix: str = "",
+    clean_exit: bool = True,
+) -> None:
+    fake_tabs = [{"url": u, "private": False} for u in urls]
+    cleaned, remapped = filter_session_tabs(fake_tabs, local_prefix=local_prefix, active_idx=active_idx)
+    _atomic_write_json(path, {"urls": cleaned, "active": remapped, "clean_exit": bool(clean_exit)}, indent=2)
 
 
 def load_session_state(path: str) -> Tuple[List[str], int]:
@@ -433,7 +948,14 @@ def load_session_state(path: str) -> Tuple[List[str], int]:
     try:
         with open(path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
-        urls = [str(u) for u in (data.get("urls") or []) if isinstance(u, str) and u.startswith(("http://", "https://"))][:24]
+        if not isinstance(data, dict):
+            return [], 0
+        raw_urls = data.get("urls")
+        urls = (
+            [str(u) for u in raw_urls if isinstance(u, str) and u.startswith(("http://", "https://"))][:24]
+            if isinstance(raw_urls, list)
+            else []
+        )
         try:
             active = int(data.get("active") or 0)
         except (TypeError, ValueError):
@@ -447,19 +969,38 @@ def load_session_state(path: str) -> Tuple[List[str], int]:
         return [], 0
 
 
+def load_session_clean_exit(path: str) -> bool:
+    if not os.path.isfile(path):
+        return True
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            return True
+        return bool(data.get("clean_exit", True))
+    except Exception:
+        return True
+
+
 def load_session_tabs(path: str) -> List[str]:
     return load_session_state(path)[0]
 
 
-def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name: str = "default", open_url: str = "") -> bool:
+def run_unified_win32_host(
+    local_server_url: str,
+    profile_dir: str,
+    profile_name: str = "default",
+    open_url: str = "",
+    api_token: str = "",
+) -> bool:
     """Launch the unified multi-workspace native Win32 + WebView2 host on a dedicated .NET STA thread."""
     if sys.platform != "win32":
         return False
     dpi_mode = enable_hidpi_awareness()
     print(f"[xeno-host] HiDPI mode = {dpi_mode}", flush=True)
     try:
-        import clr  # type: ignore
-        import webview  # type: ignore
+        import clr
+        import webview
 
         libdir = os.path.join(os.path.dirname(webview.__file__), "lib")
         core_dll = os.path.join(libdir, "Microsoft.Web.WebView2.Core.dll")
@@ -471,7 +1012,7 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
         clr.AddReference("System.Drawing")
         clr.AddReference(core_dll)
         clr.AddReference(wf_dll)
-        import System  # type: ignore
+        import System
     except Exception as exc:
         print(f"[xeno-host v6.3] Native WinForms/WebView2 host unavailable ({exc})", flush=True)
         return False
@@ -480,7 +1021,13 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
 
     def _sta_entry() -> None:
         try:
-            result[0] = _run_unified_win32_host_sta(local_server_url, profile_dir, profile_name, open_url)
+            result[0] = _run_unified_win32_host_sta(
+                local_server_url,
+                profile_dir,
+                profile_name,
+                open_url,
+                api_token=api_token,
+            )
         except Exception as exc:
             print(f"[xeno-host v6.3] STA host crashed: {exc}", flush=True)
 
@@ -492,22 +1039,32 @@ def run_unified_win32_host(local_server_url: str, profile_dir: str, profile_name
     return result[0]
 
 
-def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile_name: str = "default", open_url: str = "") -> bool:
+def _run_unified_win32_host_sta(
+    local_server_url: str,
+    profile_dir: str,
+    profile_name: str = "default",
+    open_url: str = "",
+    api_token: str = "",
+) -> bool:
     """Runs inside a dedicated .NET STA thread."""
     try:
-        import System  # type: ignore
-        from System.Drawing import Bitmap, Color, ContentAlignment, Font, FontStyle, Icon, Size  # type: ignore
-        from System.IO import MemoryStream  # type: ignore
-        from System.Windows.Forms import (  # type: ignore
+        import System
+        from System.Drawing import Bitmap, Color, ContentAlignment, Font, FontStyle, Icon, Point, Size
+        from System.IO import MemoryStream
+        from System.Windows.Forms import (
             Application,
             AutoScaleMode,
             BorderStyle,
             Button,
             CheckBox,
             Clipboard,
+            ComboBox,
+            ComboBoxStyle,
             ContextMenuStrip,
+            Cursors,
             DialogResult,
             DockStyle,
+            DragDropEffects,
             FlatStyle,
             FlowDirection,
             FlowLayoutPanel,
@@ -521,11 +1078,13 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
             MessageBox,
             MessageBoxButtons,
             MessageBoxIcon,
+            MouseButtons,
             Orientation,
             Padding,
             Panel,
             PictureBox,
             PictureBoxSizeMode,
+            Screen,
             SendKeys,
             SplitContainer,
             TextBox,
@@ -534,16 +1093,20 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
             ToolStripMenuItem,
             ToolStripSeparator,
         )
-        from Microsoft.Web.WebView2.Core import (  # type: ignore
+        from Microsoft.Web.WebView2.Core import (
             CoreWebView2ContextMenuItemKind,
             CoreWebView2Environment,
-            CoreWebView2EnvironmentOptions,
             CoreWebView2WebResourceContext,
         )
-        from Microsoft.Web.WebView2.WinForms import WebView2  # type: ignore
+        from Microsoft.Web.WebView2.WinForms import WebView2
     except Exception as exc:
         print(f"[xeno-host v6.3] STA import failed ({exc})", flush=True)
         return False
+
+    try:
+        from Microsoft.Web.WebView2.Core import CoreWebView2EnvironmentOptions
+    except Exception:
+        CoreWebView2EnvironmentOptions = None
 
     os.makedirs(profile_dir, exist_ok=True)
     host_prefs = load_host_prefs(profile_dir)
@@ -553,6 +1116,72 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
     except Exception as exc:
         daily = None
         print(f"[xeno-host] daily-driver store disabled: {exc}", flush=True)
+
+    _netprof: Any = None
+    try:
+        import xeno_network_profile as _netprof
+    except Exception as exc:
+        _netprof = None
+        print(f"[xeno-host] xeno_network_profile unavailable: {exc}", flush=True)
+
+    _clean_api_token = (api_token or "").strip()
+
+    def _api_headers(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+        hdrs: Dict[str, str] = dict(extra or {})
+        if _clean_api_token:
+            hdrs["X-Xeno-Token"] = _clean_api_token
+        return hdrs
+
+    def _ws_network_profile(ws_id: str) -> Any:
+        if _netprof is None or daily is None or not hasattr(_netprof, "load_network_profile"):
+            return None
+        try:
+            return _netprof.load_network_profile(daily, ws_id)
+        except Exception as exc:
+            print(f"[xeno-host] load_network_profile({ws_id}) error: {exc}", flush=True)
+            return None
+
+    def _ws_persist_allowed(ws_id: str) -> bool:
+        if _netprof is None or daily is None or not hasattr(_netprof, "should_persist_data"):
+            return False
+        prof = _ws_network_profile(ws_id)
+        if prof is None:
+            return False
+        try:
+            return bool(_netprof.should_persist_data(prof))
+        except Exception:
+            return False
+
+    def _is_onion_target(url: str) -> bool:
+        if _netprof is not None and hasattr(_netprof, "is_onion_url"):
+            try:
+                return bool(_netprof.is_onion_url(url))
+            except Exception:
+                return True
+        try:
+            h = (urllib.parse.urlparse(url or "").hostname or "").rstrip(".").lower()
+            return h.endswith(".onion")
+        except ValueError:
+            return True
+
+    def _check_onion_nav(url: str, ws_id: str) -> Tuple[bool, str]:
+        if _netprof is None or daily is None or not hasattr(_netprof, "check_onion_navigation"):
+            return False, "Network privacy profile unavailable; navigation blocked (fail-closed)."
+        prof = _ws_network_profile(ws_id)
+        if prof is None:
+            return False, f"Network profile for workspace '{ws_id}' unavailable; navigation blocked (fail-closed)."
+        try:
+            res = _netprof.check_onion_navigation(url, prof)
+        except Exception as exc:
+            return False, f"Onion navigation blocked: {exc}"
+        if isinstance(res, tuple) and len(res) >= 1:
+            return bool(res[0]), str(res[1] if len(res) > 1 else "")
+        if isinstance(res, dict):
+            ok = bool(res.get("allowed", res.get("ok", False)))
+            return ok, str(res.get("reason") or res.get("error") or "")
+        if isinstance(res, bool):
+            return res, ""
+        return False, "Unexpected onion navigation check result (fail-closed)."
 
     c_bg = Color.FromArgb(6, 7, 10)
     c_bar = Color.FromArgb(13, 16, 23)
@@ -593,21 +1222,40 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
     def px(v: int) -> int:
         return int(round(v * dpi_scale))
 
-    form.Text = f"XENO-Browser v6.7 — PDF/GSUB Shields · H.264 CNN · Full Context Menus · HiDPI · C99 Shield · Arc Workspaces [{profile_name}]"
-    form.Size = Size(px(1440), px(900))
+    form.Text = f"XENO-Browser {XENO_CURRENT_VERSION} — Unified Native Host · HiDPI · C99 Shield · Arc Workspaces [{profile_name}]"
     form.MinimumSize = Size(px(900), px(580))
+    form.StartPosition = FormStartPosition.CenterScreen
+    form.WindowState = FormWindowState.Normal
     try:
-        _wb = host_prefs.get("window_bounds") or {}
-        _ww, _wh = int(_wb.get("width") or 0), int(_wb.get("height") or 0)
-        if _ww >= px(900) and _wh >= px(580):
-            form.Size = Size(_ww, _wh)
-        if _wb.get("maximized"):
+        _work_areas = [
+            (int(s.WorkingArea.X), int(s.WorkingArea.Y), int(s.WorkingArea.Width), int(s.WorkingArea.Height))
+            for s in Screen.AllScreens
+        ]
+    except Exception:
+        try:
+            _wa0 = Screen.PrimaryScreen.WorkingArea
+            _work_areas = [(int(_wa0.X), int(_wa0.Y), int(_wa0.Width), int(_wa0.Height))]
+        except Exception:
+            _work_areas = [(0, 0, px(1440), px(900))]
+    try:
+        _wb = dict(host_prefs.get("window_bounds") or {})
+        if not _wb.get("width"):
+            _wb["width"] = px(1440)
+        if not _wb.get("height"):
+            _wb["height"] = px(900)
+        _clamped = clamp_window_bounds(_wb, _work_areas, min_w=px(900), min_h=px(580))
+        form.Size = Size(_clamped["width"], _clamped["height"])
+        if _clamped["x"] is not None and _clamped["y"] is not None:
+            form.StartPosition = FormStartPosition.Manual
+            form.Location = Point(_clamped["x"], _clamped["y"])
+        if _clamped["maximized"]:
             form.WindowState = FormWindowState.Maximized
     except Exception:
-        pass
+        form.Size = Size(px(1440), px(900))
     form.BackColor = c_bg
     form.ForeColor = c_text
     form.KeyPreview = True
+    form.HandleCreated += lambda _s2, _e2: _apply_dwm_dark_to_hwnd(int(form.Handle.ToInt64()))
 
     from xeno_icons import (
         COLOR_AMBER,
@@ -672,6 +1320,9 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         b.FlatStyle = FlatStyle.Flat
         b.FlatAppearance.BorderSize = 1
         b.FlatAppearance.BorderColor = Color.FromArgb(52, 46, 36)
+        # FlatStyle.Flat defaults to light system hover/press fills, which look broken on a dark UI.
+        b.FlatAppearance.MouseOverBackColor = Color.FromArgb(38, 44, 60)
+        b.FlatAppearance.MouseDownBackColor = Color.FromArgb(52, 46, 36)
         b.BackColor = bg or c_btn
         b.ForeColor = fg or c_text
         b.Font = font or f_ui
@@ -681,10 +1332,12 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         if icon is not None:
             b.Image = icon
             if text:
-                b.ImageAlign = ContentAlignment.MiddleLeft
+                # Image+text laid out as one centered unit; TextAlign=MiddleLeft would draw
+                # the text under the icon (overlap).
+                b.ImageAlign = ContentAlignment.MiddleCenter
                 b.TextImageRelation = TextImageRelation.ImageBeforeText
-                b.TextAlign = align or ContentAlignment.MiddleLeft
-                b.Padding = Padding(px(5), 0, px(3), 0)
+                b.TextAlign = ContentAlignment.MiddleCenter
+                b.Padding = Padding(px(4), 0, px(4), 0)
             else:
                 b.ImageAlign = ContentAlignment.MiddleCenter
                 b.Padding = Padding(0, 0, 0, 0)
@@ -698,12 +1351,10 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
     top_panel.Height = px(84)
     top_panel.BackColor = c_bar
 
-    nav_bar = FlowLayoutPanel()
+    nav_bar = Panel()
     nav_bar.Dock = DockStyle.Top
     nav_bar.Height = px(44)
     nav_bar.BackColor = c_bar
-    nav_bar.FlowDirection = FlowDirection.LeftToRight
-    nav_bar.WrapContents = False
     nav_bar.Padding = Padding(px(6), px(4), px(6), px(2))
 
     bm_strip = FlowLayoutPanel()
@@ -730,6 +1381,7 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
     lock_pic.SizeMode = PictureBoxSizeMode.CenterImage
     lock_pic.Margin = Padding(px(3), px(4), px(1), 0)
     lock_pic.Image = _vec_bmp("lock", COLOR_EMERALD, 15)
+    lock_pic.Cursor = Cursors.Hand
 
     url_box = TextBox()
     url_box.Width = px(520)
@@ -744,12 +1396,15 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
     btn_go = make_btn("GO", 42, fg=c_brass, height=32)
     btn_cmdk = make_btn(" K", 48, fg=c_brass, height=32, icon=_vec_bmp("cmdk", COLOR_BRASS, 13))
     btn_shield = make_btn(" 0", 58, fg=c_emerald, height=32, icon=_vec_bmp("shield", COLOR_EMERALD, 14))
-    btn_split = make_btn(" Split", 68, fg=c_cyan, height=32, icon=_vec_bmp("split", COLOR_CYAN, 14))
-    btn_pip = make_btn(" PiP", 62, fg=c_emerald, height=32, icon=_vec_bmp("pip", COLOR_EMERALD, 14))
-    btn_extract = make_btn(" XL", 56, fg=c_cyan, height=32, icon=_vec_bmp("bolt", COLOR_CYAN, 14))
+    btn_split = make_btn(" Split", 72, fg=c_cyan, height=32, icon=_vec_bmp("split", COLOR_CYAN, 14))
+    btn_pip = make_btn(" PiP", 66, fg=c_emerald, height=32, icon=_vec_bmp("pip", COLOR_EMERALD, 14))
+    btn_extract = make_btn(" XL", 58, fg=c_cyan, height=32, icon=_vec_bmp("bolt", COLOR_CYAN, 14))
     btn_sleep = make_btn("", 34, fg=c_muted, height=32, icon=_vec_bmp("sleep", COLOR_MUTED, 14))
-    btn_hub = make_btn(" Hub", 62, fg=c_brass, height=32, icon=_vec_bmp("hub", COLOR_BRASS, 14))
+    btn_hub = make_btn(" Hub", 76, fg=c_brass, height=32, icon=_vec_bmp("hub", COLOR_BRASS, 14))
     btn_jingle = make_btn("", 32, fg=c_brass, height=32, icon=_vec_bmp("music", COLOR_BRASS, 14))
+
+    nav_left = [btn_sidebar, btn_back, btn_fwd, btn_reload, lock_pic]
+    nav_right = [btn_star, btn_go, btn_cmdk, btn_shield, btn_split, btn_pip, btn_extract, btn_sleep, btn_hub, btn_jingle]
 
     for ctrl in (
         btn_sidebar, btn_back, btn_fwd, btn_reload, lock_pic,
@@ -817,7 +1472,7 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
     split_container.Dock = DockStyle.Fill
     split_container.Orientation = Orientation.Vertical
     split_container.BackColor = Color.FromArgb(42, 48, 64)
-    split_container.SplitterWidth = 4
+    split_container.SplitterWidth = max(4, px(4))
     split_container.Panel1.BackColor = c_bg
     split_container.Panel2.BackColor = c_bg
     split_container.Panel2Collapsed = True
@@ -827,18 +1482,58 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
     primary_host.BackColor = c_bg
     split_container.Panel1.Controls.Add(primary_host)
 
+    hover_bar = Label()
+    hover_bar.Dock = DockStyle.Bottom
+    hover_bar.Height = px(22)
+    hover_bar.BackColor = Color.FromArgb(16, 20, 28)
+    hover_bar.ForeColor = c_muted
+    hover_bar.Font = f_small
+    hover_bar.TextAlign = ContentAlignment.MiddleLeft
+    hover_bar.Padding = Padding(px(8), 0, px(8), 0)
+    hover_bar.AutoEllipsis = True
+    hover_bar.Visible = False
+    primary_host.Controls.Add(hover_bar)
+
+    # Non-blocking crash / "ask" session restore bar
+    restore_bar = Panel()
+    restore_bar.Dock = DockStyle.Top
+    restore_bar.Height = px(36)
+    restore_bar.BackColor = Color.FromArgb(24, 28, 40)
+    restore_bar.Visible = False
+
+    restore_lbl = Label()
+    restore_lbl.Dock = DockStyle.Fill
+    restore_lbl.ForeColor = c_brass
+    restore_lbl.Font = f_small
+    restore_lbl.TextAlign = ContentAlignment.MiddleLeft
+    restore_lbl.Padding = Padding(px(12), 0, px(8), 0)
+
+    restore_btns = FlowLayoutPanel()
+    restore_btns.Dock = DockStyle.Right
+    restore_btns.Width = px(240)
+    restore_btns.FlowDirection = FlowDirection.RightToLeft
+    restore_btns.WrapContents = False
+    restore_btns.Padding = Padding(px(4), px(3), px(8), px(3))
+
+    btn_restore_dismiss = make_btn("Dismiss", 80, fg=c_muted, height=26, font=f_small)
+    btn_restore_go = make_btn("Restore tabs", 110, fg=c_emerald, height=26, font=f_small)
+    restore_btns.Controls.Add(btn_restore_dismiss)
+    restore_btns.Controls.Add(btn_restore_go)
+    restore_bar.Controls.Add(restore_lbl)
+    restore_bar.Controls.Add(restore_btns)
+
     # Secondary Split-View Chrome + WebView2 container
     split_top = FlowLayoutPanel()
     split_top.Dock = DockStyle.Top
-    split_top.Height = 32
+    split_top.Height = px(32)
     split_top.BackColor = c_bar
     split_top.FlowDirection = FlowDirection.LeftToRight
     split_top.WrapContents = False
-    split_top.Padding = Padding(4, 2, 4, 2)
+    split_top.Padding = Padding(px(4), px(2), px(4), px(2))
 
     split_url_box = TextBox()
-    split_url_box.Width = 320
-    split_url_box.Height = 24
+    split_url_box.Width = px(320)
+    split_url_box.Height = px(24)
     split_url_box.BackColor = c_bg
     split_url_box.ForeColor = c_text
     split_url_box.BorderStyle = BorderStyle.FixedSingle
@@ -860,11 +1555,18 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
     # Add to form in proper Dock order
     form.Controls.Add(split_container)
     form.Controls.Add(sidebar_panel)
+    form.Controls.Add(restore_bar)
     form.Controls.Add(top_panel)
 
     # --- Runtime State ---
+    env_lock = threading.RLock()
     env_cache: Dict[str, Any] = {}
     env_waiters: Dict[str, List[Any]] = {}
+    env_create_in_flight = [False]
+    env_pending_queue: List[str] = []
+    dl_lock = threading.Lock()
+    active_downloads: Dict[str, Any] = {}
+    pending_restore: Dict[str, Any] = {"ws_id": "", "urls": [], "active": 0}
     workspace_tabs: Dict[str, List[Dict[str, Any]]] = {w["id"]: [] for w in WORKSPACE_DEFS}
     workspace_active: Dict[str, int] = {w["id"]: 0 for w in WORKSPACE_DEFS}
     current_ws = [host_prefs.get("active_workspace", "perso")]
@@ -880,6 +1582,7 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
     shield_blocked = [0]
     split_wv_holder: Dict[str, Any] = {"wv": None, "ws": None}
     pip_forms: List[Any] = []
+    layout_timers: List[Any] = []
     ws_buttons: Dict[str, Any] = {}
     closed_tabs: List[Dict[str, Any]] = []
 
@@ -896,6 +1599,65 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         r, g, b = get_workspace_def(ws_id)["accent_rgb"]
         return Color.FromArgb(r, g, b)
 
+    def _ui_dispatch(ctrl: Any, fn: Any) -> bool:
+        try:
+            if ctrl is None or ctrl.IsDisposed or not ctrl.IsHandleCreated:
+                return False
+            if ctrl.InvokeRequired:
+                def _run_safely() -> None:
+                    try:
+                        if not ctrl.IsDisposed:
+                            fn()
+                    except Exception as inner_exc:
+                        print(f"[xeno-host] ui_dispatch callback error: {inner_exc}", flush=True)
+                ctrl.BeginInvoke(System.Action(_run_safely))
+            else:
+                fn()
+            return True
+        except Exception as exc:
+            print(f"[xeno-host] ui_dispatch error: {exc}", flush=True)
+            return False
+
+    def _ui_dispatch_async(ctrl: Any, fn: Any) -> bool:
+        try:
+            if ctrl is None or ctrl.IsDisposed or not ctrl.IsHandleCreated:
+                return False
+
+            def _run_safely() -> None:
+                try:
+                    if not ctrl.IsDisposed:
+                        fn()
+                except Exception as inner_exc:
+                    print(f"[xeno-host] ui_dispatch_async callback error: {inner_exc}", flush=True)
+
+            ctrl.BeginInvoke(System.Action(_run_safely))
+            return True
+        except Exception as exc:
+            print(f"[xeno-host] ui_dispatch_async error: {exc}", flush=True)
+            return False
+
+    def _clear_and_dispose(panel: Any) -> None:
+        try:
+            children = list(panel.Controls)
+        except Exception:
+            children = []
+        try:
+            panel.Controls.Clear()
+        except Exception:
+            pass
+        for child in children:
+            try:
+                cms = getattr(child, "ContextMenuStrip", None)
+                if cms is not None and not cms.IsDisposed:
+                    cms.Dispose()
+            except Exception:
+                pass
+            try:
+                if child is not None and not child.IsDisposed:
+                    child.Dispose()
+            except Exception:
+                pass
+
     def _update_lock(u: str) -> None:
         if (u or "").startswith("https://"):
             lock_pic.Image = _vec_bmp("lock", COLOR_EMERALD, 15)
@@ -904,27 +1666,83 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         else:
             lock_pic.Image = _vec_bmp("warn", COLOR_AMBER, 15)
 
+    def _update_star_btn(u: str = "") -> None:
+        try:
+            target = u
+            if not target:
+                tl = _cur_tabs()
+                if tl and _cur_idx() < len(tl):
+                    target = str(tl[_cur_idx()].get("url") or "")
+            bms = load_workspace_bookmarks(profile_dir, current_ws[0])
+            active = is_bookmarked(bms, target)
+            if active:
+                btn_star.Image = _vec_bmp("star", COLOR_BRASS, 14)
+                btn_star.BackColor = c_active
+                btn_star.FlatAppearance.BorderColor = c_brass
+            else:
+                btn_star.Image = _vec_bmp("star", COLOR_MUTED, 14)
+                btn_star.BackColor = c_btn
+                btn_star.FlatAppearance.BorderColor = Color.FromArgb(52, 46, 36)
+        except Exception:
+            pass
+
     def _resize_url_box(_s: Any = None, _e: Any = None) -> None:
-        url_box.Width = max(px(180), form.ClientSize.Width - px(745))
+        # Deterministic layout via pure compute_nav_layout so no button is ever clipped.
+        try:
+            pad = nav_bar.Padding
+            left_w = [int(c.Width + c.Margin.Horizontal) for c in nav_left]
+            right_w = [int(c.Width + c.Margin.Horizontal) for c in nav_right]
+            layout = compute_nav_layout(
+                int(nav_bar.ClientSize.Width),
+                int(pad.Left),
+                int(pad.Right),
+                left_w,
+                right_w,
+                url_margin_h=int(url_box.Margin.Horizontal),
+                min_url_width=px(140),
+            )
+            url_box.Width = layout["url_width"]
+            for c, lx in zip(nav_left, layout["left_xs"]):
+                c.Location = Point(lx + c.Margin.Left, pad.Top + c.Margin.Top)
+            url_box.Location = Point(layout["url_x"] + url_box.Margin.Left, pad.Top + url_box.Margin.Top)
+            for c, rx in zip(nav_right, layout["right_xs"]):
+                c.Location = Point(rx + c.Margin.Left, pad.Top + c.Margin.Top)
+        except Exception as _exc:
+            print(f"[xeno-host] resize_url_box error: {_exc}", flush=True)
+        try:
+            if url_suggest.Visible:
+                _hide_suggest()
+        except Exception:
+            pass
         if not split_container.Panel2Collapsed:
             split_url_box.Width = max(px(140), split_container.Panel2.Width - px(104))
 
     zoom_map: Dict[str, float] = host_prefs.setdefault("zoom_by_site", {})
 
     def _site_origin(u: str) -> str:
-        p = urllib.parse.urlparse(u or "")
-        return f"{p.scheme}://{p.netloc}".lower() if p.scheme and p.netloc else ""
+        return _normalize_origin_url(u)
 
-    def _zoom_for(u: str) -> float:
+    def _default_zoom() -> float:
         try:
-            return max(0.25, min(5.0, float(zoom_map.get(_site_origin(u), 1.0))))
+            val = float(daily.get_setting("zoom_default", 1.0)) if daily is not None else 1.0
+            return max(0.25, min(5.0, val))
         except Exception:
             return 1.0
 
-    def _apply_site_zoom(wv: Any, u: str) -> None:
+    def _zoom_for(u: str) -> float:
+        try:
+            origin = _site_origin(u)
+            if origin in zoom_map:
+                return max(0.25, min(5.0, float(zoom_map[origin])))
+            return _default_zoom()
+        except Exception:
+            return 1.0
+
+    def _apply_site_zoom(wv: Any, u: str, tab_obj: Optional[Dict[str, Any]] = None) -> None:
         try:
             if wv is not None and not wv.IsDisposed:
-                wv.ZoomFactor = _zoom_for(u)
+                eph_z = tab_obj.get("_ephemeral_zoom") if tab_obj is not None else None
+                wv.ZoomFactor = float(eph_z) if isinstance(eph_z, (int, float)) else _zoom_for(u)
         except Exception:
             pass
 
@@ -933,17 +1751,24 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         if not tlist:
             return
         t = tlist[_cur_idx()]
+        ws_id = current_ws[0]
+        is_ephemeral = bool(t.get("private")) or not _ws_persist_allowed(ws_id)
+        cur_z = float(t["_ephemeral_zoom"]) if isinstance(t.get("_ephemeral_zoom"), (int, float)) else _zoom_for(str(t.get("url") or ""))
+        z = 1.0 if delta == 0 else max(0.25, min(5.0, cur_z + delta))
+        if is_ephemeral:
+            t["_ephemeral_zoom"] = round(z, 2)
+            _apply_site_zoom(t.get("wv"), str(t.get("url") or ""), t)
+            return
         origin = _site_origin(str(t.get("url") or ""))
         if not origin:
             return
-        z = 1.0 if delta == 0 else max(0.25, min(5.0, _zoom_for(t["url"]) + delta))
         if abs(z - 1.0) < 1e-6:
             zoom_map.pop(origin, None)
         else:
             zoom_map[origin] = round(z, 2)
         host_prefs["zoom_by_site"] = zoom_map
         save_host_prefs(profile_dir, host_prefs)
-        _apply_site_zoom(t.get("wv"), t["url"])
+        _apply_site_zoom(t.get("wv"), str(t.get("url") or ""), t)
 
     def _home_url() -> str:
         try:
@@ -988,27 +1813,25 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
                     return
 
                 def _apply() -> None:
+                    updated_ok = False
                     try:
                         from xeno_updater import apply_self_update
                         res = apply_self_update()
-                        msg = "Update installed. XENO will restart." if res.get("updated") else str(res.get("reason") or res)
+                        updated_ok = bool(res.get("updated"))
+                        msg = "Update installed. XENO will restart." if updated_ok else str(res.get("reason") or res)
                     except Exception as exc:
                         msg = f"Update failed: {exc}"
 
                     def _show() -> None:
                         MessageBox.Show(msg, "XENO Update", MessageBoxButtons.OK, MessageBoxIcon.Information)
+                        if updated_ok:
+                            _ui_dispatch_async(form, form.Close)
 
-                    try:
-                        form.BeginInvoke(System.Action(_show))
-                    except Exception:
-                        pass
+                    _ui_dispatch(form, _show)
 
                 threading.Thread(target=_apply, daemon=True).start()
 
-            try:
-                form.BeginInvoke(System.Action(_ui))
-            except Exception:
-                pass
+            _ui_dispatch(form, _ui)
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -1044,8 +1867,7 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
                         args.Response = env.CreateWebResourceResponse(None, 403, "Blocked by XENO Shield", "")
                         shield_blocked[0] += 1
                         if shield_blocked[0] <= 20 or shield_blocked[0] % 5 == 0:
-                            if not form.IsDisposed:
-                                form.BeginInvoke(System.Action(_update_shield_btn))
+                            _ui_dispatch(form, _update_shield_btn)
                 except Exception as exc:
                     print(f"[xeno-host] shield req error: {exc}", flush=True)
 
@@ -1097,7 +1919,7 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         ("Tout sélectionner", lambda: url_box.SelectAll()),
     ])
 
-    def _attach_webview_context_menu(core: Any, env: Any, ws_id: str) -> None:
+    def _attach_webview_context_menu(core: Any, env: Any, ws_id: str, private: bool = False) -> None:
         try:
             core.Settings.AreDefaultContextMenusEnabled = True
             core.Settings.AreDevToolsEnabled = True
@@ -1113,16 +1935,24 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
                         link_uri = str(target.LinkUri or "")
                         if link_uri:
                             m_tab = env.CreateContextMenuItem("⚡ Ouvrir dans un nouvel onglet XENO", None, CoreWebView2ContextMenuItemKind.Command)
-                            m_tab.CustomItemSelected += (lambda u: (lambda _s2, _e2: add_tab(u, switch=True, ws_id=ws_id)))(link_uri)
+                            m_tab.CustomItemSelected += (lambda u: (lambda _s2, _e2: add_tab(u, switch=True, ws_id=ws_id, private=private)))(link_uri)
                             items.Add(m_tab)
 
                             m_sp = env.CreateContextMenuItem("◫ Ouvrir le lien dans Split-View", None, CoreWebView2ContextMenuItemKind.Command)
-                            def _open_link_split(u: str) -> None:
+
+                            def _open_link_split(u: str, priv: bool = private) -> None:
                                 split_url_box.Text = u
                                 if not split_open[0]:
-                                    toggle_split_view()
-                                else:
-                                    _ensure_split_webview(u)
+                                    split_open[0] = True
+                                    split_container.Panel2Collapsed = False
+                                    btn_split.BackColor = c_active
+                                    try:
+                                        split_container.SplitterDistance = max(px(320), split_container.Width // 2)
+                                    except Exception:
+                                        pass
+                                    _resize_url_box()
+                                _ensure_split_webview(u, private=priv)
+
                             m_sp.CustomItemSelected += (lambda u: (lambda _s2, _e2: _open_link_split(u)))(link_uri)
                             items.Add(m_sp)
 
@@ -1131,7 +1961,7 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
                     items.Add(m_xl)
 
                     m_pip = env.CreateContextMenuItem("📺 Détacher en PiP flottant (Always-on-Top)", None, CoreWebView2ContextMenuItemKind.Command)
-                    m_pip.CustomItemSelected += lambda _s2, _e2: open_floating_pip()
+                    m_pip.CustomItemSelected += lambda _s2, _e2, priv=private: open_floating_pip(private=priv)
                     items.Add(m_pip)
 
                     m_slp = env.CreateContextMenuItem("💤 Mettre cet onglet en veille (XVM mmap)", None, CoreWebView2ContextMenuItemKind.Command)
@@ -1162,38 +1992,64 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
             btn_autosleep.Text = f"💤 Auto: {mins}m ({sleeping_total}/{total_tabs} XVM)"
             btn_autosleep.ForeColor = c_cyan
 
-    def _get_cached_fav_bmp(url: str, favicon_uri: str = "") -> Any:
+    def _get_cached_fav_bmp(url: str, favicon_uri: str = "", private: bool = False, ws_id: Optional[str] = None) -> Any:
+        eff_ws = ws_id or current_ws[0]
+        if private or not _ws_persist_allowed(eff_ws) or _is_onion_target(url):
+            return _vec_bmp("xeno_logo", COLOR_MUTED, 15)
         host = FaviconStore._host_key(url)
-        key = f"fav:{host}"
+        key = f"fav:{eff_ws}:{host}"
         if key in _bmp_cache:
             return _bmp_cache[key]
         return _vec_bmp("xeno_logo", COLOR_BRASS, 15)
 
-    def _fetch_favicon_async(url: str, favicon_uri: str = "", on_loaded: Any = None) -> None:
+    def _fetch_favicon_async(
+        url: str,
+        favicon_uri: str = "",
+        on_loaded: Any = None,
+        private: bool = False,
+        ws_id: Optional[str] = None,
+    ) -> None:
+        eff_ws = ws_id or current_ws[0]
+        if private or not _ws_persist_allowed(eff_ws):
+            return
+        if _is_onion_target(url) or (favicon_uri and _is_onion_target(favicon_uri)):
+            return
+        prof = _ws_network_profile(eff_ws)
+        if prof is None:
+            return
+        prof_kind = str(prof.get("kind", "") if isinstance(prof, dict) else getattr(prof, "kind", "")).strip().lower()
+        allow_s2 = (prof_kind == "direct")
+        allow_disk = _ws_persist_allowed(eff_ws)
         host = FaviconStore._host_key(url)
-        key = f"fav:{host}"
-        if key in _bmp_cache:
+        key = f"fav:{eff_ws}:{host}"
+        if allow_disk and key in _bmp_cache:
             if on_loaded:
                 on_loaded(_bmp_cache[key])
             return
 
         def _worker() -> None:
-            png = fav_store.get_favicon_png(url, favicon_uri=favicon_uri, size=px(16))
+            png = fav_store.get_favicon_png(
+                url,
+                favicon_uri=favicon_uri,
+                size=px(16),
+                allow_google_s2=allow_s2,
+                allow_disk_cache=allow_disk,
+            )
             if not png:
                 return
 
             def _apply() -> None:
                 bmp = _png_to_bmp(png)
                 if bmp is not None:
-                    _bmp_cache[key] = bmp
+                    if allow_disk:
+                        _bmp_cache[key] = bmp
                     if on_loaded:
                         try:
                             on_loaded(bmp)
                         except Exception:
                             pass
 
-            if not form.IsDisposed:
-                form.BeginInvoke(System.Action(_apply))
+            _ui_dispatch(form, _apply)
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -1201,7 +2057,7 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         ws_id = current_ws[0]
         accent = _ws_accent_color(ws_id)
         bms = load_workspace_bookmarks(profile_dir, ws_id)
-        bm_strip.Controls.Clear()
+        _clear_and_dispose(bm_strip)
         for b in bms[:14]:
             u = str(b.get("url", ""))
             t = str(b.get("title", u))[:18]
@@ -1212,7 +2068,7 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
                 bg=Color.FromArgb(18, 20, 28),
                 height=28,
                 font=f_small,
-                icon=_get_cached_fav_bmp(u),
+                icon=_get_cached_fav_bmp(u, ws_id=ws_id),
             )
             bb.Click += (lambda target: (lambda _s, _e: navigate_active(target)))(u)
 
@@ -1221,13 +2077,20 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
                 new_bms = [item for item in cur_bms if item.get("url") != target_url]
                 save_workspace_bookmarks(profile_dir, wid_b, new_bms)
                 refresh_workspace_bookmarks()
+                _update_star_btn()
 
             def _open_bm_split(target_url: str) -> None:
                 split_url_box.Text = target_url
                 if not split_open[0]:
-                    toggle_split_view()
-                else:
-                    _ensure_split_webview(target_url)
+                    split_open[0] = True
+                    split_container.Panel2Collapsed = False
+                    btn_split.BackColor = c_active
+                    try:
+                        split_container.SplitterDistance = max(px(320), split_container.Width // 2)
+                    except Exception:
+                        pass
+                    _resize_url_box()
+                _ensure_split_webview(target_url, private=False)
 
             bb.ContextMenuStrip = make_dark_menu([
                 ("Ouvrir dans un nouvel onglet", (lambda target: lambda: add_tab(target, switch=True))(u)),
@@ -1237,7 +2100,11 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
                 ("Supprimer ce favori", (lambda target: lambda: _remove_bm(target))(u)),
             ])
             bm_strip.Controls.Add(bb)
-            _fetch_favicon_async(u, on_loaded=(lambda btn: (lambda bmp: setattr(btn, "Image", bmp) if not btn.IsDisposed else None))(bb))
+            _fetch_favicon_async(
+                u,
+                on_loaded=(lambda btn: (lambda bmp: setattr(btn, "Image", bmp) if not btn.IsDisposed else None))(bb),
+                ws_id=ws_id,
+            )
 
     def refresh_sidebar_tabs() -> None:
         ws_id = current_ws[0]
@@ -1251,15 +2118,23 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
             wbtn.BackColor = c_active if is_sel else c_btn
             wbtn.ForeColor = _ws_accent_color(wid) if is_sel else c_muted
 
-        sidebar_tabs_panel.Controls.Clear()
+        for _wl in workspace_tabs.values():
+            for _t0 in _wl:
+                _t0.pop("_btn", None)
+        _clear_and_dispose(sidebar_tabs_panel)
         tlist = _cur_tabs()
         aidx = _cur_idx()
         for idx, t in enumerate(tlist):
             is_cur = (idx == aidx)
-            lbl = (" 🕶 " if t.get("private") else " ") + (t["title"] or t["url"] or "Tab")[:20]
+            badge = format_tab_badge(private=bool(t.get("private")), muted=bool(t.get("muted")))
+            lbl = badge + (t["title"] or t["url"] or "Tab")[:20]
             if len(tlist) > 1:
                 lbl += "  ×"
-            tab_icon = _vec_bmp("sleep", COLOR_MUTED, 15) if t.get("sleeping") else _get_cached_fav_bmp(t["url"], t.get("favicon_uri", ""))
+            tab_icon = (
+                _vec_bmp("sleep", COLOR_MUTED, 15)
+                if t.get("sleeping")
+                else _get_cached_fav_bmp(t["url"], t.get("favicon_uri", ""), private=bool(t.get("private")), ws_id=ws_id)
+            )
             tb = make_btn(
                 lbl,
                 234,
@@ -1270,6 +2145,10 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
                 align=ContentAlignment.MiddleLeft,
                 icon=tab_icon,
             )
+            if is_cur:
+                tb.FlatAppearance.BorderColor = Color.FromArgb(148, 118, 62)
+                tb.FlatAppearance.MouseOverBackColor = Color.FromArgb(48, 40, 24)
+            t["_btn"] = tb
 
             def _make_click(i: int):
                 def _on_click(sender: Any, _ev: Any) -> None:
@@ -1281,6 +2160,65 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
 
             tb.Click += _make_click(idx)
 
+            drag_state: Dict[str, Any] = {"pt": None}
+
+            def _on_mouse_down(sender: Any, ev: Any, i: int = idx) -> None:
+                if ev.Button == MouseButtons.Middle:
+                    close_tab(i)
+                elif ev.Button == MouseButtons.Left:
+                    # Ignore drag initiation inside the × close button region.
+                    if len(_cur_tabs()) > 1 and ev.X > sender.Width - px(26):
+                        drag_state["pt"] = None
+                        return
+                    drag_state["pt"] = ev.Location
+
+            def _on_mouse_move(sender: Any, ev: Any, i: int = idx, wid_d: str = ws_id) -> None:
+                pt = drag_state["pt"]
+                if pt is None or ev.Button != MouseButtons.Left:
+                    return
+                if abs(ev.X - pt.X) > 6 or abs(ev.Y - pt.Y) > 6:
+                    drag_state["pt"] = None
+                    try:
+                        sender.DoDragDrop(f"xeno-tab:{wid_d}:{i}", DragDropEffects.Move)
+                    except Exception:
+                        pass
+
+            def _on_drag_enter(_sender: Any, ev: Any) -> None:
+                try:
+                    raw_d = str(ev.Data.GetData("System.String") or "")
+                except Exception:
+                    raw_d = ""
+                ev.Effect = DragDropEffects.Move if raw_d.startswith(f"xeno-tab:{current_ws[0]}:") else getattr(DragDropEffects, "None")
+
+            def _on_drag_drop(_sender: Any, ev: Any, dst: int = idx) -> None:
+                try:
+                    raw_d = str(ev.Data.GetData("System.String") or "")
+                except Exception:
+                    return
+                prefix = f"xeno-tab:{current_ws[0]}:"
+                if not raw_d.startswith(prefix):
+                    return
+                try:
+                    src = int(raw_d[len(prefix):])
+                except ValueError:
+                    return
+                tl = _cur_tabs()
+                if src == dst or not (0 <= src < len(tl) and 0 <= dst < len(tl)):
+                    return
+                active_tab = tl[_cur_idx()]
+                moved = tl.pop(src)
+                tl.insert(dst, moved)
+                new_idx = next((k for k, x in enumerate(tl) if x is active_tab), 0)
+                _set_cur_idx(new_idx)
+                _ui_dispatch_async(form, lambda ni=new_idx: switch_tab(ni))
+
+            tb.MouseDown += _on_mouse_down
+            tb.MouseMove += _on_mouse_move
+            tb.MouseUp += lambda _s, _e, ds=drag_state: ds.update({"pt": None})
+            tb.AllowDrop = True
+            tb.DragEnter += _on_drag_enter
+            tb.DragDrop += _on_drag_drop
+
             def _reload_tab_i(i: int) -> None:
                 tl = _cur_tabs()
                 if 0 <= i < len(tl) and tl[i]["wv"] is not None:
@@ -1289,7 +2227,7 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
             def _dup_tab_i(i: int) -> None:
                 tl = _cur_tabs()
                 if 0 <= i < len(tl):
-                    add_tab(tl[i]["url"], switch=True)
+                    add_tab(tl[i]["url"], switch=True, private=bool(tl[i].get("private")))
 
             def _pin_tab_i(i: int) -> None:
                 tl = _cur_tabs()
@@ -1300,75 +2238,396 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
             def _split_tab_i(i: int) -> None:
                 tl = _cur_tabs()
                 if 0 <= i < len(tl):
+                    priv_t = bool(tl[i].get("private"))
                     split_url_box.Text = tl[i]["url"]
                     if not split_open[0]:
-                        toggle_split_view()
-                    else:
-                        _ensure_split_webview(tl[i]["url"])
+                        split_open[0] = True
+                        split_container.Panel2Collapsed = False
+                        btn_split.BackColor = c_active
+                        try:
+                            split_container.SplitterDistance = max(px(320), split_container.Width // 2)
+                        except Exception:
+                            pass
+                        _resize_url_box()
+                    _ensure_split_webview(tl[i]["url"], private=priv_t)
+
+            def _mute_tab_i(i: int) -> None:
+                tl = _cur_tabs()
+                if not (0 <= i < len(tl)):
+                    return
+                tab = tl[i]
+                want = not bool(tab.get("muted"))
+                tab["muted"] = want
+                wv2 = tab.get("wv")
+                try:
+                    if wv2 is not None and wv2.CoreWebView2 is not None:
+                        wv2.CoreWebView2.IsMuted = want
+                except Exception:
+                    pass
+                refresh_sidebar_tabs()
+
+            def _close_others_i(i: int) -> None:
+                tl = _cur_tabs()
+                if not (0 <= i < len(tl)):
+                    return
+                keep = tl[i]
+                guard = 0
+                while len(tl) > 1 and guard < 64:
+                    guard += 1
+                    j = next((k for k, t2 in enumerate(tl) if t2 is not keep), None)
+                    if j is None:
+                        break
+                    close_tab(j)
 
             tb.ContextMenuStrip = make_dark_menu([
                 ("Recharger l'onglet", (lambda i: lambda: _reload_tab_i(i))(idx)),
                 ("Dupliquer l'onglet", (lambda i: lambda: _dup_tab_i(i))(idx)),
                 ("Ouvrir dans Split-View", (lambda i: lambda: _split_tab_i(i))(idx)),
                 ("Désépingler" if t.get("pinned") else "Épingler (protéger d'Auto-Sleep)", (lambda i: lambda: _pin_tab_i(i))(idx)),
+                ("Rétablir le son" if t.get("muted") else "Couper le son", (lambda i: lambda: _mute_tab_i(i))(idx)),
                 ("Mettre en veille (XVM mmap)", (lambda i: lambda: sleep_tab(i, current_ws[0]))(idx)),
                 ("Copier l'URL", (lambda u_t: lambda: _copy_text(u_t))(t["url"])),
                 None,
+                ("Fermer les autres onglets", (lambda i: lambda: _close_others_i(i))(idx)),
                 ("Fermer l'onglet", (lambda i: lambda: close_tab(i))(idx)),
             ])
             sidebar_tabs_panel.Controls.Add(tb)
-            if not t.get("sleeping"):
+            if not t.get("sleeping") and not t.get("private"):
                 _fetch_favicon_async(
                     t["url"],
                     favicon_uri=t.get("favicon_uri", ""),
                     on_loaded=(lambda btn: (lambda bmp: setattr(btn, "Image", bmp) if not btn.IsDisposed else None))(tb),
+                    private=bool(t.get("private")),
+                    ws_id=ws_id,
                 )
         _update_autosleep_label()
 
-    def _get_or_create_env(ws_id: str, on_ready: Any) -> None:
-        """Create ONE CoreWebView2Environment per workspace and ALWAYS invoke on_ready on the UI STA thread."""
-        if ws_id in env_cache and env_cache[ws_id] is not None:
-            if form.InvokeRequired:
-                form.BeginInvoke(System.Action(lambda: on_ready(env_cache[ws_id])))
-            else:
-                on_ready(env_cache[ws_id])
-            return
-
-        if ws_id in env_waiters:
-            env_waiters[ws_id].append(on_ready)
-            return
-
-        env_waiters[ws_id] = [on_ready]
+    def _begin_env_creation(ws_id: str) -> None:
         ws_dir = workspace_profile_dir(profile_dir, ws_id)
         os.makedirs(ws_dir, exist_ok=True)
-        # Set GPU/WebGL perf flags via native WebView2 env var (avoids pythonnet COM ICoreWebView2EnvironmentOptions cast bug)
-        os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = WEBVIEW2_GPU_PERF_ARGS
-        env_task = CoreWebView2Environment.CreateAsync(None, ws_dir, None)
 
-        def _after_env(t_env: Any) -> None:
-            try:
-                if t_env.IsFaulted:
-                    print(f"[xeno-host] CreateAsync faulted for {ws_id}: {t_env.Exception}", flush=True)
-                    env_waiters.pop(ws_id, None)
-                    return
-                env = t_env.Result
-                env_cache[ws_id] = env
-
-                def _dispatch_on_ui() -> None:
-                    cbs = env_waiters.pop(ws_id, [])
-                    for cb in cbs:
-                        try:
-                            cb(env)
-                        except Exception as cb_exc:
-                            print(f"[xeno-host] env callback error ({ws_id}): {cb_exc}", flush=True)
-
-                if not form.IsDisposed:
-                    form.BeginInvoke(System.Action(_dispatch_on_ui))
-            except Exception as exc:
-                print(f"[xeno-host] _after_env error ({ws_id}): {exc}", flush=True)
+        def _finish_ws_failure(msg: str) -> None:
+            print(f"[xeno-host] env blocked/failed for {ws_id}: {msg}", flush=True)
+            with env_lock:
                 env_waiters.pop(ws_id, None)
+                next_ws = env_pending_queue.pop(0) if env_pending_queue else None
+                if next_ws is None:
+                    env_create_in_flight[0] = False
+            _ui_dispatch(form, lambda m=msg: MessageBox.Show(m, "XENO Network Privacy", MessageBoxButtons.OK, MessageBoxIcon.Error))
+            if next_ws is not None:
+                _begin_env_creation(next_ws)
 
-        env_task.ContinueWith(System.Action[System.Threading.Tasks.Task[CoreWebView2Environment]](_after_env))
+        def _probe_and_create() -> None:
+            prof = _ws_network_profile(ws_id)
+            ok_plan, browser_args, plan_err = resolve_env_args_plan(prof, WEBVIEW2_GPU_PERF_ARGS)
+            if not ok_plan:
+                _finish_ws_failure(f"Workspace '{ws_id}' network privacy blocked startup:\n{plan_err}")
+                return
+
+            def _do_create_on_ui() -> None:
+                try:
+                    env_task = None
+                    if CoreWebView2EnvironmentOptions is not None:
+                        try:
+                            env_opts = CoreWebView2EnvironmentOptions()
+                            env_opts.AdditionalBrowserArguments = browser_args
+                            env_task = CoreWebView2Environment.CreateAsync(None, ws_dir, env_opts)
+                        except Exception as opts_exc:
+                            print(f"[xeno-host] CoreWebView2EnvironmentOptions fallback ({ws_id}): {opts_exc}", flush=True)
+                            env_task = None
+                    if env_task is None:
+                        prev_env_args = os.environ.get("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
+                        try:
+                            os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = browser_args
+                            env_task = CoreWebView2Environment.CreateAsync(None, ws_dir, None)
+                        finally:
+                            if prev_env_args is None:
+                                os.environ.pop("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", None)
+                            else:
+                                os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = prev_env_args
+                except Exception as exc:
+                    _finish_ws_failure(f"CreateAsync error ({ws_id}): {exc}")
+                    return
+
+                def _after_env(t_env: Any) -> None:
+                    try:
+                        if t_env.IsFaulted:
+                            _finish_ws_failure(f"CreateAsync faulted for {ws_id}: {t_env.Exception}")
+                            return
+                        env = t_env.Result
+                        with env_lock:
+                            env_cache[ws_id] = env
+                            cbs = env_waiters.pop(ws_id, [])
+                            next_ws = env_pending_queue.pop(0) if env_pending_queue else None
+                            if next_ws is None:
+                                env_create_in_flight[0] = False
+
+                        def _dispatch_on_ui() -> None:
+                            for cb in cbs:
+                                try:
+                                    cb(env)
+                                except Exception as cb_exc:
+                                    print(f"[xeno-host] env callback error ({ws_id}): {cb_exc}", flush=True)
+
+                        _ui_dispatch(form, _dispatch_on_ui)
+                        if next_ws is not None:
+                            _begin_env_creation(next_ws)
+                    except Exception as exc:
+                        _finish_ws_failure(f"_after_env error ({ws_id}): {exc}")
+
+                env_task.ContinueWith(System.Action[System.Threading.Tasks.Task[CoreWebView2Environment]](_after_env))
+
+            if not _ui_dispatch(form, _do_create_on_ui):
+                with env_lock:
+                    env_waiters.pop(ws_id, None)
+                    env_pending_queue.clear()
+                    env_create_in_flight[0] = False
+
+        threading.Thread(target=_probe_and_create, daemon=True).start()
+
+    def _get_or_create_env(ws_id: str, on_ready: Any) -> None:
+        """Create ONE serialized CoreWebView2Environment per workspace and invoke on_ready on UI STA."""
+        with env_lock:
+            cached_env = env_cache.get(ws_id)
+            if cached_env is not None:
+                pass
+            elif ws_id in env_waiters:
+                env_waiters[ws_id].append(on_ready)
+                return
+            else:
+                env_waiters[ws_id] = [on_ready]
+                if env_create_in_flight[0]:
+                    if ws_id not in env_pending_queue:
+                        env_pending_queue.append(ws_id)
+                    return
+                env_create_in_flight[0] = True
+                cached_env = None
+
+        if cached_env is not None:
+            _ui_dispatch(form, lambda: on_ready(cached_env))
+            return
+        _begin_env_creation(ws_id)
+
+    def _configure_webview_security(
+        wv: Any,
+        core: Any,
+        env: Any,
+        ws_id: str,
+        private: bool,
+        *,
+        initial_url: str = "",
+        owner_form: Any = None,
+        state_holder: Optional[Dict[str, Any]] = None,
+        on_nav_start: Any = None,
+        on_reload_fallback: Any = None,
+    ) -> bool:
+        """Apply shared security, privacy, permission, download, crash, fullscreen,
+        shortcut, ad-shield, and context-menu guards to main tabs, Split-View, and PiP.
+        Returns True when ``initial_url`` (if non-empty) is allowed to navigate.
+        """
+        eff_form = owner_form if owner_form is not None else form
+
+        def _on_start(_s: Any, args: Any) -> None:
+            try:
+                req_uri = str(getattr(args, "Uri", "") or "")
+            except Exception:
+                req_uri = ""
+            if req_uri:
+                allowed_onion, onion_reason = _check_onion_nav(req_uri, ws_id)
+                if not allowed_onion:
+                    try:
+                        args.Cancel = True
+                    except Exception:
+                        pass
+                    msg_o = onion_reason or "Navigation to .onion is blocked under this workspace network profile."
+                    _ui_dispatch(eff_form, lambda m=msg_o: MessageBox.Show(m, "XENO Network Privacy", MessageBoxButtons.OK, MessageBoxIcon.Warning))
+                    return
+            if on_nav_start is not None:
+                try:
+                    on_nav_start(_s, args)
+                except Exception:
+                    pass
+
+        def _on_accel(_s: Any, args: Any) -> None:
+            try:
+                from Microsoft.Web.WebView2.Core import CoreWebView2KeyEventKind
+                if args.KeyEventKind not in (CoreWebView2KeyEventKind.KeyDown, CoreWebView2KeyEventKind.SystemKeyDown):
+                    return
+                vk = int(args.VirtualKey)
+                key_obj = Keys(vk)
+                from System.Windows.Forms import Control as _WfCtrl
+                mods = _WfCtrl.ModifierKeys
+                is_ctrl = bool(mods & Keys.Control)
+                is_shift = bool(mods & Keys.Shift)
+                is_alt = bool(mods & Keys.Alt)
+                action = match_shortcut(is_ctrl, is_shift, is_alt, str(key_obj))
+                if not action or action == "escape":
+                    return
+                if _dispatch_shortcut_action(action):
+                    args.Handled = True
+            except Exception:
+                pass
+
+        def _on_failed(_s: Any, e: Any) -> None:
+            try:
+                print(
+                    f"[xeno-host] PROCESS FAILED ({ws_id}): kind={e.ProcessFailedKind} reason={e.Reason} exit={e.ExitCode}",
+                    flush=True,
+                )
+            except Exception:
+                pass
+
+            def _recover() -> None:
+                try:
+                    if wv is not None and not wv.IsDisposed:
+                        wv.Reload()
+                        return
+                except Exception:
+                    pass
+                if on_reload_fallback is not None:
+                    try:
+                        on_reload_fallback()
+                    except Exception:
+                        pass
+
+            _ui_dispatch(eff_form, _recover)
+
+        def _on_perm(_s: Any, args: Any) -> None:
+            try:
+                if daily is None:
+                    return
+                origin = str(args.Uri or "")
+                kind = str(args.PermissionKind or "").lower()
+                decision = daily.permission_for(origin, kind)
+                if decision not in ("allow", "block"):
+                    return
+                from Microsoft.Web.WebView2.Core import CoreWebView2PermissionState
+                args.State = (
+                    CoreWebView2PermissionState.Allow
+                    if decision == "allow"
+                    else CoreWebView2PermissionState.Deny
+                )
+                args.Handled = True
+            except Exception:
+                pass
+
+        def _on_download(_s: Any, args: Any) -> None:
+            try:
+                op = args.DownloadOperation
+                if op is None:
+                    return
+                path_holder = [str(args.ResultFilePath or "")]
+                dl_handlers = state_holder.setdefault("_dl_handlers", []) if state_holder is not None else []
+                state_cb_ref: List[Any] = []
+
+                def _record() -> str:
+                    cur_path = str(args.ResultFilePath or path_holder[0] or "")
+                    path_holder[0] = cur_path
+                    state_str = str(op.State)
+                    if daily is not None and cur_path and not private and _ws_persist_allowed(ws_id):
+                        try:
+                            daily.record_download(
+                                str(op.Uri or ""),
+                                cur_path,
+                                state_str,
+                                safe_byte_count(op.TotalBytesToReceive),
+                                safe_byte_count(op.BytesReceived),
+                            )
+                        except Exception as dl_exc:
+                            print(f"[xeno-host] download record error: {dl_exc}", flush=True)
+                    return state_str
+
+                init_state = _record()
+                init_low = init_state.lower()
+                if path_holder[0] and "completed" not in init_low and "interrupted" not in init_low:
+                    with dl_lock:
+                        active_downloads[path_holder[0]] = op
+
+                def _on_state(_s2: Any, _e2: Any) -> None:
+                    try:
+                        st = _record()
+                        st_low = st.lower()
+                        if "completed" in st_low or "interrupted" in st_low:
+                            try:
+                                op.StateChanged -= _on_state
+                            except Exception:
+                                pass
+                            if state_cb_ref and state_cb_ref[0] in dl_handlers:
+                                dl_handlers.remove(state_cb_ref[0])
+                            if path_holder[0]:
+                                with dl_lock:
+                                    active_downloads.pop(path_holder[0], None)
+                    except Exception as st_exc:
+                        print(f"[xeno-host] download state error: {st_exc}", flush=True)
+
+                state_cb_ref.append(_on_state)
+                if "completed" not in init_low and "interrupted" not in init_low:
+                    op.StateChanged += _on_state
+                    dl_handlers.append(_on_state)
+            except Exception as exc:
+                print(f"[xeno-host] download starting error: {exc}", flush=True)
+
+        def _on_fs_element(_s: Any, _e: Any) -> None:
+            try:
+                on = bool(core.ContainsFullScreenElement)
+            except Exception:
+                on = False
+            if eff_form is form:
+                element_fs[0] = on
+                _ui_dispatch(form, lambda: _set_fullscreen(manual_fs[0] or element_fs[0]))
+            else:
+                def _apply_pip_fs() -> None:
+                    try:
+                        if eff_form is None or eff_form.IsDisposed:
+                            return
+                        if on:
+                            eff_form.FormBorderStyle = getattr(FormBorderStyle, "None")
+                            eff_form.WindowState = FormWindowState.Maximized
+                        else:
+                            eff_form.WindowState = FormWindowState.Normal
+                            eff_form.FormBorderStyle = FormBorderStyle.Sizable
+                    except Exception:
+                        pass
+
+                _ui_dispatch(eff_form, _apply_pip_fs)
+
+        sec_tuple = (_on_start, _on_accel, _on_failed, _on_perm, _on_download, _on_fs_element)
+        if state_holder is not None:
+            state_holder["_sec_handlers"] = sec_tuple
+        else:
+            shield_handlers.append(sec_tuple)
+
+        core.NavigationStarting += _on_start
+        try:
+            core.ProcessFailed += _on_failed
+        except Exception:
+            pass
+        try:
+            core.PermissionRequested += _on_perm
+            core.DownloadStarting += _on_download
+        except Exception:
+            pass
+        try:
+            core.ContainsFullScreenElementChanged += _on_fs_element
+        except Exception:
+            pass
+        try:
+            # AcceleratorKeyPressed lives on the WinForms WebView2 control's CoreWebView2Controller in newer SDKs
+            _ctrl = getattr(wv, "CoreWebView2Controller", None)
+            if _ctrl is not None:
+                _ctrl.AcceleratorKeyPressed += _on_accel
+        except Exception:
+            pass
+        _attach_network_shield(core, env)
+        _attach_webview_context_menu(core, env, ws_id, private=private)
+
+        if initial_url:
+            allowed_init, init_reason = _check_onion_nav(initial_url, ws_id)
+            if not allowed_init:
+                msg_i = init_reason or "Navigation to .onion is blocked under this workspace network profile."
+                _ui_dispatch(eff_form, lambda m=msg_i: MessageBox.Show(m, "XENO Network Privacy", MessageBoxButtons.OK, MessageBoxIcon.Warning))
+                return False
+        return True
 
     def _init_tab_webview(tab: Dict[str, Any], initial_url: str, ws_id: str) -> None:
         wv = tab["wv"]
@@ -1408,8 +2667,34 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
                         core.Settings.IsStatusBarEnabled = False
                         try:
                             pw_auto = bool(daily.get_setting("password_autosave", True)) if daily is not None else True
+                            gen_auto = bool(daily.get_setting("general_autofill", True)) if daily is not None else True
                             core.Settings.IsPasswordAutosaveEnabled = pw_auto
-                            core.Settings.IsGeneralAutofillEnabled = True
+                            core.Settings.IsGeneralAutofillEnabled = gen_auto
+                        except Exception:
+                            pass
+                        try:
+                            core.IsMuted = bool(tab.get("muted"))
+                        except Exception:
+                            pass
+                        _apply_site_zoom(wv, initial_url, tab)
+                        try:
+                            _hover_js = (
+                                "(() => {"
+                                "if (window.__xenoHoverInstalled) return;"
+                                "window.__xenoHoverInstalled = true;"
+                                "let last = '';"
+                                "const post = (u) => { if (u === last) return; last = u; "
+                                "try { window.chrome.webview.postMessage({type:'hover_url', url:u}); } catch (_) {} };"
+                                "document.addEventListener('mouseover', (e) => {"
+                                "const a = e.target && e.target.closest ? e.target.closest('a[href]') : null;"
+                                "post(a ? (a.href || '') : '');"
+                                "}, {passive: true, capture: true});"
+                                "document.addEventListener('mouseout', (e) => {"
+                                "if (!e.relatedTarget) post('');"
+                                "}, {passive: true, capture: true});"
+                                "})();"
+                            )
+                            core.AddScriptToExecuteOnDocumentCreatedAsync(_hover_js)
                         except Exception:
                             pass
                         try:
@@ -1421,13 +2706,15 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
                         except Exception:
                             pass
                         try:
-                            from Microsoft.Web.WebView2.Core import CoreWebView2PreferredColorScheme  # type: ignore
+                            from Microsoft.Web.WebView2.Core import CoreWebView2PreferredColorScheme
                             core.Profile.PreferredColorScheme = CoreWebView2PreferredColorScheme.Dark
                         except Exception:
                             pass
 
-                        def _on_start(_s: Any, _e: Any) -> None:
+                        def _on_tab_nav_start(_s: Any, _args: Any) -> None:
                             load_bar.BackColor = _ws_accent_color(current_ws[0])
+                            if current_ws[0] == ws_id and _cur_tabs() and _cur_idx() < len(_cur_tabs()) and _cur_tabs()[_cur_idx()] is tab:
+                                hover_bar.Visible = False
 
                         indexed_urls: Dict[str, float] = {}
 
@@ -1436,11 +2723,13 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
                             try:
                                 ok = bool(e.IsSuccess)
                                 u_now = str(core.Source or tab["url"])
-                                _apply_site_zoom(wv, u_now)
+                                _apply_site_zoom(wv, u_now, tab)
+                                persist_ok = _ws_persist_allowed(ws_id)
                                 print(f"[xeno-host] NAV {'OK' if ok else 'ERR'} ({ws_id}): {u_now}", flush=True)
                                 if (
                                     ok
                                     and daily is not None
+                                    and persist_ok
                                     and not tab.get("private")
                                     and u_now.startswith(("http://", "https://"))
                                     and not u_now.startswith(local_server_url.rstrip("/"))
@@ -1450,13 +2739,15 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
                                         target=lambda u=u_now, t=hist_title: daily.record_visit(u, t),
                                         daemon=True,
                                     ).start()
-                                # Silent background XPv4 semantic auto-indexing for Ctrl+K!
+                                # Silent background XPv4 semantic auto-indexing for Ctrl+K (never for private/non-persist tabs!).
                                 now_t = time.time()
-                                if (
-                                    ok
-                                    and u_now.startswith(("http://", "https://"))
-                                    and not u_now.startswith(local_server_url.rstrip("/"))
-                                    and (now_t - indexed_urls.get(u_now, 0.0)) > 120.0
+                                if ok and should_index_tab(
+                                    u_now,
+                                    private=bool(tab.get("private")),
+                                    local_prefix=local_server_url.rstrip("/"),
+                                    last_indexed_ts=indexed_urls.get(u_now, 0.0),
+                                    now_ts=now_t,
+                                    persist_allowed=persist_ok,
                                 ):
                                     indexed_urls[u_now] = now_t
                                     js = 'JSON.stringify({title: document.title || "", text: (document.body ? document.body.innerText : "").slice(0, 3500)})'
@@ -1475,7 +2766,7 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
                                                         "title": str(info.get("title") or tab["title"] or u_now),
                                                         "text": txt,
                                                     }).encode("utf-8"),
-                                                    headers={"Content-Type": "application/json"},
+                                                    headers=_api_headers({"Content-Type": "application/json"}),
                                                     method="POST",
                                                 )
                                                 urllib.request.urlopen(req, timeout=3.0).read()
@@ -1493,6 +2784,7 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
                             if current_ws[0] == ws_id and _cur_tabs() and _cur_idx() < len(_cur_tabs()) and _cur_tabs()[_cur_idx()] is tab:
                                 url_box.Text = u
                                 _update_lock(u)
+                                _update_star_btn(u)
 
                         def _on_title(_s: Any, _e: Any) -> None:
                             new_t = str(core.DocumentTitle or tab["url"])
@@ -1506,149 +2798,100 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
                                 uri = str(e.Uri or "")
                                 if uri:
                                     e.Handled = True
-                                    add_tab(uri, switch=True, ws_id=ws_id)
+                                    add_tab(uri, switch=True, ws_id=ws_id, private=bool(tab.get("private")))
                             except Exception:
                                 pass
 
                         def _on_favicon(_s: Any, _e: Any) -> None:
+                            if tab.get("private"):
+                                return
                             try:
                                 furi = str(core.FaviconUri or "")
                                 if furi:
                                     tab["favicon_uri"] = furi
+
+                                    def _apply_tab_icon(bmp: Any) -> None:
+                                        if current_ws[0] != ws_id:
+                                            return
+                                        btn = tab.get("_btn")
+                                        if btn is not None and not btn.IsDisposed:
+                                            btn.Image = bmp
+
                                     _fetch_favicon_async(
                                         tab["url"],
                                         favicon_uri=furi,
-                                        on_loaded=lambda _bmp: refresh_sidebar_tabs() if current_ws[0] == ws_id else None,
+                                        on_loaded=_apply_tab_icon,
+                                        private=bool(tab.get("private")),
+                                        ws_id=ws_id,
                                     )
                             except Exception:
                                 pass
 
-                        def _on_failed(_s: Any, e: Any) -> None:
+                        def _on_web_msg(_s: Any, args: Any) -> None:
                             try:
-                                print(
-                                    f"[xeno-host] PROCESS FAILED ({ws_id}): kind={e.ProcessFailedKind} reason={e.Reason} exit={e.ExitCode}",
-                                    flush=True,
-                                )
-                            except Exception:
-                                pass
+                                raw_json = str(args.WebMessageAsJson or "")
+                                if not raw_json:
+                                    return
+                                payload = json.loads(raw_json)
+                                if not isinstance(payload, dict) or payload.get("type") != "hover_url":
+                                    return
+                                clean_u = sanitize_hover_url(payload.get("url"))
 
-                            def _recover() -> None:
-                                try:
-                                    if not wv.IsDisposed:
-                                        wv.Reload()
+                                def _show_hover() -> None:
+                                    if current_ws[0] != ws_id:
                                         return
-                                except Exception:
-                                    pass
-                                try:
-                                    add_tab(tab["url"], switch=True, ws_id=ws_id)
-                                except Exception:
-                                    pass
+                                    tl = _cur_tabs()
+                                    if not tl or _cur_idx() >= len(tl) or tl[_cur_idx()] is not tab:
+                                        return
+                                    if clean_u:
+                                        hover_bar.Text = clean_u
+                                        hover_bar.Visible = True
+                                        hover_bar.BringToFront()
+                                    else:
+                                        hover_bar.Visible = False
 
-                            try:
-                                form.BeginInvoke(System.Action(_recover))
-                            except Exception:
-                                pass
-
-                        def _on_perm(_s: Any, args: Any) -> None:
-                            try:
-                                if daily is None:
-                                    return
-                                origin = str(args.Uri or "")
-                                kind = str(args.PermissionKind or "").lower()
-                                decision = daily.permission_for(origin, kind)
-                                if decision not in ("allow", "block"):
-                                    return
-                                from Microsoft.Web.WebView2.Core import CoreWebView2PermissionState  # type: ignore
-                                args.State = (
-                                    CoreWebView2PermissionState.Allow
-                                    if decision == "allow"
-                                    else CoreWebView2PermissionState.Deny
-                                )
-                                args.Handled = True
-                            except Exception:
-                                pass
-
-                        def _on_download(_s: Any, args: Any) -> None:
-                            try:
-                                if daily is None:
-                                    return
-                                op = args.DownloadOperation
-                                if op is None:
-                                    return
-                                path_holder = [str(args.ResultFilePath or "")]
-
-                                def _record() -> None:
-                                    try:
-                                        daily.record_download(
-                                            str(op.Uri or ""),
-                                            str(args.ResultFilePath or path_holder[0]),
-                                            str(op.State),
-                                            int(op.TotalBytesToReceive),
-                                            int(op.BytesReceived),
-                                        )
-                                    except Exception:
-                                        pass
-
-                                _record()
-
-                                def _on_state(_s2: Any, _e2: Any) -> None:
-                                    path_holder[0] = str(args.ResultFilePath or path_holder[0])
-                                    _record()
-
-                                op.StateChanged += _on_state
-                                tab.setdefault("_dl_handlers", []).append(_on_state)
-                            except Exception:
-                                pass
-
-                        def _on_fs_element(_s: Any, _e: Any) -> None:
-                            try:
-                                on = bool(core.ContainsFullScreenElement)
-                            except Exception:
-                                on = False
-                            element_fs[0] = on
-
-                            def _apply_fs() -> None:
-                                _set_fullscreen(manual_fs[0] or element_fs[0])
-
-                            try:
-                                form.BeginInvoke(System.Action(_apply_fs))
+                                _ui_dispatch(form, _show_hover)
                             except Exception:
                                 pass
 
                         # Keep strong Python references so GC never collects event handlers
-                        tab["_handlers"] = (
-                            _on_start, _on_done, _on_nav, _on_title, _on_new_win, _on_favicon, _on_failed, _on_perm, _on_download, _on_fs_element,
-                        )
-                        core.NavigationStarting += _on_start
+                        tab["_handlers"] = (_on_done, _on_nav, _on_title, _on_new_win, _on_favicon, _on_web_msg)
                         core.NavigationCompleted += _on_done
                         core.SourceChanged += _on_nav
                         core.DocumentTitleChanged += _on_title
                         core.NewWindowRequested += _on_new_win
                         try:
-                            core.ProcessFailed += _on_failed
-                        except Exception:
-                            pass
-                        try:
-                            core.PermissionRequested += _on_perm
-                            core.DownloadStarting += _on_download
-                        except Exception:
-                            pass
-                        try:
-                            core.ContainsFullScreenElementChanged += _on_fs_element
+                            core.WebMessageReceived += _on_web_msg
                         except Exception:
                             pass
                         try:
                             core.FaviconChanged += _on_favicon
                         except Exception:
                             pass
-                        _attach_network_shield(core, env)
-                        _attach_webview_context_menu(core, env, ws_id)
-                        core.Navigate(initial_url)
+
+                        def _tab_crash_fallback() -> None:
+                            try:
+                                add_tab(tab["url"], switch=True, ws_id=ws_id, private=bool(tab.get("private")))
+                            except Exception:
+                                pass
+
+                        if _configure_webview_security(
+                            wv,
+                            core,
+                            env,
+                            ws_id,
+                            bool(tab.get("private")),
+                            initial_url=initial_url,
+                            owner_form=form,
+                            state_holder=tab,
+                            on_nav_start=_on_tab_nav_start,
+                            on_reload_fallback=_tab_crash_fallback,
+                        ):
+                            core.Navigate(initial_url)
                     except Exception as exc:
                         print(f"[xeno-host] _ui_ready error ({initial_url}): {exc}", flush=True)
 
-                if not form.IsDisposed:
-                    form.BeginInvoke(System.Action(_ui_ready))
+                _ui_dispatch(form, _ui_ready)
 
             init_task.ContinueWith(System.Action[System.Threading.Tasks.Task](_after_init))
 
@@ -1675,7 +2918,7 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         if tab.get("sleeping") or tab["wv"] is None:
             return
         core = tab["wv"].CoreWebView2
-        if core is not None:
+        if core is not None and not tab.get("private") and _ws_persist_allowed(target_ws):
             try:
                 cur_url = str(core.Source or tab["url"])
                 cur_title = str(core.DocumentTitle or cur_url)
@@ -1685,15 +2928,22 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
                     try:
                         html = json.loads(str(task_res.Result or '""'))
                         if isinstance(html, str) and html:
+                            body = _build_ingest_dom_payload(cur_url, cur_title, html)
                             req = urllib.request.Request(
                                 local_server_url.rstrip("/") + "/api/ingest-dom",
-                                data=json.dumps({"url": cur_url, "title": cur_title, "html": html[:2_000_000]}).encode("utf-8"),
-                                headers={"Content-Type": "application/json"},
+                                data=body,
+                                headers=_api_headers({"Content-Type": "application/json"}),
                                 method="POST",
                             )
-                            urllib.request.urlopen(req, timeout=5.0).read()
-                    except Exception:
-                        pass
+                            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                                resp.read()
+                                status = int(getattr(resp, "status", 200))
+                                if not (200 <= status < 300):
+                                    print(f"[xeno-host] sleep_tab ingest-dom HTTP {status} for {cur_url}", flush=True)
+                    except urllib.error.HTTPError as http_exc:
+                        print(f"[xeno-host] sleep_tab ingest-dom HTTP {http_exc.code} for {cur_url}: {http_exc.reason}", flush=True)
+                    except Exception as exc:
+                        print(f"[xeno-host] sleep_tab ingest-dom error for {cur_url}: {exc}", flush=True)
 
                 tk.ContinueWith(System.Action[System.Threading.Tasks.Task[System.String]](_save))
             except Exception:
@@ -1729,9 +2979,11 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         _hide_all_primary_webviews()
         if cur["wv"] is not None:
             cur["wv"].Visible = True
-            _apply_site_zoom(cur["wv"], cur["url"])
+            _apply_site_zoom(cur["wv"], cur["url"], cur)
         url_box.Text = cur["url"]
+        hover_bar.Visible = False
         _update_lock(cur["url"])
+        _update_star_btn(cur["url"])
         refresh_sidebar_tabs()
 
     def close_tab(idx: int) -> None:
@@ -1739,8 +2991,9 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         if len(tlist) <= 1:
             return
         t = tlist.pop(idx)
-        closed_tabs.append({"url": str(t.get("url") or ""), "ws_id": current_ws[0], "private": bool(t.get("private"))})
-        del closed_tabs[:-25]
+        if not t.get("private") and _ws_persist_allowed(current_ws[0]):
+            closed_tabs.append({"url": str(t.get("url") or ""), "ws_id": current_ws[0], "private": False})
+            del closed_tabs[:-25]
         try:
             if t["wv"] is not None:
                 primary_host.Controls.Remove(t["wv"])
@@ -1750,6 +3003,10 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         if _cur_idx() >= len(tlist):
             _set_cur_idx(len(tlist) - 1)
         switch_tab(_cur_idx())
+        try:
+            _play_ui_sound("close")
+        except Exception:
+            pass
 
     def reopen_closed_tab() -> None:
         while closed_tabs:
@@ -1786,6 +3043,10 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
             else:
                 refresh_sidebar_tabs()
         _init_tab_webview(tab, url, target_ws)
+        try:
+            _play_ui_sound("tab")
+        except Exception:
+            pass
 
     def add_sleeping_tab(url: str, ws_id: str) -> None:
         workspace_tabs[ws_id].append({
@@ -1810,7 +3071,7 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
             ws_session = os.path.join(workspace_profile_dir(profile_dir, ws_id), "session_tabs.json")
             saved, saved_active = load_session_state(ws_session)
             if saved:
-                for u in saved[:8]:
+                for u in saved:
                     add_sleeping_tab(u, ws_id)
                 workspace_active[ws_id] = max(0, min(len(workspace_tabs[ws_id]) - 1, saved_active))
                 switch_tab(workspace_active[ws_id])
@@ -1828,6 +3089,15 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         if not tlist:
             return
         u = _normalize_nav_url(raw, str(daily.get_setting("search_engine") or "") if daily is not None else "")
+        allowed_onion, onion_reason = _check_onion_nav(u, current_ws[0])
+        if not allowed_onion:
+            MessageBox.Show(
+                onion_reason or "Navigation to .onion is blocked under this workspace network profile.",
+                "XENO Network Privacy",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning,
+            )
+            return
         cur = tlist[_cur_idx()]
         cur["last_active_ts"] = time.time()
         if cur.get("sleeping"):
@@ -1837,6 +3107,7 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         cur["url"] = u
         url_box.Text = u
         _update_lock(u)
+        _update_star_btn(u)
         try:
             if cur["wv"] is not None and cur["wv"].CoreWebView2 is not None:
                 cur["wv"].CoreWebView2.Navigate(u)
@@ -1850,15 +3121,33 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         cur = tlist[_cur_idx()]
         ws_id = current_ws[0]
         bms = load_workspace_bookmarks(profile_dir, ws_id)
-        if not any(b.get("url") == cur["url"] for b in bms):
-            bms.insert(0, {"title": (cur["title"] or cur["url"])[:20], "url": cur["url"]})
-            save_workspace_bookmarks(profile_dir, ws_id, bms)
-            refresh_workspace_bookmarks()
+        updated, _added = toggle_bookmark(bms, cur["url"], title=cur.get("title") or cur["url"])
+        save_workspace_bookmarks(profile_dir, ws_id, updated)
+        refresh_workspace_bookmarks()
+        _update_star_btn(cur["url"])
 
     # --- Native Split-View (2 live WebView2 panes side-by-side) ---
-    def _ensure_split_webview(initial_url: str) -> None:
+    def _ensure_split_webview(initial_url: str, private: Optional[bool] = None) -> None:
         ws_id = current_ws[0]
-        if split_wv_holder["wv"] is not None and split_wv_holder["ws"] == ws_id:
+        if private is None:
+            tl = _cur_tabs()
+            use_private = bool(tl[_cur_idx()].get("private")) if tl and _cur_idx() < len(tl) else False
+        else:
+            use_private = bool(private)
+        if (
+            split_wv_holder["wv"] is not None
+            and split_wv_holder["ws"] == ws_id
+            and bool(split_wv_holder.get("private")) == use_private
+        ):
+            allowed_nav, nav_reason = _check_onion_nav(initial_url, ws_id)
+            if not allowed_nav:
+                MessageBox.Show(
+                    nav_reason or "Navigation to .onion is blocked under this workspace network profile.",
+                    "XENO Network Privacy",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning,
+                )
+                return
             try:
                 if split_wv_holder["wv"].CoreWebView2 is not None:
                     split_wv_holder["wv"].CoreWebView2.Navigate(initial_url)
@@ -1877,23 +3166,52 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         split_wv_host.Controls.Add(swv)
         split_wv_holder["wv"] = swv
         split_wv_holder["ws"] = ws_id
+        split_wv_holder["private"] = use_private
 
         def _with_env(env: Any) -> None:
-            t_init = swv.EnsureCoreWebView2Async(env)
+            try:
+                if swv.IsDisposed:
+                    return
+                if use_private:
+                    opts = env.CreateCoreWebView2ControllerOptions()
+                    opts.IsInPrivateModeEnabled = True
+                    split_wv_holder["_controller_options"] = opts
+                    t_init = swv.EnsureCoreWebView2Async(env, opts)
+                else:
+                    split_wv_holder.pop("_controller_options", None)
+                    t_init = swv.EnsureCoreWebView2Async(env)
+            except Exception as exc:
+                print(f"[xeno-host] split EnsureCoreWebView2Async error: {exc}", flush=True)
+                return
 
             def _ready(_t: Any) -> None:
                 def _ui() -> None:
                     try:
+                        if swv.IsDisposed:
+                            return
                         swv.DefaultBackgroundColor = c_bg
                         core = swv.CoreWebView2
                         if core is not None:
-                            core.SourceChanged += lambda _s, _e: setattr(split_url_box, "Text", str(core.Source or ""))
-                            _attach_network_shield(core, env)
-                            _attach_webview_context_menu(core, env, ws_id)
-                            core.Navigate(initial_url)
-                    except Exception:
-                        pass
-                form.BeginInvoke(System.Action(_ui))
+                            def _on_split_src(_s: Any, _e: Any) -> None:
+                                if not split_url_box.IsDisposed:
+                                    split_url_box.Text = str(core.Source or "")
+
+                            split_wv_holder["_src_handler"] = _on_split_src
+                            core.SourceChanged += _on_split_src
+                            if _configure_webview_security(
+                                swv,
+                                core,
+                                env,
+                                ws_id,
+                                use_private,
+                                initial_url=initial_url,
+                                owner_form=form,
+                                state_holder=split_wv_holder,
+                            ):
+                                core.Navigate(initial_url)
+                    except Exception as exc:
+                        print(f"[xeno-host] split _ui error: {exc}", flush=True)
+                _ui_dispatch(form, _ui)
 
             t_init.ContinueWith(System.Action[System.Threading.Tasks.Task](_ready))
 
@@ -1905,32 +3223,42 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         btn_split.BackColor = c_active if split_open[0] else c_btn
         if split_open[0]:
             try:
-                split_container.SplitterDistance = max(320, split_container.Width // 2)
+                split_container.SplitterDistance = max(px(320), split_container.Width // 2)
             except Exception:
                 pass
-            _ensure_split_webview(_normalize_nav_url(split_url_box.Text))
+            tl = _cur_tabs()
+            cur_priv = bool(tl[_cur_idx()].get("private")) if tl and _cur_idx() < len(tl) else False
+            _ensure_split_webview(_normalize_nav_url(split_url_box.Text), private=cur_priv)
             _resize_url_box()
 
     # --- Floating Always-on-Top Picture-in-Picture (PiP) ---
-    def open_floating_pip(_s: Any = None, _e: Any = None) -> None:
+    def open_floating_pip(_s: Any = None, _e: Any = None, private: Optional[bool] = None) -> None:
         tlist = _cur_tabs()
         if not tlist:
             return
         cur = tlist[_cur_idx()]
         pip_url = cur["url"]
         ws_id = current_ws[0]
+        pip_private = bool(cur.get("private")) if private is None else bool(private)
 
         pf = Form()
-        pf.Text = f"📺 XENO PiP — {(cur['title'] or pip_url)[:36]}"
-        pf.Size = Size(540, 330)
-        pf.MinimumSize = Size(320, 200)
+        pf_prefix = "🕶 XENO PiP" if pip_private else "📺 XENO PiP"
+        pf.Text = f"{pf_prefix} — {(cur['title'] or pip_url)[:36]}"
+        pf.Size = Size(px(540), px(330))
+        pf.MinimumSize = Size(px(320), px(200))
         pf.BackColor = c_bg
         pf.ForeColor = c_text
         pf.TopMost = True
+        try:
+            if form.Icon is not None:
+                pf.Icon = form.Icon
+        except Exception:
+            pass
+        pf.HandleCreated += lambda _s2, _e2: _apply_dwm_dark_to_hwnd(int(pf.Handle.ToInt64()))
 
         pbar = FlowLayoutPanel()
         pbar.Dock = DockStyle.Top
-        pbar.Height = 28
+        pbar.Height = px(28)
         pbar.BackColor = c_bar
         pbar.FlowDirection = FlowDirection.LeftToRight
         pbar.WrapContents = False
@@ -1951,7 +3279,7 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         def _return_tab(_s2: Any, _e2: Any) -> None:
             try:
                 u_now = str(pwv.CoreWebView2.Source or pip_url) if pwv.CoreWebView2 is not None else pip_url
-                add_tab(u_now, switch=True, ws_id=ws_id)
+                add_tab(u_now, switch=True, ws_id=ws_id, private=pip_private)
                 pf.Close()
             except Exception:
                 pass
@@ -1968,29 +3296,72 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         pwv.DefaultBackgroundColor = c_bg
         pf.Controls.Add(pwv)
         pf.Controls.Add(pbar)
+        pf_opts_ref: List[Any] = []
+
+        pf_state: Dict[str, Any] = {}
+
+        def _pip_closed(_s2: Any, _e2: Any) -> None:
+            try:
+                if pf in pip_forms:
+                    pip_forms.remove(pf)
+            except ValueError:
+                pass
+            try:
+                if not pwv.IsDisposed:
+                    pwv.Dispose()
+            except Exception:
+                pass
 
         def _pip_shown(_s2: Any, _e2: Any) -> None:
             _apply_dwm_dark_to_hwnd(int(pf.Handle.ToInt64()))
 
             def _with_env(env: Any) -> None:
-                ti = pwv.EnsureCoreWebView2Async(env)
+                if pf.IsDisposed or pwv.IsDisposed:
+                    return
+                if pip_private:
+                    opts = env.CreateCoreWebView2ControllerOptions()
+                    opts.IsInPrivateModeEnabled = True
+                    pf_opts_ref.append(opts)
+                    ti = pwv.EnsureCoreWebView2Async(env, opts)
+                else:
+                    ti = pwv.EnsureCoreWebView2Async(env)
 
-                def _done(_t: Any) -> None:
+                def _done(t_init: Any) -> None:
+                    try:
+                        if t_init.IsFaulted:
+                            print(f"[xeno-host] pip EnsureCoreWebView2Async faulted: {t_init.Exception}", flush=True)
+                            return
+                    except Exception:
+                        pass
+
                     def _ui() -> None:
                         try:
+                            if pwv.IsDisposed:
+                                return
                             pwv.DefaultBackgroundColor = c_bg
                             if pwv.CoreWebView2 is not None:
-                                _attach_network_shield(pwv.CoreWebView2, env)
-                                _attach_webview_context_menu(pwv.CoreWebView2, env, ws_id)
-                                pwv.CoreWebView2.Navigate(pip_url)
-                        except Exception:
-                            pass
-                    pf.BeginInvoke(System.Action(_ui))
+                                if _configure_webview_security(
+                                    pwv,
+                                    pwv.CoreWebView2,
+                                    env,
+                                    ws_id,
+                                    pip_private,
+                                    initial_url=pip_url,
+                                    owner_form=pf,
+                                    state_holder=pf_state,
+                                ):
+                                    pwv.CoreWebView2.Navigate(pip_url)
+                                    print(f"[xeno-host] PIP NAV OK: {pip_url}", flush=True)
+                        except Exception as exc:
+                            print(f"[xeno-host] pip _ui error: {exc}", flush=True)
+                    _ui_dispatch(pf, _ui)
 
+                pf_state["_init_task"] = ti
                 ti.ContinueWith(System.Action[System.Threading.Tasks.Task](_done))
 
             _get_or_create_env(ws_id, _with_env)
 
+        pf.FormClosed += _pip_closed
         pf.Shown += _pip_shown
         pip_forms.append(pf)
         pf.Show()
@@ -2000,6 +3371,15 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         if not tlist:
             return
         cur = tlist[_cur_idx()]
+        ws_id = current_ws[0]
+        if cur.get("private") or not _ws_persist_allowed(ws_id):
+            MessageBox.Show(
+                "Reader extraction is disabled for Private and ephemeral/Tor workspaces.",
+                "XENO Privacy",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information,
+            )
+            return
         if cur["wv"] is None or cur["wv"].CoreWebView2 is None:
             return
         core = cur["wv"].CoreWebView2
@@ -2011,17 +3391,25 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
             try:
                 html = json.loads(str(t.Result or '""'))
                 if isinstance(html, str) and html:
+                    body = _build_ingest_dom_payload(cur_url, cur_title, html)
                     req = urllib.request.Request(
                         local_server_url.rstrip("/") + "/api/ingest-dom",
-                        data=json.dumps({"url": cur_url, "title": cur_title, "html": html[:2_000_000]}).encode("utf-8"),
-                        headers={"Content-Type": "application/json"},
+                        data=body,
+                        headers=_api_headers({"Content-Type": "application/json"}),
                         method="POST",
                     )
-                    urllib.request.urlopen(req, timeout=8.0).read()
+                    with urllib.request.urlopen(req, timeout=8.0) as resp:
+                        resp.read()
+                        status = int(getattr(resp, "status", 200))
+                        if not (200 <= status < 300):
+                            print(f"[xeno-host] extract ingest-dom HTTP {status} for {cur_url}", flush=True)
+                            return
                     reader_url = local_server_url.rstrip("/") + "/?open=" + urllib.parse.quote(cur_url, safe="")
-                    form.BeginInvoke(System.Action(lambda: add_tab(reader_url, switch=True)))
-            except Exception:
-                pass
+                    _ui_dispatch(form, lambda: add_tab(reader_url, switch=True))
+            except urllib.error.HTTPError as http_exc:
+                print(f"[xeno-host] extract ingest-dom HTTP {http_exc.code} for {cur_url}: {http_exc.reason}", flush=True)
+            except Exception as exc:
+                print(f"[xeno-host] extract ingest-dom error for {cur_url}: {exc}", flush=True)
 
         task.ContinueWith(System.Action[System.Threading.Tasks.Task[System.String]](_done))
 
@@ -2029,6 +3417,11 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         sidebar_panel.Visible = not sidebar_panel.Visible
         host_prefs["sidebar_visible"] = bool(sidebar_panel.Visible)
         save_host_prefs(profile_dir, host_prefs)
+        try:
+            if url_suggest.Visible:
+                _hide_suggest()
+        except Exception:
+            pass
         _resize_url_box()
 
     def _set_fullscreen(on: bool) -> None:
@@ -2068,22 +3461,22 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         pal = Form()
         pal.FormBorderStyle = getattr(FormBorderStyle, "None")
         pal.StartPosition = FormStartPosition.CenterParent
-        pal.Size = Size(680, 420)
+        pal.Size = Size(px(680), px(420))
         pal.BackColor = Color.FromArgb(14, 17, 25)
         pal.ForeColor = c_text
         pal.TopMost = True
-        pal.Padding = Padding(12, 12, 12, 12)
+        pal.Padding = Padding(px(12), px(12), px(12), px(12))
 
         hdr = Label()
         hdr.Dock = DockStyle.Top
-        hdr.Height = 22
+        hdr.Height = px(22)
         hdr.Text = "⌘K  XENO COMMAND PALETTE & XPv4 SEMANTIC SEARCH  (Enter = Go · Esc = Close)"
         hdr.ForeColor = c_brass
         hdr.Font = f_small
 
         qbox = TextBox()
         qbox.Dock = DockStyle.Top
-        qbox.Height = 30
+        qbox.Height = px(30)
         qbox.BackColor = c_bg
         qbox.ForeColor = c_text
         qbox.Font = f_mono
@@ -2095,40 +3488,70 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         lbox.ForeColor = c_text
         lbox.Font = f_ui
         lbox.BorderStyle = getattr(BorderStyle, "None")
-        lbox.ItemHeight = 26
+        lbox.ItemHeight = px(26)
 
         pal.Controls.Add(lbox)
         pal.Controls.Add(qbox)
         pal.Controls.Add(hdr)
 
         items_state: List[Dict[str, Any]] = []
+        xpv4_gen = [0]
+        debounce_timer = Timer()
+        debounce_timer.Interval = 150
 
         def _render_list(history_hits: Optional[List[Dict[str, Any]]] = None) -> None:
             res = build_command_palette_results(qbox.Text, workspace_tabs, history_hits=history_hits)
             items_state.clear()
             items_state.extend(res)
-            lbox.Items.Clear()
-            for r in items_state:
-                lbox.Items.Add(r["label"])
-            if lbox.Items.Count > 0:
-                lbox.SelectedIndex = 0
+            lbox.BeginUpdate()
+            try:
+                lbox.Items.Clear()
+                for r in items_state:
+                    lbox.Items.Add(r["label"])
+                if lbox.Items.Count > 0:
+                    lbox.SelectedIndex = 0
+            finally:
+                lbox.EndUpdate()
 
-        def _fetch_xpv4(q_text: str) -> None:
+        def _fetch_xpv4(q_text: str, gen: int) -> None:
             if len(q_text.strip()) < 2:
                 return
             try:
                 u = local_server_url.rstrip("/") + "/api/search?q=" + urllib.parse.quote(q_text.strip())
-                with urllib.request.urlopen(u, timeout=2.0) as resp:
+                req = urllib.request.Request(u, headers=_api_headers())
+                with urllib.request.urlopen(req, timeout=2.0) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
                 hits = data.get("results") or []
-                if hits and not pal.IsDisposed:
-                    pal.BeginInvoke(System.Action(lambda: _render_list(hits)))
+                if hits and gen == xpv4_gen[0] and not pal.IsDisposed:
+                    def _refresh_if_gen(h_arg: List[Dict[str, Any]] = hits, g_arg: int = gen) -> None:
+                        if g_arg == xpv4_gen[0]:
+                            _render_list(h_arg)
+
+                    _ui_dispatch(pal, _refresh_if_gen)
             except Exception:
                 pass
 
+        def _on_debounce_tick(_s2: Any, _e2: Any) -> None:
+            debounce_timer.Stop()
+            if pal.IsDisposed:
+                return
+            threading.Thread(target=_fetch_xpv4, args=(qbox.Text, xpv4_gen[0]), daemon=True).start()
+
+        debounce_timer.Tick += _on_debounce_tick
+
         def _on_text(_s2: Any, _e2: Any) -> None:
+            xpv4_gen[0] += 1
             _render_list()
-            threading.Thread(target=_fetch_xpv4, args=(qbox.Text,), daemon=True).start()
+            debounce_timer.Stop()
+            if len(qbox.Text.strip()) >= 2:
+                debounce_timer.Start()
+
+        def _pal_closed(_s2: Any, _e2: Any) -> None:
+            try:
+                debounce_timer.Stop()
+                debounce_timer.Dispose()
+            except Exception:
+                pass
 
         def _execute_selected() -> None:
             idx = lbox.SelectedIndex
@@ -2178,6 +3601,10 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
                     _zoom_active(0.0)
                 elif cid == "open_settings":
                     open_settings_dialog()
+                elif cid == "open_permissions":
+                    open_permissions_dialog()
+                elif cid == "clear_data":
+                    open_clear_data_dialog()
                 elif cid == "open_history":
                     open_history_dialog()
                 elif cid == "open_downloads":
@@ -2207,14 +3634,19 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
                 e2.SuppressKeyPress = True
                 lbox.SelectedIndex = (lbox.SelectedIndex - 1) % lbox.Items.Count
 
+        def _on_pal_shown(_s2: Any, _e2: Any) -> None:
+            _render_list()
+            qbox.Focus()
+
         qbox.TextChanged += _on_text
         qbox.KeyDown += _pal_keydown
         lbox.DoubleClick += lambda _s2, _e2: _execute_selected()
         lbox.KeyDown += _pal_keydown
-        pal.Shown += lambda _s2, _e2: (_render_list(), qbox.Focus())
+        pal.FormClosed += _pal_closed
+        pal.Shown += _on_pal_shown
         pal.ShowDialog(form)
 
-    # --- Daily-driver dialogs: Settings / History / Downloads / Private tab ---
+    # --- Daily-driver dialogs: Settings / Permissions / Clear Data / History / Downloads ---
     def _dialog_form(title: str, w: int, h: int) -> Any:
         d = Form()
         d.Text = title
@@ -2226,6 +3658,13 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         d.MinimizeBox = False
         d.MaximizeBox = False
         d.FormBorderStyle = FormBorderStyle.FixedDialog
+        try:
+            if form.Icon is not None:
+                d.Icon = form.Icon
+        except Exception:
+            pass
+        d.HandleCreated += lambda _s2, _e2: _apply_dwm_dark_to_hwnd(int(d.Handle.ToInt64()))
+        d.Shown += lambda _s2, _e2: _apply_dwm_dark_to_hwnd(int(d.Handle.ToInt64()))
         return d
 
     def _apply_live_settings() -> None:
@@ -2237,24 +3676,297 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         except Exception:
             dl = os.path.join(profile_dir, "downloads")
         pw = bool(daily.get_setting("password_autosave", True))
+        gen = bool(daily.get_setting("general_autofill", True))
         for tlist in workspace_tabs.values():
             for t in tlist:
                 wv2 = t.get("wv")
                 try:
-                    if wv2 is not None and wv2.CoreWebView2 is not None:
-                        wv2.CoreWebView2.Profile.DefaultDownloadFolderPath = dl
-                        wv2.CoreWebView2.Settings.IsPasswordAutosaveEnabled = pw
+                    if wv2 is not None and not wv2.IsDisposed:
+                        _apply_site_zoom(wv2, str(t.get("url") or ""))
+                        if wv2.CoreWebView2 is not None:
+                            wv2.CoreWebView2.Profile.DefaultDownloadFolderPath = dl
+                            wv2.CoreWebView2.Settings.IsPasswordAutosaveEnabled = pw
+                            wv2.CoreWebView2.Settings.IsGeneralAutofillEnabled = gen
                 except Exception:
                     pass
 
-    def open_settings_dialog(_s: Any = None, _e: Any = None) -> None:
-        d = _dialog_form("XENO Settings", 760, 400)
+    def open_permissions_dialog(_s: Any = None, _e: Any = None) -> None:
+        d = _dialog_form("XENO Site Permissions", 780, 480)
+        lb = ListBox()
+        lb.Dock = DockStyle.Fill
+        lb.BackColor = c_bg
+        lb.ForeColor = c_text
+        lb.Font = f_mono
+        lb.BorderStyle = BorderStyle.FixedSingle
+
+        add_bar = Panel()
+        add_bar.Dock = DockStyle.Top
+        add_bar.Height = px(42)
+        add_bar.BackColor = c_bar
+        tb_origin = TextBox()
+        tb_origin.SetBounds(px(8), px(9), px(310), px(24))
+        tb_origin.BackColor = c_bg
+        tb_origin.ForeColor = c_text
+        tb_origin.Font = f_mono
+        tb_origin.BorderStyle = BorderStyle.FixedSingle
+        tb_origin.Text = (
+            _site_origin(_cur_tabs()[_cur_idx()]["url"])
+            if _cur_tabs() and _cur_idx() < len(_cur_tabs())
+            else "https://"
+        )
+        tb_kind = TextBox()
+        tb_kind.SetBounds(px(326), px(9), px(150), px(24))
+        tb_kind.BackColor = c_bg
+        tb_kind.ForeColor = c_text
+        tb_kind.Font = f_mono
+        tb_kind.BorderStyle = BorderStyle.FixedSingle
+        tb_kind.Text = "camera"
+        cb_dec = ComboBox()
+        cb_dec.DropDownStyle = ComboBoxStyle.DropDownList
+        cb_dec.SetBounds(px(484), px(9), px(96), px(24))
+        cb_dec.BackColor = c_bg
+        cb_dec.ForeColor = c_text
+        cb_dec.Items.Add("allow")
+        cb_dec.Items.Add("block")
+        cb_dec.SelectedIndex = 0
+        b_add = make_btn("Add / Set", 104, fg=c_emerald, height=26, font=f_small)
+        b_add.SetBounds(px(590), px(8), px(104), px(26))
+        add_bar.Controls.Add(tb_origin)
+        add_bar.Controls.Add(tb_kind)
+        add_bar.Controls.Add(cb_dec)
+        add_bar.Controls.Add(b_add)
+
+        bottom = Panel()
+        bottom.Dock = DockStyle.Bottom
+        bottom.Height = px(44)
+        items_state: List[Dict[str, str]] = []
+
+        def _refresh() -> None:
+            items_state[:] = daily.list_permissions() if daily is not None else []
+            lb.BeginUpdate()
+            try:
+                lb.Items.Clear()
+                for it in items_state:
+                    lb.Items.Add(f"{it['decision'].upper():<6}  {it['kind']:<18}  {it['origin']}")
+            finally:
+                lb.EndUpdate()
+
+        def _add(_s2: Any = None, _e2: Any = None) -> None:
+            if daily is None:
+                return
+            try:
+                daily.set_permission(tb_origin.Text.strip(), tb_kind.Text.strip(), str(cb_dec.SelectedItem or "allow"))
+                _refresh()
+            except Exception as exc:
+                MessageBox.Show(str(exc), "XENO Permissions", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+
+        def _toggle(_s2: Any = None, _e2: Any = None) -> None:
+            idx = lb.SelectedIndex
+            if daily is None or not (0 <= idx < len(items_state)):
+                return
+            it = items_state[idx]
+            new_dec = "block" if it["decision"] == "allow" else "allow"
+            daily.set_permission(it["origin"], it["kind"], new_dec)
+            _refresh()
+
+        def _remove(_s2: Any = None, _e2: Any = None) -> None:
+            idx = lb.SelectedIndex
+            if daily is None or not (0 <= idx < len(items_state)):
+                return
+            it = items_state[idx]
+            daily.remove_permission(it["origin"], it["kind"])
+            _refresh()
+
+        def _clear(_s2: Any = None, _e2: Any = None) -> None:
+            if daily is None:
+                return
+            if MessageBox.Show("Clear all site permissions?", "XENO", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes:
+                daily.clear_permissions()
+                _refresh()
+
+        b_add.Click += _add
+        b_toggle = make_btn("Toggle", 100, fg=c_cyan, height=30)
+        b_toggle.SetBounds(px(8), px(6), px(100), px(30))
+        b_toggle.Click += _toggle
+        b_rem = make_btn("Remove", 100, fg=c_amber, height=30)
+        b_rem.SetBounds(px(116), px(6), px(100), px(30))
+        b_rem.Click += _remove
+        b_clear = make_btn("Clear all", 100, fg=c_amber, height=30)
+        b_clear.SetBounds(px(224), px(6), px(100), px(30))
+        b_clear.Click += _clear
+        b_close = make_btn("Close", 90, fg=c_muted, height=30)
+        b_close.SetBounds(px(668), px(6), px(90), px(30))
+        b_close.Click += lambda _s2, _e2: d.Close()
+        bottom.Controls.Add(b_toggle)
+        bottom.Controls.Add(b_rem)
+        bottom.Controls.Add(b_clear)
+        bottom.Controls.Add(b_close)
+        d.CancelButton = b_close
+        d.Controls.Add(lb)
+        d.Controls.Add(bottom)
+        d.Controls.Add(add_bar)
+        d.Shown += lambda _s2, _e2: _refresh()
+        d.ShowDialog(form)
+
+    def open_clear_data_dialog(_s: Any = None, _e: Any = None) -> None:
+        d = _dialog_form("Clear Browsing Data (Ctrl+Shift+Delete)", 520, 310)
         panel = Panel()
         panel.Dock = DockStyle.Fill
         d.Controls.Add(panel)
+
+        chk_hist = CheckBox()
+        chk_hist.Text = "Browsing history"
+        chk_hist.Checked = True
+        chk_hist.SetBounds(px(24), px(20), px(440), px(26))
+        chk_hist.ForeColor = c_text
+
+        chk_dl = CheckBox()
+        chk_dl.Text = "Download history"
+        chk_dl.Checked = False
+        chk_dl.SetBounds(px(24), px(52), px(440), px(26))
+        chk_dl.ForeColor = c_text
+
+        chk_perm = CheckBox()
+        chk_perm.Text = "Site permissions (camera, mic, etc.)"
+        chk_perm.Checked = False
+        chk_perm.SetBounds(px(24), px(84), px(440), px(26))
+        chk_perm.ForeColor = c_text
+
+        chk_site = CheckBox()
+        chk_site.Text = "Cache, cookies & site data (loaded workspaces only — signs you out)"
+        chk_site.Checked = False
+        chk_site.SetBounds(px(24), px(116), px(468), px(26))
+        chk_site.ForeColor = c_amber
+
+        status_lbl = Label()
+        status_lbl.Text = ""
+        status_lbl.SetBounds(px(24), px(152), px(468), px(50))
+        status_lbl.ForeColor = c_cyan
+        status_lbl.Font = f_small
+
+        b_clear = make_btn("Clear selected", 136, fg=c_amber, height=32)
+        b_clear.SetBounds(px(24), px(214), px(136), px(32))
+        b_close = make_btn("Close", 96, fg=c_muted, height=32)
+        b_close.SetBounds(px(396), px(214), px(96), px(32))
+        b_close.Click += lambda _s2, _e2: d.Close()
+
+        def _do_clear(_s2: Any = None, _e2: Any = None) -> None:
+            plan = build_clear_plan(
+                history=bool(chk_hist.Checked),
+                downloads=bool(chk_dl.Checked),
+                permissions=bool(chk_perm.Checked),
+                site_data=bool(chk_site.Checked),
+            )
+            if not any(plan.values()):
+                status_lbl.Text = "Nothing selected."
+                return
+            if plan["clear_site_data"]:
+                if MessageBox.Show(
+                    "Clear cache, cookies and site data for all currently loaded workspaces? Unopened/sleeping workspaces will not be cleared.",
+                    "XENO",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning,
+                ) != DialogResult.Yes:
+                    return
+            done_parts: List[str] = []
+            if daily is not None:
+                if plan["clear_history"]:
+                    daily.clear_history()
+                    done_parts.append("history")
+                if plan["clear_downloads"]:
+                    daily.clear_downloads()
+                    done_parts.append("downloads")
+                if plan["clear_permissions"]:
+                    daily.clear_permissions()
+                    done_parts.append("permissions")
+            if plan["clear_site_data"]:
+                unique_profiles: Dict[str, Any] = {}
+                for wid_p, tlist_p in workspace_tabs.items():
+                    if wid_p in unique_profiles:
+                        continue
+                    for t_p in tlist_p:
+                        wv_p = t_p.get("wv")
+                        try:
+                            if wv_p is not None and not wv_p.IsDisposed and wv_p.CoreWebView2 is not None:
+                                unique_profiles[wid_p] = wv_p.CoreWebView2.Profile
+                                break
+                        except Exception:
+                            pass
+                cleared_names = sorted(unique_profiles.keys())
+                unloaded_names = sorted(wid_p for wid_p in workspace_tabs.keys() if wid_p not in unique_profiles)
+                unloaded_note = (
+                    f" Not loaded (skipped): {', '.join(unloaded_names)}."
+                    if unloaded_names
+                    else ""
+                )
+                if not unique_profiles:
+                    status_lbl.Text = (
+                        f"Cleared: {', '.join(done_parts) or 'none'}."
+                        f" No live workspace profiles loaded.{unloaded_note}"
+                    )
+                    return
+                clear_lock = threading.Lock()
+                remaining = [len(unique_profiles)]
+                failed: List[str] = []
+                status_lbl.Text = f"Clearing site data for: {', '.join(cleared_names)}..."
+                for wid_p, prof_p in unique_profiles.items():
+                    try:
+                        tk = prof_p.ClearBrowsingDataAsync()
+
+                        def _on_cleared(t_res: Any, w_name: str = wid_p) -> None:
+                            err_flag = bool(getattr(t_res, "IsFaulted", False))
+                            if err_flag:
+                                print(f"[xeno-host] ClearBrowsingData fault ({w_name}): {t_res.Exception}", flush=True)
+                            with clear_lock:
+                                if err_flag:
+                                    failed.append(w_name)
+                                remaining[0] -= 1
+                                rem_now = remaining[0]
+                                fail_list = list(failed)
+                            if rem_now <= 0:
+                                ok_ws = [w for w in cleared_names if w not in fail_list]
+                                parts_txt = ", ".join(done_parts + ([f"site data ({', '.join(ok_ws)})"] if ok_ws else []))
+                                summary = f"Cleared: {parts_txt or 'none'}."
+                                if fail_list:
+                                    summary += f" Failed: {', '.join(fail_list)}."
+                                summary += unloaded_note
+                                _ui_dispatch(d, lambda s=summary: setattr(status_lbl, "Text", s))
+
+                        tk.ContinueWith(System.Action[System.Threading.Tasks.Task](_on_cleared))
+                    except Exception as exc:
+                        with clear_lock:
+                            failed.append(wid_p)
+                            remaining[0] -= 1
+                        print(f"[xeno-host] ClearBrowsingData error ({wid_p}): {exc}", flush=True)
+                with clear_lock:
+                    rem_after = remaining[0]
+                    fail_after = list(failed)
+                if rem_after <= 0:
+                    ok_ws = [w for w in cleared_names if w not in fail_after]
+                    parts_txt = ", ".join(done_parts + ([f"site data ({', '.join(ok_ws)})"] if ok_ws else []))
+                    summary_now = f"Cleared: {parts_txt or 'none'}."
+                    if fail_after:
+                        summary_now += f" Failed: {', '.join(fail_after)}."
+                    status_lbl.Text = summary_now + unloaded_note
+            else:
+                status_lbl.Text = "Cleared: " + ", ".join(done_parts) + "."
+
+        b_clear.Click += _do_clear
+        for c in (chk_hist, chk_dl, chk_perm, chk_site, status_lbl, b_clear, b_close):
+            panel.Controls.Add(c)
+        d.AcceptButton = b_clear
+        d.CancelButton = b_close
+        d.ShowDialog(form)
+
+    def open_settings_dialog(_s: Any = None, _e: Any = None) -> None:
+        d = _dialog_form("XENO Settings", 760, 700)
+        panel = Panel()
+        panel.Dock = DockStyle.Fill
+        panel.AutoScroll = True
+        d.Controls.Add(panel)
         entries = [
             ("search_engine", "Search engine ({q})"),
-            ("home_page", "Home page"),
+            ("home_page", "Home page (http/https)"),
             ("download_dir", "Download folder"),
         ]
         boxes: Dict[str, Any] = {}
@@ -2277,34 +3989,70 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
             panel.Controls.Add(lbl)
             panel.Controls.Add(tb)
             boxes[key] = tb
-            y += 38
+            y += 36
+
+        # Startup mode + Default zoom row
+        lbl_startup = Label()
+        lbl_startup.Text = "On startup"
+        lbl_startup.SetBounds(px(14), px(y + 4), px(190), px(22))
+        lbl_startup.ForeColor = c_muted
+        cb_startup = ComboBox()
+        cb_startup.DropDownStyle = ComboBoxStyle.DropDownList
+        cb_startup.SetBounds(px(210), px(y), px(180), px(24))
+        cb_startup.BackColor = c_bg
+        cb_startup.ForeColor = c_text
+        for mode in ("restore", "home", "ask"):
+            cb_startup.Items.Add(mode)
+        cur_startup = str(daily.get_setting("startup", "restore") if daily is not None else "restore")
+        cb_startup.SelectedIndex = ("restore", "home", "ask").index(cur_startup) if cur_startup in ("restore", "home", "ask") else 0
+
+        lbl_zoom = Label()
+        lbl_zoom.Text = "Default zoom (0.25–5.0)"
+        lbl_zoom.SetBounds(px(420), px(y + 4), px(180), px(22))
+        lbl_zoom.ForeColor = c_muted
+        tb_zoom = TextBox()
+        tb_zoom.SetBounds(px(610), px(y), px(120), px(24))
+        tb_zoom.BackColor = c_bg
+        tb_zoom.ForeColor = c_text
+        tb_zoom.BorderStyle = BorderStyle.FixedSingle
+        tb_zoom.Font = f_mono
+        tb_zoom.Text = str(_default_zoom())
+        panel.Controls.Add(lbl_startup)
+        panel.Controls.Add(cb_startup)
+        panel.Controls.Add(lbl_zoom)
+        panel.Controls.Add(tb_zoom)
+        y += 38
+
         chk = CheckBox()
         chk.Text = "Save passwords"
-        chk.SetBounds(px(210), px(y), px(220), px(24))
+        chk.SetBounds(px(210), px(y), px(170), px(24))
         chk.ForeColor = c_text
         try:
             chk.Checked = bool(daily.get_setting("password_autosave", True)) if daily is not None else True
         except Exception:
             chk.Checked = True
         panel.Controls.Add(chk)
-        y += 44
 
-        def _save(_s2: Any = None, _e2: Any = None) -> None:
-            if daily is not None:
-                for k, tb in boxes.items():
-                    daily.set_setting(k, tb.Text.strip())
-                daily.set_setting("password_autosave", bool(chk.Checked))
-            _apply_live_settings()
-            d.Close()
+        chk_af = CheckBox()
+        chk_af.Text = "General autofill"
+        chk_af.SetBounds(px(390), px(y), px(170), px(24))
+        chk_af.ForeColor = c_text
+        try:
+            chk_af.Checked = bool(daily.get_setting("general_autofill", True)) if daily is not None else True
+        except Exception:
+            chk_af.Checked = True
+        panel.Controls.Add(chk_af)
 
-        btn_save = make_btn("Save", 90, fg=c_brass, height=30)
-        btn_save.SetBounds(px(210), px(y), px(90), px(30))
-        btn_save.Click += _save
-        btn_close = make_btn("Close", 90, fg=c_muted, height=30)
-        btn_close.SetBounds(px(640), px(y), px(90), px(30))
-        btn_close.Click += lambda _s2, _e2: d.Close()
-        panel.Controls.Add(btn_save)
-        panel.Controls.Add(btn_close)
+        chk_snd = CheckBox()
+        chk_snd.Text = "UI sounds"
+        chk_snd.SetBounds(px(570), px(y), px(160), px(24))
+        chk_snd.ForeColor = c_text
+        try:
+            chk_snd.Checked = bool(daily.get_setting("ui_sounds", True)) if daily is not None else True
+        except Exception:
+            chk_snd.Checked = True
+        panel.Controls.Add(chk_snd)
+        y += 36
 
         def _clear(kind: str) -> None:
             if daily is None:
@@ -2321,36 +4069,353 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         x = 14
         for kind in ("history", "downloads", "permissions"):
             b = make_btn(f"Clear {kind}", 118, fg=c_amber, height=28)
-            b.SetBounds(px(x), px(y + 36), px(118), px(28))
+            b.SetBounds(px(x), px(y), px(118), px(28))
             b.Click += (lambda k: lambda _s2, _e2: _clear(k))(kind)
             panel.Controls.Add(b)
             x += 124
 
-        def _clear_browsing_data(_s2: Any = None, _e2: Any = None) -> None:
-            if MessageBox.Show(
-                "Clear cache, cookies and site data for ALL sites? You will be logged out everywhere.",
-                "XENO",
-                MessageBoxButtons.YesNo,
-                MessageBoxIcon.Warning,
-            ) != DialogResult.Yes:
-                return
-            for tlist in workspace_tabs.values():
-                for t in tlist:
-                    wv2 = t.get("wv")
-                    try:
-                        if wv2 is not None and wv2.CoreWebView2 is not None:
-                            wv2.CoreWebView2.Profile.ClearBrowsingDataAsync()
-                    except Exception:
-                        pass
-
         b_upd = make_btn("Check updates", 118, fg=c_cyan, height=28)
-        b_upd.SetBounds(px(400), px(y + 36), px(118), px(28))
+        b_upd.SetBounds(px(400), px(y), px(118), px(28))
         b_upd.Click += lambda _s2, _e2: _check_updates_interactive()
         b_wipe = make_btn("Clear browsing data", 150, fg=c_amber, height=28)
-        b_wipe.SetBounds(px(524), px(y + 36), px(150), px(28))
-        b_wipe.Click += _clear_browsing_data
+        b_wipe.SetBounds(px(524), px(y), px(150), px(28))
+        b_wipe.Click += lambda _s2, _e2: open_clear_data_dialog()
         panel.Controls.Add(b_upd)
         panel.Controls.Add(b_wipe)
+        y += 36
+
+        b_perms = make_btn("Manage permissions", 150, fg=c_cyan, height=28)
+        b_perms.SetBounds(px(14), px(y), px(150), px(28))
+        b_perms.Click += lambda _s2, _e2: open_permissions_dialog()
+        panel.Controls.Add(b_perms)
+        y += 42
+
+        # --- Per-Workspace Network Privacy Section ---
+        lbl_net_hdr = Label()
+        lbl_net_hdr.Text = "NETWORK PRIVACY (per workspace — changes apply after restarting XENO)"
+        lbl_net_hdr.SetBounds(px(14), px(y), px(716), px(22))
+        lbl_net_hdr.ForeColor = c_brass
+        lbl_net_hdr.Font = f_ui
+        panel.Controls.Add(lbl_net_hdr)
+        y += 28
+
+        lbl_net_ws = Label()
+        lbl_net_ws.Text = "Workspace"
+        lbl_net_ws.SetBounds(px(14), px(y + 4), px(100), px(22))
+        lbl_net_ws.ForeColor = c_muted
+        cb_net_ws = ComboBox()
+        cb_net_ws.DropDownStyle = ComboBoxStyle.DropDownList
+        cb_net_ws.SetBounds(px(120), px(y), px(140), px(24))
+        cb_net_ws.BackColor = c_bg
+        cb_net_ws.ForeColor = c_text
+        _ws_choices = ("perso", "travail", "dev")
+        for wid_c in _ws_choices:
+            cb_net_ws.Items.Add(wid_c)
+        cb_net_ws.SelectedIndex = _ws_choices.index(current_ws[0]) if current_ws[0] in _ws_choices else 0
+
+        lbl_net_kind = Label()
+        lbl_net_kind.Text = "Profile kind"
+        lbl_net_kind.SetBounds(px(290), px(y + 4), px(100), px(22))
+        lbl_net_kind.ForeColor = c_muted
+        cb_net_kind = ComboBox()
+        cb_net_kind.DropDownStyle = ComboBoxStyle.DropDownList
+        cb_net_kind.SetBounds(px(400), px(y), px(180), px(24))
+        cb_net_kind.BackColor = c_bg
+        cb_net_kind.ForeColor = c_text
+        _kind_choices = ("direct", "tor", "socks5", "http", "warp", "system")
+        for kc in _kind_choices:
+            cb_net_kind.Items.Add(kc)
+        panel.Controls.Add(lbl_net_ws)
+        panel.Controls.Add(cb_net_ws)
+        panel.Controls.Add(lbl_net_kind)
+        panel.Controls.Add(cb_net_kind)
+        y += 36
+
+        lbl_proxy = Label()
+        lbl_proxy.Text = "Proxy URL"
+        lbl_proxy.SetBounds(px(14), px(y + 4), px(190), px(22))
+        lbl_proxy.ForeColor = c_muted
+        tb_proxy_url = TextBox()
+        tb_proxy_url.SetBounds(px(210), px(y), px(520), px(24))
+        tb_proxy_url.BackColor = c_bg
+        tb_proxy_url.ForeColor = c_text
+        tb_proxy_url.BorderStyle = BorderStyle.FixedSingle
+        tb_proxy_url.Font = f_mono
+        panel.Controls.Add(lbl_proxy)
+        panel.Controls.Add(tb_proxy_url)
+        y += 36
+
+        lbl_doh = Label()
+        lbl_doh.Text = "DoH template (direct only)"
+        lbl_doh.SetBounds(px(14), px(y + 4), px(190), px(22))
+        lbl_doh.ForeColor = c_muted
+        tb_doh_tpl = TextBox()
+        tb_doh_tpl.SetBounds(px(210), px(y), px(520), px(24))
+        tb_doh_tpl.BackColor = c_bg
+        tb_doh_tpl.ForeColor = c_text
+        tb_doh_tpl.BorderStyle = BorderStyle.FixedSingle
+        tb_doh_tpl.Font = f_mono
+        panel.Controls.Add(lbl_doh)
+        panel.Controls.Add(tb_doh_tpl)
+        y += 36
+
+        b_test_proxy = make_btn("Test Proxy", 112, fg=c_cyan, height=28)
+        b_test_proxy.SetBounds(px(210), px(y), px(112), px(28))
+        b_detect_warp = make_btn("Detect WARP", 118, fg=c_emerald, height=28)
+        b_detect_warp.SetBounds(px(330), px(y), px(118), px(28))
+        lbl_net_status = Label()
+        lbl_net_status.Text = ""
+        lbl_net_status.SetBounds(px(458), px(y + 4), px(272), px(24))
+        lbl_net_status.ForeColor = c_cyan
+        lbl_net_status.Font = f_small
+        panel.Controls.Add(b_test_proxy)
+        panel.Controls.Add(b_detect_warp)
+        panel.Controls.Add(lbl_net_status)
+        y += 38
+
+        lbl_tor_warn = Label()
+        lbl_tor_warn.Text = ""
+        lbl_tor_warn.SetBounds(px(14), px(y), px(716), px(92))
+        lbl_tor_warn.ForeColor = c_amber
+        lbl_tor_warn.Font = f_small
+        panel.Controls.Add(lbl_tor_warn)
+        y += 102
+
+        _net_loading = [False]
+
+        def _sync_net_fields(autofill_tor: bool = False) -> None:
+            kind_sel = str(cb_net_kind.SelectedItem or "direct")
+            if kind_sel in ("direct", "system"):
+                tb_proxy_url.Text = ""
+                tb_proxy_url.Enabled = False
+            else:
+                tb_proxy_url.Enabled = True
+                if autofill_tor and kind_sel == "tor" and not tb_proxy_url.Text.strip():
+                    tb_proxy_url.Text = "socks5h://127.0.0.1:9050"
+            if kind_sel == "direct":
+                tb_doh_tpl.Enabled = True
+            else:
+                tb_doh_tpl.Text = ""
+                tb_doh_tpl.Enabled = False
+            if kind_sel == "tor":
+                warn_txt = str(getattr(_netprof, "HONEST_TOR_WARNING", "")) if _netprof is not None else ""
+                lbl_tor_warn.Text = warn_txt
+                lbl_tor_warn.ForeColor = c_amber
+            else:
+                lbl_tor_warn.Text = "Note: network profile changes apply on restart. Non-direct profiles disable non-proxied WebRTC UDP."
+                lbl_tor_warn.ForeColor = c_muted
+
+        def _load_ws_into_net_ui() -> None:
+            _net_loading[0] = True
+            try:
+                sel_ws = str(cb_net_ws.SelectedItem or current_ws[0])
+                prof_loaded = _ws_network_profile(sel_ws)
+                if prof_loaded is not None:
+                    k_val = str(getattr(prof_loaded, "kind", "direct"))
+                    cb_net_kind.SelectedIndex = _kind_choices.index(k_val) if k_val in _kind_choices else 0
+                    tb_proxy_url.Text = str(getattr(prof_loaded, "proxy_url", "") or "")
+                    tb_doh_tpl.Text = str(getattr(prof_loaded, "doh_template", "") or "")
+                else:
+                    cb_net_kind.SelectedIndex = 0
+                    tb_proxy_url.Text = ""
+                    tb_doh_tpl.Text = ""
+                lbl_net_status.Text = ""
+                _sync_net_fields(autofill_tor=False)
+            finally:
+                _net_loading[0] = False
+
+        def _on_net_ws_changed(_s2: Any, _e2: Any) -> None:
+            _load_ws_into_net_ui()
+
+        def _on_net_kind_changed(_s2: Any, _e2: Any) -> None:
+            if _net_loading[0]:
+                return
+            _sync_net_fields(autofill_tor=True)
+
+        def _build_profile_from_ui(sel_ws: str) -> Any:
+            if _netprof is None:
+                raise ValueError("xeno_network_profile module is unavailable.")
+            k_sel = str(cb_net_kind.SelectedItem or "direct")
+            p_url = tb_proxy_url.Text.strip()
+            doh_url = tb_doh_tpl.Text.strip()
+            if k_sel == "tor":
+                prof_obj = _netprof.NetworkProfile(
+                    id=sel_ws,
+                    kind="tor",
+                    proxy_url=p_url or "socks5h://127.0.0.1:9050",
+                    bypass_list=(),
+                    dns_mode="remote",
+                    doh_template="",
+                    webrtc_policy="disable_non_proxied_udp",
+                    kill_switch=True,
+                    disable_quic=True,
+                    ephemeral_data=True,
+                )
+            elif k_sel in ("socks5", "http", "warp"):
+                prof_obj = _netprof.NetworkProfile(
+                    id=sel_ws,
+                    kind=k_sel,
+                    proxy_url=p_url,
+                    bypass_list=(),
+                    dns_mode="remote",
+                    doh_template="",
+                    webrtc_policy="disable_non_proxied_udp",
+                    kill_switch=False,
+                    disable_quic=False,
+                    ephemeral_data=False,
+                )
+            elif k_sel == "system":
+                prof_obj = _netprof.NetworkProfile(
+                    id=sel_ws,
+                    kind="system",
+                    proxy_url="",
+                    bypass_list=(),
+                    dns_mode="system",
+                    doh_template="",
+                    webrtc_policy="disable_non_proxied_udp",
+                    kill_switch=False,
+                    disable_quic=False,
+                    ephemeral_data=False,
+                )
+            else:
+                prof_obj = _netprof.NetworkProfile(
+                    id=sel_ws,
+                    kind="direct",
+                    proxy_url="",
+                    bypass_list=(),
+                    dns_mode="doh" if doh_url else "system",
+                    doh_template=doh_url,
+                    webrtc_policy="default",
+                    kill_switch=False,
+                    disable_quic=False,
+                    ephemeral_data=False,
+                )
+            return prof_obj.validate()
+
+        def _on_test_proxy(_s2: Any = None, _e2: Any = None) -> None:
+            sel_ws = str(cb_net_ws.SelectedItem or current_ws[0])
+            try:
+                cand_prof = _build_profile_from_ui(sel_ws)
+            except Exception as exc:
+                lbl_net_status.ForeColor = c_amber
+                lbl_net_status.Text = f"Invalid: {exc}"
+                return
+            lbl_net_status.ForeColor = c_cyan
+            lbl_net_status.Text = "Probing proxy..."
+
+            def _probe_worker() -> None:
+                try:
+                    res = _netprof.probe_proxy_health(cand_prof)
+                    ok = bool(res.get("ok"))
+                    reason = str(res.get("reason") or "")
+                except Exception as exc:
+                    ok = False
+                    reason = str(exc)
+
+                def _show_probe() -> None:
+                    lbl_net_status.ForeColor = c_emerald if ok else c_amber
+                    lbl_net_status.Text = f"{'OK' if ok else 'FAIL'}: {reason}"
+
+                _ui_dispatch(d, _show_probe)
+
+            threading.Thread(target=_probe_worker, daemon=True).start()
+
+        def _on_detect_warp(_s2: Any = None, _e2: Any = None) -> None:
+            if _netprof is None or not hasattr(_netprof, "detect_warp"):
+                lbl_net_status.ForeColor = c_amber
+                lbl_net_status.Text = "WARP detector unavailable."
+                return
+            lbl_net_status.ForeColor = c_cyan
+            lbl_net_status.Text = "Detecting WARP..."
+
+            def _warp_worker() -> None:
+                try:
+                    res = _netprof.detect_warp()
+                except Exception as exc:
+                    res = {"proxy_url": None, "warning": str(exc)}
+
+                def _show_warp() -> None:
+                    purl = res.get("proxy_url")
+                    if purl:
+                        _net_loading[0] = True
+                        try:
+                            cb_net_kind.SelectedIndex = _kind_choices.index("warp")
+                            tb_proxy_url.Text = str(purl)
+                            _sync_net_fields(autofill_tor=False)
+                        finally:
+                            _net_loading[0] = False
+                        lbl_net_status.ForeColor = c_emerald
+                        lbl_net_status.Text = f"WARP found: {purl}"
+                    elif res.get("installed"):
+                        lbl_net_status.ForeColor = c_amber
+                        lbl_net_status.Text = "WARP installed, proxy not running."
+                    else:
+                        lbl_net_status.ForeColor = c_muted
+                        lbl_net_status.Text = "WARP not detected."
+
+                _ui_dispatch(d, _show_warp)
+
+            threading.Thread(target=_warp_worker, daemon=True).start()
+
+        cb_net_ws.SelectedIndexChanged += _on_net_ws_changed
+        cb_net_kind.SelectedIndexChanged += _on_net_kind_changed
+        b_test_proxy.Click += _on_test_proxy
+        b_detect_warp.Click += _on_detect_warp
+        _load_ws_into_net_ui()
+
+        def _save(_s2: Any = None, _e2: Any = None) -> None:
+            se = boxes["search_engine"].Text.strip()
+            hp = boxes["home_page"].Text.strip()
+            ddir = boxes["download_dir"].Text.strip()
+            if "{q}" not in se:
+                MessageBox.Show("Search engine template must contain '{q}'.", "XENO Settings", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+                return
+            if not hp.startswith(("http://", "https://")):
+                MessageBox.Show("Home page must start with http:// or https://.", "XENO Settings", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+                return
+            try:
+                zv = float(tb_zoom.Text.strip())
+                if not (0.25 <= zv <= 5.0):
+                    raise ValueError("out of range")
+            except ValueError:
+                MessageBox.Show("Default zoom must be a number between 0.25 and 5.0.", "XENO Settings", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+                return
+            sel_ws = str(cb_net_ws.SelectedItem or current_ws[0])
+            net_prof_obj = None
+            if daily is not None and _netprof is not None:
+                try:
+                    net_prof_obj = _build_profile_from_ui(sel_ws)
+                except Exception as exc:
+                    MessageBox.Show(str(exc), "XENO Network Privacy", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+                    return
+            if daily is not None:
+                daily.set_setting("search_engine", se)
+                daily.set_setting("home_page", hp)
+                daily.set_setting("download_dir", ddir)
+                daily.set_setting("startup", str(cb_startup.SelectedItem or "restore"))
+                daily.set_setting("zoom_default", round(zv, 2))
+                daily.set_setting("password_autosave", bool(chk.Checked))
+                daily.set_setting("general_autofill", bool(chk_af.Checked))
+                daily.set_setting("ui_sounds", bool(chk_snd.Checked))
+                if net_prof_obj is not None and _netprof is not None:
+                    try:
+                        _netprof.save_network_profile(daily, sel_ws, net_prof_obj)
+                    except Exception as exc:
+                        MessageBox.Show(str(exc), "XENO Network Privacy", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+                        return
+            _apply_live_settings()
+            d.Close()
+
+        btn_save = make_btn("Save", 90, fg=c_brass, height=30)
+        btn_save.SetBounds(px(210), px(y), px(90), px(30))
+        btn_save.Click += _save
+        btn_close = make_btn("Close", 90, fg=c_muted, height=30)
+        btn_close.SetBounds(px(640), px(y), px(90), px(30))
+        btn_close.Click += lambda _s2, _e2: d.Close()
+        panel.Controls.Add(btn_save)
+        panel.Controls.Add(btn_close)
+        d.AcceptButton = btn_save
+        d.CancelButton = btn_close
         d.ShowDialog(form)
 
     def open_history_dialog(_s: Any = None, _e: Any = None) -> None:
@@ -2374,19 +4439,30 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
 
         def _refresh() -> None:
             items_state[:] = daily.list_history(500, q.Text) if daily is not None else []
-            lb.Items.Clear()
-            for it in items_state:
-                try:
-                    ts = time.strftime("%Y-%m-%d %H:%M", time.localtime(int(it.get("ts") or 0)))
-                except Exception:
-                    ts = "?"
-                lb.Items.Add(f"{ts}  {(it.get('title') or '')[:48]:<48}  {(it.get('url') or '')[:70]}")
+            lb.BeginUpdate()
+            try:
+                lb.Items.Clear()
+                for it in items_state:
+                    try:
+                        ts = time.strftime("%Y-%m-%d %H:%M", time.localtime(int(it.get("ts") or 0)))
+                    except Exception:
+                        ts = "?"
+                    lb.Items.Add(f"{ts}  {(it.get('title') or '')[:48]:<48}  {(it.get('url') or '')[:70]}")
+            finally:
+                lb.EndUpdate()
 
         def _open(_s2: Any = None, _e2: Any = None) -> None:
             idx = lb.SelectedIndex
             if 0 <= idx < len(items_state):
                 add_tab(items_state[idx]["url"], switch=True)
                 d.Close()
+
+        def _remove_sel(_s2: Any = None, _e2: Any = None) -> None:
+            idx = lb.SelectedIndex
+            if daily is not None and 0 <= idx < len(items_state):
+                it = items_state[idx]
+                daily.remove_history_entry(str(it.get("url") or ""), ts=int(it.get("ts") or 0))
+                _refresh()
 
         def _clear(_s2: Any = None, _e2: Any = None) -> None:
             if daily is None:
@@ -2398,25 +4474,34 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         b_open = make_btn("Open", 90, fg=c_brass, height=30)
         b_open.SetBounds(px(8), px(6), px(90), px(30))
         b_open.Click += _open
+        b_rem = make_btn("Remove", 90, fg=c_amber, height=30)
+        b_rem.SetBounds(px(104), px(6), px(90), px(30))
+        b_rem.Click += _remove_sel
         b_clear = make_btn("Clear", 90, fg=c_amber, height=30)
-        b_clear.SetBounds(px(104), px(6), px(90), px(30))
+        b_clear.SetBounds(px(200), px(6), px(90), px(30))
         b_clear.Click += _clear
         b_close = make_btn("Close", 90, fg=c_muted, height=30)
-        b_close.SetBounds(px(200), px(6), px(90), px(30))
+        b_close.SetBounds(px(296), px(6), px(90), px(30))
         b_close.Click += lambda _s2, _e2: d.Close()
         bottom.Controls.Add(b_open)
+        bottom.Controls.Add(b_rem)
         bottom.Controls.Add(b_clear)
         bottom.Controls.Add(b_close)
         q.TextChanged += lambda _s2, _e2: _refresh()
         lb.DoubleClick += _open
+        d.CancelButton = b_close
         d.Controls.Add(lb)
         d.Controls.Add(bottom)
         d.Controls.Add(q)
-        d.Shown += lambda _s2, _e2: (_refresh(), q.Focus())
+        def _on_hist_shown(_s2: Any, _e2: Any) -> None:
+            _refresh()
+            q.Focus()
+
+        d.Shown += _on_hist_shown
         d.ShowDialog(form)
 
     def open_downloads_dialog(_s: Any = None, _e: Any = None) -> None:
-        d = _dialog_form("XENO Downloads", 900, 540)
+        d = _dialog_form("XENO Downloads", 940, 540)
         lb = ListBox()
         lb.Dock = DockStyle.Fill
         lb.BackColor = c_bg
@@ -2427,17 +4512,26 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         bottom.Dock = DockStyle.Bottom
         bottom.Height = px(44)
         items_state: List[Dict[str, Any]] = []
+        dl_timer = Timer()
+        dl_timer.Interval = 1000
 
-        def _refresh() -> None:
+        def _refresh(_s2: Any = None, _e2: Any = None) -> None:
+            if d.IsDisposed:
+                return
+            sel_path = str(items_state[lb.SelectedIndex].get("path") or "") if 0 <= lb.SelectedIndex < len(items_state) else ""
             items_state[:] = daily.list_downloads(300) if daily is not None else []
-            lb.Items.Clear()
-            for it in items_state:
-                try:
-                    mb = float(it.get("bytes_received") or 0) / (1024.0 * 1024.0)
-                    tot = float(it.get("bytes_total") or 0) / (1024.0 * 1024.0)
-                except Exception:
-                    mb, tot = 0.0, 0.0
-                lb.Items.Add(f"{(it.get('state') or ''):<11} {mb:7.1f}/{tot:7.1f} MB  {it.get('path')}")
+            lb.BeginUpdate()
+            try:
+                lb.Items.Clear()
+                restore_idx = -1
+                for i, it in enumerate(items_state):
+                    lb.Items.Add(format_download_row(it))
+                    if sel_path and str(it.get("path") or "") == sel_path:
+                        restore_idx = i
+                if restore_idx >= 0:
+                    lb.SelectedIndex = restore_idx
+            finally:
+                lb.EndUpdate()
 
         def _open(_s2: Any = None, _e2: Any = None) -> None:
             idx = lb.SelectedIndex
@@ -2445,18 +4539,49 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
                 p = str(items_state[idx].get("path") or "")
                 try:
                     if os.path.isfile(p):
-                        os.startfile(p)  # type: ignore[attr-defined]
+                        if is_dangerous_download_ext(p):
+                            if MessageBox.Show(
+                                f"This file is an executable or script ({os.path.basename(p)}).\nOpen it anyway?",
+                                "XENO Security Warning",
+                                MessageBoxButtons.YesNo,
+                                MessageBoxIcon.Warning,
+                            ) != DialogResult.Yes:
+                                return
+                        os.startfile(p)
                     else:
-                        os.startfile(os.path.dirname(p) or profile_dir)  # type: ignore[attr-defined]
+                        os.startfile(os.path.dirname(p) or profile_dir)
                 except Exception as exc:
                     MessageBox.Show(str(exc), "XENO", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+
+        def _cancel(_s2: Any = None, _e2: Any = None) -> None:
+            idx = lb.SelectedIndex
+            if not (0 <= idx < len(items_state)):
+                return
+            p = str(items_state[idx].get("path") or "")
+            with dl_lock:
+                op = active_downloads.get(p)
+            if op is None:
+                return
+            try:
+                op.Cancel()
+                _refresh()
+            except Exception as exc:
+                MessageBox.Show(str(exc), "XENO Downloads", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+
+        def _remove(_s2: Any = None, _e2: Any = None) -> None:
+            idx = lb.SelectedIndex
+            if daily is None or not (0 <= idx < len(items_state)):
+                return
+            p = str(items_state[idx].get("path") or "")
+            daily.remove_download(p)
+            _refresh()
 
         def _folder(_s2: Any = None, _e2: Any = None) -> None:
             try:
                 folder = str(daily.get_setting("download_dir") or "") if daily is not None else ""
                 folder = folder or os.path.join(profile_dir, "downloads")
                 os.makedirs(folder, exist_ok=True)
-                os.startfile(folder)  # type: ignore[attr-defined]
+                os.startfile(folder)
             except Exception as exc:
                 MessageBox.Show(str(exc), "XENO", MessageBoxButtons.OK, MessageBoxIcon.Warning)
 
@@ -2467,26 +4592,48 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
                 daily.clear_downloads()
                 _refresh()
 
+        def _dl_closed(_s2: Any, _e2: Any) -> None:
+            try:
+                dl_timer.Stop()
+                dl_timer.Dispose()
+            except Exception:
+                pass
+
         b_open = make_btn("Open", 90, fg=c_brass, height=30)
         b_open.SetBounds(px(8), px(6), px(90), px(30))
         b_open.Click += _open
         b_folder = make_btn("Folder", 90, fg=c_cyan, height=30)
         b_folder.SetBounds(px(104), px(6), px(90), px(30))
         b_folder.Click += _folder
+        b_cancel = make_btn("Cancel", 90, fg=c_amber, height=30)
+        b_cancel.SetBounds(px(200), px(6), px(90), px(30))
+        b_cancel.Click += _cancel
+        b_rem = make_btn("Remove", 90, fg=c_amber, height=30)
+        b_rem.SetBounds(px(296), px(6), px(90), px(30))
+        b_rem.Click += _remove
         b_clear = make_btn("Clear", 90, fg=c_amber, height=30)
-        b_clear.SetBounds(px(200), px(6), px(90), px(30))
+        b_clear.SetBounds(px(392), px(6), px(90), px(30))
         b_clear.Click += _clear
         b_close = make_btn("Close", 90, fg=c_muted, height=30)
-        b_close.SetBounds(px(296), px(6), px(90), px(30))
+        b_close.SetBounds(px(488), px(6), px(90), px(30))
         b_close.Click += lambda _s2, _e2: d.Close()
         bottom.Controls.Add(b_open)
         bottom.Controls.Add(b_folder)
+        bottom.Controls.Add(b_cancel)
+        bottom.Controls.Add(b_rem)
         bottom.Controls.Add(b_clear)
         bottom.Controls.Add(b_close)
         lb.DoubleClick += _open
+        dl_timer.Tick += _refresh
+        d.FormClosed += _dl_closed
+        d.CancelButton = b_close
         d.Controls.Add(lb)
         d.Controls.Add(bottom)
-        d.Shown += lambda _s2, _e2: _refresh()
+        def _on_dl_shown(_s2: Any, _e2: Any) -> None:
+            _refresh()
+            dl_timer.Start()
+
+        d.Shown += _on_dl_shown
         d.ShowDialog(form)
 
     def open_private_tab(_s: Any = None, _e: Any = None) -> None:
@@ -2511,6 +4658,7 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         ws_bar.Controls.Add(wb)
 
     # Wire Events
+    lock_pic.Click += open_permissions_dialog
     btn_sidebar.Click += toggle_sidebar
     btn_new_tab_side.Click += lambda _s, _e: add_tab(_home_url(), switch=True)
     btn_autosleep.Click += cycle_autosleep
@@ -2518,9 +4666,9 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
     btn_go.Click += lambda _s, _e: navigate_active(url_box.Text)
     btn_cmdk.Click += open_command_palette
     btn_shield.Click += toggle_shield
-    btn_back.Click += lambda _s, _e: _cur_tabs()[_cur_idx()]["wv"].GoBack() if _cur_tabs() and _cur_tabs()[_cur_idx()]["wv"] and _cur_tabs()[_cur_idx()]["wv"].CanGoBack else None
-    btn_fwd.Click += lambda _s, _e: _cur_tabs()[_cur_idx()]["wv"].GoForward() if _cur_tabs() and _cur_tabs()[_cur_idx()]["wv"] and _cur_tabs()[_cur_idx()]["wv"].CanGoForward else None
-    btn_reload.Click += lambda _s, _e: _cur_tabs()[_cur_idx()]["wv"].Reload() if _cur_tabs() and _cur_tabs()[_cur_idx()]["wv"] else None
+    btn_back.Click += lambda _s, _e: _nav_active(-1)
+    btn_fwd.Click += lambda _s, _e: _nav_active(+1)
+    btn_reload.Click += lambda _s, _e: _reload_active()
     btn_split.Click += toggle_split_view
     btn_split_go.Click += lambda _s, _e: _ensure_split_webview(_normalize_nav_url(split_url_box.Text))
     btn_split_close.Click += toggle_split_view
@@ -2528,78 +4676,286 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
     btn_extract.Click += extract_live_dom_to_xeno
     btn_sleep.Click += sleep_active_tab
     btn_hub.Click += lambda _s, _e: add_tab(local_server_url, switch=True)
-    btn_jingle.Click += lambda _s, _e: threading.Thread(
-        target=lambda: urllib.request.urlopen(local_server_url.rstrip("/") + "/assets/xeno_jingle.wav", timeout=3.0).read(),
-        daemon=True,
-    ).start()
 
-    url_box.KeyDown += lambda _s, e: (setattr(e, "SuppressKeyPress", True), navigate_active(url_box.Text)) if e.KeyCode == Keys.Enter else None
-    split_url_box.KeyDown += lambda _s, e: (setattr(e, "SuppressKeyPress", True), _ensure_split_webview(_normalize_nav_url(split_url_box.Text))) if e.KeyCode == Keys.Enter else None
+    def _play_jingle(_s: Any = None, _e: Any = None) -> None:
+        def _worker() -> None:
+            wav_bytes = b""
+            try:
+                req = urllib.request.Request(
+                    local_server_url.rstrip("/") + "/assets/xeno_jingle.wav",
+                    headers=_api_headers(),
+                )
+                with urllib.request.urlopen(req, timeout=3.0) as resp:
+                    wav_bytes = resp.read(4 * 1024 * 1024)
+            except Exception:
+                local_wav = os.path.join(root, "assets", "xeno_jingle.wav")
+                if os.path.isfile(local_wav):
+                    try:
+                        with open(local_wav, "rb") as fh:
+                            wav_bytes = fh.read(4 * 1024 * 1024)
+                    except Exception:
+                        wav_bytes = b""
+            if not wav_bytes:
+                return
+            ms = None
+            sp = None
+            try:
+                from System.Media import SoundPlayer
+                ms = MemoryStream(wav_bytes)
+                sp = SoundPlayer(ms)
+                sp.PlaySync()
+            except Exception as exc:
+                print(f"[xeno-host] jingle playback error: {exc}", flush=True)
+            finally:
+                try:
+                    if sp is not None:
+                        sp.Dispose()
+                except Exception:
+                    pass
+                try:
+                    if ms is not None:
+                        ms.Dispose()
+                except Exception:
+                    pass
 
-    def _global_keydown(_s: Any, e: Any) -> None:
-        if e.Control and e.Shift and e.KeyCode == Keys.B:
+        threading.Thread(target=_worker, daemon=True).start()
+
+    btn_jingle.Click += _play_jingle
+
+    def _on_split_url_keydown(_s: Any, e: Any) -> None:
+        if e.KeyCode == Keys.Enter:
             e.SuppressKeyPress = True
+            _ensure_split_webview(_normalize_nav_url(split_url_box.Text))
+
+    split_url_box.KeyDown += _on_split_url_keydown
+
+    def _active_core() -> Any:
+        tl = _cur_tabs()
+        if not tl:
+            return None
+        tab = tl[_cur_idx()]
+        wv = tab.get("wv")
+        return wv.CoreWebView2 if wv is not None else None
+
+    def _reload_active() -> None:
+        tl = _cur_tabs()
+        if not tl:
+            return
+        tab = tl[_cur_idx()]
+        if tab.get("sleeping") or tab.get("wv") is None:
+            wake_tab(tab, current_ws[0])
+        else:
+            tab["wv"].Reload()
+
+    def _nav_active(delta: int) -> None:
+        core = _active_core()
+        if core is None:
+            return
+        if delta < 0 and core.CanGoBack:
+            core.GoBack()
+        elif delta > 0 and core.CanGoForward:
+            core.GoForward()
+
+    def _play_ui_sound(kind: str = "info") -> None:
+        try:
+            if daily is not None and not bool(daily.get_setting("ui_sounds", True)):
+                return
+            from System.Media import SystemSounds
+            snd = {"tab": SystemSounds.Asterisk, "close": SystemSounds.Question, "done": SystemSounds.Exclamation}.get(kind, SystemSounds.Asterisk)
+            threading.Thread(target=lambda: snd.Play(), daemon=True).start()
+        except Exception:
+            pass
+
+    # --- Address-bar autocomplete from history ---
+    url_suggest = ListBox()
+    url_suggest.Visible = False
+    url_suggest.BackColor = c_side
+    url_suggest.ForeColor = c_text
+    url_suggest.Font = f_mono
+    url_suggest.BorderStyle = BorderStyle.FixedSingle
+    url_suggest.IntegralHeight = False
+    url_suggest.ItemHeight = px(22)
+    form.Controls.Add(url_suggest)
+    url_suggest_urls: List[str] = []
+
+    def _hide_suggest() -> None:
+        url_suggest.Visible = False
+
+    def _place_suggest() -> None:
+        try:
+            pt = url_box.PointToScreen(Point(0, url_box.Height))
+            local = form.PointToClient(pt)
+            url_suggest.Left = local.X
+            url_suggest.Top = local.Y
+            url_suggest.Width = url_box.Width
+            rows = max(1, url_suggest.Items.Count)
+            url_suggest.Height = rows * url_suggest.ItemHeight + px(4)
+            url_suggest.BringToFront()
+        except Exception:
+            pass
+
+    def _update_suggest() -> None:
+        if daily is None or not url_box.Focused:
+            _hide_suggest()
+            return
+        q = url_box.Text.strip()
+        if len(q) < 2:
+            _hide_suggest()
+            return
+        tl = _cur_tabs()
+        if tl and q == str(tl[_cur_idx()].get("url") or ""):
+            _hide_suggest()
+            return
+        try:
+            rows = daily.list_history(limit=200, query=q)
+        except Exception:
+            rows = []
+        suggestions = filter_history_suggestions(rows, limit=8)
+        url_suggest.BeginUpdate()
+        try:
+            url_suggest.Items.Clear()
+            url_suggest_urls.clear()
+            for label, u in suggestions:
+                url_suggest.Items.Add(label)
+                url_suggest_urls.append(u)
+        finally:
+            url_suggest.EndUpdate()
+        if url_suggest.Items.Count:
+            url_suggest.SelectedIndex = 0
+            _place_suggest()
+            url_suggest.Visible = True
+        else:
+            _hide_suggest()
+
+    def _accept_suggest() -> bool:
+        i = url_suggest.SelectedIndex
+        if not url_suggest.Visible or not (0 <= i < len(url_suggest_urls)):
+            return False
+        u = url_suggest_urls[i]
+        _hide_suggest()
+        navigate_active(u)
+        return True
+
+    def _on_url_key(sender: Any, e: Any) -> None:
+        if e.KeyCode == Keys.Down and url_suggest.Visible:
+            e.SuppressKeyPress = True
+            url_suggest.SelectedIndex = min(len(url_suggest_urls) - 1, url_suggest.SelectedIndex + 1)
+        elif e.KeyCode == Keys.Up and url_suggest.Visible:
+            e.SuppressKeyPress = True
+            url_suggest.SelectedIndex = max(0, url_suggest.SelectedIndex - 1)
+        elif e.KeyCode == Keys.Escape:
+            e.SuppressKeyPress = True
+            _hide_suggest()
+        elif e.KeyCode == Keys.Enter:
+            e.SuppressKeyPress = True
+            if not _accept_suggest():
+                _hide_suggest()
+                navigate_active(url_box.Text)
+
+    def _on_suggest_mousedown(_s: Any, e: Any) -> None:
+        try:
+            idx = int(url_suggest.IndexFromPoint(e.Location))
+        except Exception:
+            idx = -1
+        if 0 <= idx < len(url_suggest_urls):
+            url_suggest.SelectedIndex = idx
+            _accept_suggest()
+
+    def _hide_suggest_if_unfocused() -> None:
+        if not url_suggest.IsDisposed and not url_suggest.Focused:
+            _hide_suggest()
+
+    url_box.TextChanged += lambda _s, _e: _update_suggest()
+    url_box.KeyDown += _on_url_key
+    url_box.LostFocus += lambda _s, _e: _ui_dispatch_async(form, _hide_suggest_if_unfocused)
+    url_suggest.MouseDown += _on_suggest_mousedown
+
+    def _dispatch_shortcut_action(action: str) -> bool:
+        if action == "toggle_bookmarks":
             toggle_bookmarks_bar()
-        elif e.Control and e.Shift and e.KeyCode == Keys.P:
-            e.SuppressKeyPress = True
+        elif action == "open_pip":
             open_floating_pip()
-        elif e.Control and e.KeyCode == Keys.P:
-            e.SuppressKeyPress = True
+        elif action == "print":
             _print_active()
-        elif e.Control and e.Shift and e.KeyCode == Keys.N:
-            e.SuppressKeyPress = True
+        elif action == "private_tab":
             open_private_tab()
-        elif e.Control and e.Shift and e.KeyCode == Keys.T:
-            e.SuppressKeyPress = True
+        elif action == "reopen_tab":
             reopen_closed_tab()
-        elif e.Control and e.KeyCode == Keys.H:
-            e.SuppressKeyPress = True
+        elif action == "clear_data":
+            open_clear_data_dialog()
+        elif action == "history":
             open_history_dialog()
-        elif e.Control and e.KeyCode == Keys.J:
-            e.SuppressKeyPress = True
+        elif action == "downloads":
             open_downloads_dialog()
-        elif e.Control and e.KeyCode == Keys.Oemcomma:
-            e.SuppressKeyPress = True
+        elif action == "settings":
             open_settings_dialog()
-        elif e.Control and e.KeyCode in (Keys.Oemplus, Keys.Add):
-            e.SuppressKeyPress = True
+        elif action == "zoom_in":
             _zoom_active(+0.1)
-        elif e.Control and e.KeyCode in (Keys.OemMinus, Keys.Subtract):
-            e.SuppressKeyPress = True
+        elif action == "zoom_out":
             _zoom_active(-0.1)
-        elif e.Control and e.KeyCode in (Keys.D0, Keys.NumPad0):
-            e.SuppressKeyPress = True
+        elif action == "zoom_reset":
             _zoom_active(0.0)
-        elif e.Control and e.KeyCode == Keys.K:
-            e.SuppressKeyPress = True
+        elif action == "command_palette":
             open_command_palette()
-        elif e.Control and e.KeyCode == Keys.B:
-            e.SuppressKeyPress = True
+        elif action == "toggle_sidebar":
             toggle_sidebar()
-        elif e.Control and e.KeyCode == Keys.OemPipe:
-            e.SuppressKeyPress = True
+        elif action == "toggle_split":
             toggle_split_view()
-        elif e.Control and e.KeyCode == Keys.T:
-            e.SuppressKeyPress = True
+        elif action == "new_tab":
             add_tab(_home_url(), switch=True)
-        elif e.Control and e.KeyCode == Keys.W:
-            e.SuppressKeyPress = True
+        elif action == "close_tab":
             close_tab(_cur_idx())
-        elif e.Control and e.KeyCode == Keys.L:
-            e.SuppressKeyPress = True
+        elif action == "focus_url":
             url_box.Focus()
             url_box.SelectAll()
-        elif e.Control and e.KeyCode == Keys.Tab:
-            e.SuppressKeyPress = True
+        elif action == "prev_tab":
+            if _cur_tabs():
+                switch_tab((_cur_idx() - 1) % len(_cur_tabs()))
+        elif action == "next_tab":
             if _cur_tabs():
                 switch_tab((_cur_idx() + 1) % len(_cur_tabs()))
-        elif e.KeyCode == Keys.F5:
-            e.SuppressKeyPress = True
-            if _cur_tabs() and _cur_tabs()[_cur_idx()]["wv"]:
-                _cur_tabs()[_cur_idx()]["wv"].Reload()
-        elif e.KeyCode == Keys.F11:
-            e.SuppressKeyPress = True
+        elif action == "reload":
+            _reload_active()
+        elif action == "toggle_bookmark":
+            bookmark_active_tab()
+        elif action.startswith("tab_"):
+            tl = _cur_tabs()
+            if tl:
+                want = int(action[4:]) - 1
+                switch_tab(len(tl) - 1 if want == 8 else min(want, len(tl) - 1))
+        elif action == "back":
+            _nav_active(-1)
+        elif action == "forward":
+            _nav_active(+1)
+        elif action == "fullscreen":
             toggle_fullscreen()
+        elif action == "escape":
+            if url_suggest.Visible:
+                _hide_suggest()
+                return True
+            core = _active_core()
+            if core is not None:
+                try:
+                    core.Stop()
+                except Exception:
+                    pass
+        else:
+            return False
+        return True
+
+    def _global_keydown(_s: Any, e: Any) -> None:
+        action = match_shortcut(bool(e.Control), bool(e.Shift), bool(e.Alt), str(e.KeyCode))
+        if not action:
+            return
+        if action == "escape":
+            if url_suggest.Visible:
+                e.SuppressKeyPress = True
+                _hide_suggest()
+                return
+            _dispatch_shortcut_action(action)
+            return
+        e.SuppressKeyPress = True
+        _dispatch_shortcut_action(action)
 
     form.KeyDown += _global_keydown
 
@@ -2622,16 +4978,73 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
     auto_sleep_timer.Tick += _on_autosleep_tick
     auto_sleep_timer.Start()
 
+    def _on_restore_go(_s: Any = None, _e: Any = None) -> None:
+        restore_bar.Visible = False
+        ws_r = str(pending_restore.get("ws_id") or current_ws[0])
+        urls_r = list(pending_restore.get("urls") or [])
+        act_r = int(pending_restore.get("active") or 0)
+        pending_restore["urls"] = []
+        if not urls_r:
+            return
+        if ws_r != current_ws[0]:
+            switch_workspace(ws_r)
+        base_len = len(workspace_tabs[ws_r])
+        for u in urls_r:
+            add_sleeping_tab(u, ws_r)
+        workspace_active[ws_r] = max(0, min(len(workspace_tabs[ws_r]) - 1, base_len + act_r))
+        switch_tab(workspace_active[ws_r])
+
+    def _on_restore_dismiss(_s: Any = None, _e: Any = None) -> None:
+        restore_bar.Visible = False
+        pending_restore["urls"] = []
+
+    btn_restore_go.Click += _on_restore_go
+    btn_restore_dismiss.Click += _on_restore_dismiss
+
+    def _save_all_sessions(clean_exit: bool) -> None:
+        local_pref = local_server_url.rstrip("/")
+        for wid, tlist in workspace_tabs.items():
+            if not tlist or not _ws_persist_allowed(wid):
+                continue
+            ws_sess = os.path.join(workspace_profile_dir(profile_dir, wid), "session_tabs.json")
+            kept_urls, remapped_idx = filter_session_tabs(tlist, local_prefix=local_pref, active_idx=workspace_active[wid])
+            save_session_tabs(ws_sess, kept_urls, remapped_idx, local_prefix=local_pref, clean_exit=clean_exit)
+
     def _on_closing(_s: Any, _e: Any) -> None:
         try:
             auto_sleep_timer.Stop()
-            for wid, tlist in workspace_tabs.items():
-                if tlist:
-                    ws_sess = os.path.join(workspace_profile_dir(profile_dir, wid), "session_tabs.json")
-                    save_session_tabs(ws_sess, [t["url"] for t in tlist if not t.get("private")], workspace_active[wid], local_prefix=local_server_url.rstrip("/"))
+            auto_sleep_timer.Dispose()
+        except Exception:
+            pass
+        for tmr in list(layout_timers):
+            try:
+                tmr.Stop()
+                tmr.Dispose()
+            except Exception:
+                pass
+        layout_timers.clear()
+        for pf in list(pip_forms):
+            try:
+                if pf is not None and not pf.IsDisposed:
+                    pf.Close()
+            except Exception:
+                pass
+        pip_forms.clear()
+        swv_c = split_wv_holder.get("wv")
+        if swv_c is not None:
+            try:
+                if not swv_c.IsDisposed:
+                    swv_c.Dispose()
+            except Exception:
+                pass
+            split_wv_holder["wv"] = None
+        try:
+            _save_all_sessions(clean_exit=True)
             try:
                 rb = form.RestoreBounds if form.WindowState == FormWindowState.Maximized else form.Bounds
                 host_prefs["window_bounds"] = {
+                    "x": int(rb.X),
+                    "y": int(rb.Y),
                     "width": int(rb.Width),
                     "height": int(rb.Height),
                     "maximized": form.WindowState == FormWindowState.Maximized,
@@ -2648,8 +5061,18 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
         ws_id = current_ws[0]
         ws_sess = os.path.join(workspace_profile_dir(profile_dir, ws_id), "session_tabs.json")
         saved, saved_active = load_session_state(ws_sess)
-        if saved:
-            for u in saved[:8]:
+        clean_exit = load_session_clean_exit(ws_sess)
+        startup_pref = str(daily.get_setting("startup", "restore") if daily is not None else "restore")
+        if should_prompt_session_restore(clean_exit, startup_pref, saved):
+            add_tab(_home_url(), switch=True, ws_id=ws_id)
+            pending_restore["ws_id"] = ws_id
+            pending_restore["urls"] = saved
+            pending_restore["active"] = saved_active
+            reason = "Previous session did not exit cleanly." if not clean_exit else "Restore tabs from your last session?"
+            restore_lbl.Text = f"{reason} ({len(saved)} tab(s) available)"
+            restore_bar.Visible = True
+        elif startup_pref == "restore" and saved:
+            for u in saved:
                 add_sleeping_tab(u, ws_id)
             workspace_active[ws_id] = max(0, min(len(workspace_tabs[ws_id]) - 1, saved_active))
             switch_tab(workspace_active[ws_id])
@@ -2659,6 +5082,32 @@ def _run_unified_win32_host_sta(local_server_url: str, profile_dir: str, profile
             add_tab(open_url, switch=True, ws_id=ws_id)
         refresh_workspace_bookmarks()
         refresh_sidebar_tabs()
+        _update_star_btn()
+        try:
+            _save_all_sessions(clean_exit=False)
+        except Exception:
+            pass
+        # DPI/window settling can happen after Shown: re-run the header layout a couple of times.
+        for delay in (150, 600):
+            _t = Timer()
+            _t.Interval = delay
+
+            def _relayout_tick(_sender: Any, _e: Any, tt: Any = _t) -> None:
+                try:
+                    tt.Stop()
+                    tt.Dispose()
+                except Exception:
+                    pass
+                try:
+                    if tt in layout_timers:
+                        layout_timers.remove(tt)
+                except ValueError:
+                    pass
+                _resize_url_box()
+
+            _t.Tick += _relayout_tick
+            _t.Start()
+            layout_timers.append(_t)
 
     form.FormClosing += _on_closing
     form.Shown += _on_shown

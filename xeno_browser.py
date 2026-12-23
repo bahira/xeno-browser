@@ -18,13 +18,19 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import codecs
 import concurrent.futures
-import gzip
+import hmac
+import html
+import inspect
+import ipaddress
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
+import socket
 import ssl
 import subprocess
 import sys
@@ -48,13 +54,12 @@ import http.client
 from html.parser import HTMLParser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from prefs_store import PrefsStore, sanitize_profile_name
 from session_recorder import SessionRecorder, classify_site_format
 from xeno_adblock import (
     classify_media_url,
-    extract_youtube_id,
     is_blocked_url,
     is_ui_chrome_image,
 )
@@ -66,7 +71,204 @@ from xvm_arena import XVMPageArena, xl_layout_and_cull
 
 DEFAULT_PORT = 8780
 DEFAULT_HOST = "127.0.0.1"
-USER_AGENT = "XENO-Browser/2.0 (+https://github.com/bahira/xeno-browser; XL+XVM)"
+USER_AGENT = f"XENO-Browser/{CURRENT_VERSION} (+https://github.com/bahira/xeno-browser; XL+XVM)"
+MAX_HTTP_BODY_BYTES = 3 * 1024 * 1024
+MAX_DECOMPRESSED_BODY_BYTES = 16 * 1024 * 1024
+MAX_PREFETCH_INFLIGHT = 32
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+POST_ONLY_PATHS = frozenset({
+    "/api/navigate",
+    "/api/prefetch",
+    "/api/ingest-dom",
+    "/api/index-snippet",
+    "/api/update-apply",
+    "/api/download",
+    "/api/prefs/pin",
+    "/api/sync/export",
+    "/api/sync/import",
+    "/api/modules/toggle",
+    "/api/prefs/import-bookmarks",
+    "/api/prefs/bookmark",
+    "/api/prefs/always-live",
+    "/api/open-native",
+})
+
+AUTH_REQUIRED_GET_PATHS = frozenset({
+    "/api/prefs",
+    "/api/sessions",
+    "/api/downloads",
+    "/api/search",
+    "/api/xvm",
+    "/api/modules",
+})
+
+_POST_MAX_LENGTHS = {
+    "/api/ingest-dom": 4 * 1024 * 1024,
+    "/api/sync/import": 4 * 1024 * 1024 + 65536,
+}
+_DEFAULT_POST_MAX_LENGTH = 65536
+_API_TOKEN_RE = re.compile(r"^[A-Za-z0-9._~-]{16,128}$")
+_NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
+_NAT64_LOCAL_USE = ipaddress.IPv6Network("64:ff9b:1::/48")
+
+
+def _resolve_api_token(explicit_token: Optional[str] = None) -> str:
+    cand = explicit_token if explicit_token is not None else os.environ.get("XENO_API_TOKEN")
+    if cand is None or cand == "":
+        return secrets.token_urlsafe(32)
+    if not isinstance(cand, str) or not _API_TOKEN_RE.match(cand):
+        raise ValueError("Invalid XENO_API_TOKEN: must match ^[A-Za-z0-9._~-]{16,128}$")
+    return cand
+
+
+def is_safe_http_url(url: str) -> bool:
+    """Allow only clean http/https URLs with a non-empty hostname and no control chars."""
+    if not isinstance(url, str):
+        return False
+    u = url.strip()
+    if not u or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in u):
+        return False
+    try:
+        parsed = urllib.parse.urlparse(u)
+    except ValueError:
+        return False
+    return parsed.scheme.lower() in ("http", "https") and bool(parsed.hostname)
+
+
+def _is_loopback_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        ip_obj = ip_obj.ipv4_mapped
+    return ip_obj.is_loopback
+
+
+def _is_forbidden_ip(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    allow_loopback: bool,
+    _depth: int = 0,
+) -> bool:
+    if _depth > 4:
+        return True
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None:
+            return _is_forbidden_ip(ip_obj.ipv4_mapped, allow_loopback=allow_loopback, _depth=_depth + 1)
+        if ip_obj.sixtofour is not None:
+            if _is_forbidden_ip(ip_obj.sixtofour, allow_loopback=False, _depth=_depth + 1):
+                return True
+        if ip_obj.teredo is not None:
+            t_server, t_client = ip_obj.teredo
+            if (
+                _is_forbidden_ip(t_server, allow_loopback=False, _depth=_depth + 1)
+                or _is_forbidden_ip(t_client, allow_loopback=False, _depth=_depth + 1)
+            ):
+                return True
+        if ip_obj in _NAT64_LOCAL_USE:
+            return True
+        if ip_obj in _NAT64_WELL_KNOWN:
+            embedded = ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF)
+            if _is_forbidden_ip(embedded, allow_loopback=False, _depth=_depth + 1):
+                return True
+    if str(ip_obj) == "169.254.169.254":
+        return True
+    if ip_obj.is_loopback:
+        return not allow_loopback
+    if not ip_obj.is_global:
+        return True
+    return bool(
+        ip_obj.is_private
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    )
+
+
+def _resolve_and_validate_url(
+    url: str,
+    *,
+    allow_loopback: bool = False,
+    blocked_ports: Set[int] | Tuple[int, ...] = (),
+) -> Tuple[str, str, int, str, bool, str]:
+    """Validate URL scheme/host/IP against SSRF rules. Returns (scheme, host, port, target, is_loopback, resolved_ip)."""
+    if not is_safe_http_url(url):
+        raise ValueError(f"Blocked non-http(s) or malformed URL: {url!r}")
+    p = urllib.parse.urlparse(url.strip())
+    scheme = p.scheme.lower()
+    host = (p.hostname or "").rstrip(".").lower()
+    port = p.port or (443 if scheme == "https" else 80)
+    if not (1 <= port <= 65535):
+        raise ValueError(f"Invalid port {port}")
+    if port in blocked_ports:
+        raise ValueError(f"Blocked request to local XENO server port {port}")
+    # Fast-reject literal IPs before DNS lookup
+    saw_loopback = False
+    resolved_ip = ""
+    try:
+        lit = ipaddress.ip_address(host)
+        if _is_forbidden_ip(lit, allow_loopback=allow_loopback):
+            raise ValueError(f"Blocked SSRF target IP {lit}")
+        saw_loopback = _is_loopback_ip(lit)
+        resolved_ip = str(lit)
+    except ValueError as exc:
+        if "Blocked SSRF" in str(exc):
+            raise
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError as dns_exc:
+            raise ValueError(f"DNS resolution failed for {host}: {dns_exc}") from dns_exc
+        if not infos:
+            raise ValueError(f"No IP addresses resolved for {host}")
+        for info in infos:
+            addr_str = str(info[4][0]).split("%", 1)[0]
+            ip_obj = ipaddress.ip_address(addr_str)
+            if _is_forbidden_ip(ip_obj, allow_loopback=allow_loopback):
+                raise ValueError(f"Blocked SSRF resolved IP {ip_obj} for host {host}")
+            if _is_loopback_ip(ip_obj):
+                saw_loopback = True
+            if not resolved_ip:
+                resolved_ip = str(ip_obj)
+    target = (p.path or "/") + (f"?{p.query}" if p.query else "")
+    return scheme, host, port, target, saw_loopback, resolved_ip
+
+
+def _bounded_decompress(data: bytes, content_encoding: str, max_bytes: int = MAX_DECOMPRESSED_BODY_BYTES) -> bytes:
+    enc = (content_encoding or "").lower()
+    wbits_order: Tuple[int, ...]
+    if "gzip" in enc:
+        wbits_order = (16 + zlib.MAX_WBITS,)
+    elif "deflate" in enc:
+        wbits_order = (zlib.MAX_WBITS, -zlib.MAX_WBITS)
+    else:
+        return data
+    last_exc: Optional[Exception] = None
+    for wb in wbits_order:
+        try:
+            decomp = zlib.decompressobj(wb)
+            out = decomp.decompress(data, max_bytes + 1)
+            if len(out) > max_bytes or decomp.unconsumed_tail:
+                raise ValueError(f"Decompressed response exceeded {max_bytes} bytes")
+            tail = decomp.flush()
+            if len(out) + len(tail) > max_bytes:
+                raise ValueError(f"Decompressed response exceeded {max_bytes} bytes")
+            if not decomp.eof:
+                raise ValueError("Truncated compressed response stream")
+            return out + tail
+        except ValueError:
+            raise
+        except zlib.error as exc:
+            last_exc = exc
+            continue
+    raise ValueError(f"Corrupt {enc} content encoding: {last_exc}")
+
+
+def _safe_charset(ctype: str) -> str:
+    m_cs = re.search(r"charset=([^\s;]+)", ctype or "", re.IGNORECASE)
+    cand = m_cs.group(1).strip("\"'") if m_cs else "utf-8"
+    try:
+        return codecs.lookup(cand).name
+    except LookupError:
+        return "utf-8"
 
 
 # ---------------------------------------------------------------------------
@@ -74,6 +276,7 @@ USER_AGENT = "XENO-Browser/2.0 (+https://github.com/bahira/xeno-browser; XL+XVM)
 # ---------------------------------------------------------------------------
 class XenoHTMLParser(HTMLParser):
     SKIP_TAGS = {"script", "style", "noscript", "svg", "template", "nav", "header", "footer", "aside", "form"}
+    RAW_SKIP_TAGS = {"script", "style", "noscript", "template"}
     BLOCK_TAGS = {"h1", "h2", "h3", "h4", "p", "li", "pre", "blockquote", "tr", "dt", "dd"}
 
     def __init__(self, base_url: str) -> None:
@@ -81,7 +284,7 @@ class XenoHTMLParser(HTMLParser):
         self.base_url = base_url
         self.title = ""
         self._in_title = False
-        self._skip_depth = 0
+        self._skip_stack: List[str] = []
         self._cur_tag: Optional[str] = None
         self._cur_text: List[str] = []
         self._cur_links: List[Dict[str, str]] = []
@@ -122,11 +325,14 @@ class XenoHTMLParser(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
         t = tag.lower()
-        if t in self.SKIP_TAGS:
-            self._skip_depth += 1
-            self.blocked_count += 1
+        if self._skip_stack:
+            if t in self.SKIP_TAGS and self._skip_stack[-1] not in self.RAW_SKIP_TAGS:
+                self._skip_stack.append(t)
+                self.blocked_count += 1
             return
-        if self._skip_depth > 0:
+        if t in self.SKIP_TAGS:
+            self._skip_stack.append(t)
+            self.blocked_count += 1
             return
         if t == "title":
             self._in_title = True
@@ -135,9 +341,9 @@ class XenoHTMLParser(HTMLParser):
         attr_map = {k.lower(): (v or "") for k, v in attrs}
         if t == "a":
             href = attr_map.get("href", "").strip()
-            if href and not href.startswith(("javascript:", "mailto:", "#")):
+            if href and not href.startswith(("mailto:", "#")):
                 full = urllib.parse.urljoin(self.base_url, href)
-                if is_blocked_url(full):
+                if not is_safe_http_url(full) or is_blocked_url(full):
                     self.blocked_count += 1
                 else:
                     self._active_href = full
@@ -146,7 +352,7 @@ class XenoHTMLParser(HTMLParser):
             src = attr_map.get("src", "").strip()
             if src:
                 full = urllib.parse.urljoin(self.base_url, src)
-                m = classify_media_url(full, attr_map.get("title", ""))
+                m = classify_media_url(full, attr_map.get("title", "")) if is_safe_http_url(full) else None
                 if m:
                     self._add_media(m)
                     self._flush()
@@ -164,7 +370,7 @@ class XenoHTMLParser(HTMLParser):
             src = (attr_map.get("src") or attr_map.get("data-src") or "").strip()
             if src:
                 full = urllib.parse.urljoin(self.base_url, src)
-                if is_blocked_url(full):
+                if not is_safe_http_url(full) or is_blocked_url(full):
                     self.blocked_count += 1
                 else:
                     kind = "audio" if t == "audio" or "audio" in attr_map.get("type", "") else "video"
@@ -189,7 +395,7 @@ class XenoHTMLParser(HTMLParser):
                 return
             if src:
                 full = urllib.parse.urljoin(self.base_url, src)
-                if is_blocked_url(full) or is_ui_chrome_image(full):
+                if not is_safe_http_url(full) or is_blocked_url(full) or is_ui_chrome_image(full):
                     self.blocked_count += 1
                     return
                 self._add_media({"kind": "image", "url": full, "title": alt or full.rsplit("/", 1)[-1]})
@@ -217,10 +423,14 @@ class XenoHTMLParser(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
-        if t in self.SKIP_TAGS and self._skip_depth > 0:
-            self._skip_depth -= 1
-            return
-        if self._skip_depth > 0:
+        if self._skip_stack:
+            if t == self._skip_stack[-1]:
+                self._skip_stack.pop()
+            elif self._skip_stack[-1] not in self.RAW_SKIP_TAGS and t in self._skip_stack:
+                while self._skip_stack and self._skip_stack[-1] != t:
+                    self._skip_stack.pop()
+                if self._skip_stack:
+                    self._skip_stack.pop()
             return
         if t == "title":
             self._in_title = False
@@ -249,7 +459,7 @@ class XenoHTMLParser(HTMLParser):
             self._flush()
 
     def handle_data(self, data: str) -> None:
-        if self._skip_depth > 0:
+        if self._skip_stack:
             return
         if self._in_title:
             self.title += data
@@ -301,6 +511,78 @@ def _apply_pdf_shield_to_doc(
     return doc
 
 
+def _parse_pdf_with_shield(
+    raw_bytes: bytes,
+    final_url: str,
+    arena: Optional[XVMPageArena] = None,
+) -> Dict[str, Any]:
+    """Run XENO-PDF-SHIELD BEFORE invoking pypdf; fail-closed if audit fails or flags active content."""
+    title = os.path.basename(urllib.parse.urlparse(final_url).path) or "PDF Document"
+    try:
+        import xeno_pdf_shield
+        audit = xeno_pdf_shield.audit_pdf_bytes(raw_bytes)
+    except Exception as exc:
+        return {
+            "url": final_url,
+            "title": title,
+            "blocks": [{
+                "tag": "div",
+                "text": f"[XENO-PDF-SHIELD] PDF audit failed (blocked fail-closed): {exc}",
+                "links": [],
+                "height": 48.0,
+                "margin": 8.0,
+            }],
+            "media": [],
+            "link_count": 0,
+            "top_links": [],
+            "blocked_count": 1,
+            "bloat_stripped_pct": 0.0,
+            "raw_html_bytes": len(raw_bytes),
+            "pdf_audit": {"safe": False, "error": str(exc), "blocked_tokens": [], "image_count": 0, "has_type4": False},
+        }
+    has_type4 = bool(audit.type4_streams)
+    pdf_audit: Dict[str, Any] = {
+        "safe": audit.safe,
+        "blocked_tokens": list(audit.blocked_names),
+        "image_count": audit.image_count,
+        "has_type4": has_type4,
+        "sha256": audit.sha256,
+    }
+    if not audit.safe:
+        return {
+            "url": final_url,
+            "title": title,
+            "blocks": [{
+                "tag": "div",
+                "text": (
+                    "[XENO-PDF-SHIELD] Blocked active PDF content: "
+                    + ", ".join(audit.blocked_names)
+                ),
+                "links": [],
+                "height": 48.0,
+                "margin": 8.0,
+            }],
+            "media": [],
+            "link_count": 0,
+            "top_links": [],
+            "blocked_count": len(audit.blocked_names),
+            "bloat_stripped_pct": 0.0,
+            "raw_html_bytes": len(raw_bytes),
+            "pdf_audit": pdf_audit,
+        }
+    doc = extract_pdf_text(raw_bytes, final_url)
+    doc["pdf_audit"] = pdf_audit
+    if has_type4 and arena is not None:
+        try:
+            rendered = xeno_pdf_shield.render_type4_ppm_and_cache(
+                raw_bytes, arena, f"pdf-type4://{final_url}", width=16, height=16
+            )
+            doc["pdf_audit"]["pdf_type4_rendered"] = bool(rendered.get("ppm_bytes"))
+        except Exception as exc:
+            doc["pdf_audit"]["type4_error"] = str(exc)
+    return doc
+
+
 def parse_html_document(raw_html: str, url: str) -> Dict[str, Any]:
     clean_html, shield_blocked, shield_backend = strip_html_bloat(raw_html)
     parser = XenoHTMLParser(url)
@@ -317,7 +599,7 @@ def parse_html_document(raw_html: str, url: str) -> Dict[str, Any]:
         "blocks": blocks,
         "media": parser.media[:64],
         "link_count": len(parser.all_links),
-        "top_links": [l["href"] for l in parser.all_links[:6]],
+        "top_links": [lnk["href"] for lnk in parser.all_links[:6]],
         "blocked_count": shield_blocked + parser.blocked_count,
         "shield_backend": shield_backend,
         "bloat_stripped_pct": bloat_pct,
@@ -351,66 +633,211 @@ def normalize_input_url(raw: str) -> str:
     return "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote_plus(s)
 
 
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection connecting directly to a pre-validated IP literal while preserving Host header."""
+
+    def __init__(self, host: str, port: int, *, pinned_ip: str, timeout: float = 10.0) -> None:
+        super().__init__(host, port, timeout=timeout)
+        self._pinned_ip = pinned_ip
+
+    def connect(self) -> None:
+        self.sock = socket.create_connection(
+            (self._pinned_ip, self.port),
+            self.timeout,
+            getattr(self, "source_address", None),
+        )
+        if getattr(self, "_tunnel_host", None):
+            getattr(self, "_tunnel")()
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection pinned to a pre-validated IP literal with SNI/cert verification on original host."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        *,
+        pinned_ip: str,
+        timeout: float = 10.0,
+        context: Optional[ssl.SSLContext] = None,
+    ) -> None:
+        ctx = context if context is not None else ssl.create_default_context()
+        super().__init__(host, port, timeout=timeout, context=ctx)
+        self._pinned_ip = pinned_ip
+        self._tls_hostname = host
+        self._tls_ctx = ctx
+
+    def connect(self) -> None:
+        self.sock = socket.create_connection(
+            (self._pinned_ip, self.port),
+            self.timeout,
+            getattr(self, "source_address", None),
+        )
+        tunnel_host = getattr(self, "_tunnel_host", None)
+        if tunnel_host:
+            server_hostname = str(tunnel_host)
+            getattr(self, "_tunnel")()
+        else:
+            server_hostname = self._tls_hostname
+        self.sock = self._tls_ctx.wrap_socket(self.sock, server_hostname=server_hostname)
+
+
 class KeepAliveHTTPPool:
     """Thread-safe per-origin HTTP/1.1 Keep-Alive + TLS socket reuse pool (zero external deps)."""
 
-    def __init__(self, max_per_origin: int = 4) -> None:
+    def __init__(self, max_per_origin: int = 4, max_origins: int = 32, idle_ttl: float = 60.0) -> None:
         self._max = max_per_origin
+        self._max_origins = max_origins
+        self._idle_ttl = idle_ttl
         self._lock = threading.Lock()
-        self._pools: Dict[Tuple[str, str, int], List[http.client.HTTPConnection]] = {}
+        self._pools: Dict[Tuple[str, str, int, str], List[Tuple[http.client.HTTPConnection, float]]] = {}
         self._ssl_ctx = ssl.create_default_context()
         self.reused_count = 0
         self.created_count = 0
 
-    def _borrow(self, scheme: str, host: str, port: int, timeout: float) -> http.client.HTTPConnection:
-        key = (scheme, host, port)
+    def _evict_stale_locked(self, now: float) -> None:
+        to_close: List[http.client.HTTPConnection] = []
+        empty_keys: List[Tuple[str, str, int, str]] = []
+        for key, lst in self._pools.items():
+            fresh = []
+            for conn, ts in lst:
+                if now - ts <= self._idle_ttl:
+                    fresh.append((conn, ts))
+                else:
+                    to_close.append(conn)
+            if fresh:
+                self._pools[key] = fresh
+            else:
+                empty_keys.append(key)
+        for key in empty_keys:
+            self._pools.pop(key, None)
+        for conn in to_close:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _borrow(self, scheme: str, host: str, port: int, timeout: float, resolved_ip: Optional[str] = None) -> http.client.HTTPConnection:
+        pin_ip = resolved_ip or host
+        key = (scheme, host, port, pin_ip)
+        now = time.monotonic()
         with self._lock:
+            self._evict_stale_locked(now)
             lst = self._pools.get(key)
             if lst:
                 self.reused_count += 1
-                conn = lst.pop()
+                conn, _ts = lst.pop()
+                if not lst:
+                    self._pools.pop(key, None)
                 conn.timeout = timeout
                 return conn
             self.created_count += 1
         if scheme == "https":
-            return http.client.HTTPSConnection(host, port, timeout=timeout, context=self._ssl_ctx)
-        return http.client.HTTPConnection(host, port, timeout=timeout)
+            return _PinnedHTTPSConnection(host, port, pinned_ip=pin_ip, timeout=timeout, context=self._ssl_ctx)
+        return _PinnedHTTPConnection(host, port, pinned_ip=pin_ip, timeout=timeout)
 
-    def _release(self, scheme: str, host: str, port: int, conn: http.client.HTTPConnection) -> None:
-        key = (scheme, host, port)
+    def _release(self, scheme: str, host: str, port: int, conn: http.client.HTTPConnection, resolved_ip: Optional[str] = None) -> None:
+        pin_ip = resolved_ip or host
+        key = (scheme, host, port, pin_ip)
+        now = time.monotonic()
+        evicted: List[http.client.HTTPConnection] = []
         with self._lock:
+            self._evict_stale_locked(now)
+            if key not in self._pools and len(self._pools) >= self._max_origins:
+                oldest_key = min(self._pools.keys(), key=lambda k: self._pools[k][0][1])
+                for old_conn, _ in self._pools.pop(oldest_key, []):
+                    evicted.append(old_conn)
             lst = self._pools.setdefault(key, [])
             if len(lst) < self._max:
-                lst.append(conn)
-                return
-        try:
-            conn.close()
-        except Exception:
-            pass
+                lst.append((conn, now))
+                conn = None  # type: ignore[assignment]
+        for old_conn in evicted:
+            try:
+                old_conn.close()
+            except Exception:
+                pass
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
-    def get(self, url: str, headers: Dict[str, str], timeout: float = 10.0, max_redirects: int = 5) -> Tuple[str, Dict[str, str], bytes]:
+    def close_all(self) -> None:
+        with self._lock:
+            conns = [c for lst in self._pools.values() for c, _ in lst]
+            self._pools.clear()
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def get(
+        self,
+        url: str,
+        headers: Dict[str, str],
+        timeout: float = 10.0,
+        max_redirects: int = 5,
+        *,
+        allow_loopback: bool = False,
+        blocked_ports: Set[int] | Tuple[int, ...] = (),
+    ) -> Tuple[str, Dict[str, str], bytes]:
         cur = url
-        for _ in range(max_redirects + 1):
-            p = urllib.parse.urlparse(cur)
-            scheme = (p.scheme or "https").lower()
-            host = p.hostname or ""
-            port = p.port or (443 if scheme == "https" else 80)
-            target = (p.path or "/") + (f"?{p.query}" if p.query else "")
+        cur_allow_loopback = allow_loopback
+        for _hop in range(max_redirects + 1):
+            scheme, host, port, target, is_lb, resolved_ip = _resolve_and_validate_url(
+                cur, allow_loopback=cur_allow_loopback, blocked_ports=blocked_ports
+            )
+            # Leaving loopback on ANY hop permanently revokes loopback access.
+            if not is_lb:
+                cur_allow_loopback = False
             last_exc: Optional[Exception] = None
             for attempt in range(2):
-                conn = self._borrow(scheme, host, port, timeout)
+                conn = self._borrow(scheme, host, port, timeout, resolved_ip=resolved_ip)
                 try:
                     conn.request("GET", target, headers=headers)
                     resp = conn.getresponse()
                     status = resp.status
-                    hdrs = {k.lower(): v for k, v in resp.getheaders()}
-                    body = resp.read(3 * 1024 * 1024)
-                    if hdrs.get("connection", "").lower() != "close":
-                        self._release(scheme, host, port, conn)
+                    hdrs: Dict[str, str] = {}
+                    csp_vals: List[str] = []
+                    conn_vals: List[str] = []
+                    for k, v in resp.getheaders():
+                        kl = k.lower()
+                        if kl == "content-security-policy":
+                            csp_vals.append(v)
+                        elif kl == "connection":
+                            conn_vals.append(v)
+                        else:
+                            hdrs[kl] = v
+                    if csp_vals:
+                        hdrs["content-security-policy"] = ", ".join(csp_vals)
+                    if conn_vals:
+                        hdrs["connection"] = ", ".join(conn_vals)
+                    body = resp.read(MAX_HTTP_BODY_BYTES + 1)
+                    truncated = len(body) > MAX_HTTP_BODY_BYTES
+                    if truncated:
+                        body = body[:MAX_HTTP_BODY_BYTES]
+                    conn_tokens = {
+                        tok.strip().lower()
+                        for tok in hdrs.get("connection", "").split(",")
+                        if tok.strip()
+                    }
+                    can_reuse = (
+                        not truncated
+                        and not resp.will_close
+                        and "close" not in conn_tokens
+                        and resp.isclosed()
+                    )
+                    if can_reuse:
+                        self._release(scheme, host, port, conn, resolved_ip=resolved_ip)
                     else:
                         conn.close()
                     if status in (301, 302, 303, 307, 308) and "location" in hdrs:
-                        cur = urllib.parse.urljoin(cur, hdrs["location"])
+                        nxt = urllib.parse.urljoin(cur, hdrs["location"])
+                        if not is_safe_http_url(nxt):
+                            raise ValueError(f"Blocked redirect to unsafe URL: {nxt!r}")
+                        cur = nxt
                         break
                     if status >= 400:
                         raise urllib.error.HTTPError(cur, status, resp.reason, hdrs, None)  # type: ignore[arg-type]
@@ -439,7 +866,14 @@ class KeepAliveHTTPPool:
 _HTTP_POOL = KeepAliveHTTPPool()
 
 
-def fetch_and_parse(url: str, timeout: float = 10.0) -> Dict[str, Any]:
+def fetch_and_parse(
+    url: str,
+    timeout: float = 10.0,
+    *,
+    allow_loopback: bool = False,
+    blocked_ports: Set[int] | Tuple[int, ...] = (),
+    arena: Optional[XVMPageArena] = None,
+) -> Dict[str, Any]:
     t0 = time.perf_counter()
     # Direct media shortcut (YouTube/Vimeo/MP4/MP3) -> ZERO heavy JS page download!
     direct_media = classify_media_url(url)
@@ -449,12 +883,11 @@ def fetch_and_parse(url: str, timeout: float = 10.0) -> Dict[str, Any]:
             # Fast lightweight oEmbed title lookup (optional, 2s timeout)
             try:
                 oembed = f"https://www.youtube.com/oembed?url={urllib.parse.quote(url, safe='')}&format=json"
-                req_o = urllib.request.Request(oembed, headers={"User-Agent": USER_AGENT})
-                with urllib.request.urlopen(req_o, timeout=2.0) as ro:
-                    meta = json.loads(ro.read().decode("utf-8", errors="replace"))
-                    title = meta.get("title") or title
-                    direct_media["title"] = title
-                    direct_media["author"] = meta.get("author_name", "")
+                _, _, o_bytes = _HTTP_POOL.get(oembed, headers={"User-Agent": USER_AGENT}, timeout=2.0)
+                meta = json.loads(o_bytes.decode("utf-8", errors="replace"))
+                title = meta.get("title") or title
+                direct_media["title"] = title
+                direct_media["author"] = meta.get("author_name", "")
             except Exception:
                 pass
         return {
@@ -484,29 +917,25 @@ def fetch_and_parse(url: str, timeout: float = 10.0) -> Dict[str, Any]:
         "Accept-Encoding": "gzip, deflate",
         "Connection": "keep-alive",
     }
-    final_url, hdrs, raw_bytes = _HTTP_POOL.get(url, headers=headers, timeout=timeout)
+    final_url, hdrs, raw_bytes = _HTTP_POOL.get(
+        url,
+        headers=headers,
+        timeout=timeout,
+        allow_loopback=allow_loopback,
+        blocked_ports=blocked_ports,
+    )
     ctype = hdrs.get("content-type", "text/html")
     cenc = hdrs.get("content-encoding", "").lower()
     xfo = hdrs.get("x-frame-options", "")
     csp = hdrs.get("content-security-policy", "")
-    if "gzip" in cenc:
-        try:
-            raw_bytes = gzip.decompress(raw_bytes)
-        except Exception:
-            pass
-    elif "deflate" in cenc:
-        try:
-            raw_bytes = zlib.decompress(raw_bytes)
-        except Exception:
-            pass
-    m_cs = re.search(r"charset=([^\s;]+)", ctype, re.IGNORECASE)
-    charset = m_cs.group(1).strip("\"'") if m_cs else "utf-8"
+    if "gzip" in cenc or "deflate" in cenc:
+        raw_bytes = _bounded_decompress(raw_bytes, cenc, MAX_DECOMPRESSED_BODY_BYTES)
+    charset = _safe_charset(ctype)
     text = raw_bytes.decode(charset, errors="replace")
 
     fetch_ms = round((time.perf_counter() - t0) * 1e3, 1)
     if "application/pdf" in ctype.lower() or final_url.lower().endswith(".pdf"):
-        doc = extract_pdf_text(raw_bytes, final_url)
-        _apply_pdf_shield_to_doc(doc, raw_bytes, final_url)
+        doc = _parse_pdf_with_shield(raw_bytes, final_url, arena=arena)
     elif "json" in ctype.lower() or "text/plain" in ctype.lower():
         formatted = text
         if "json" in ctype.lower():
@@ -543,12 +972,20 @@ class XenoBrowserEngine:
         xvm_budget_bytes: int = 2 * 1024 * 1024,
         vault_path: Optional[str] = None,
         profile: str = "default",
+        allow_direct_loopback: bool = True,
     ) -> None:
         self.profile = sanitize_profile_name(profile)
-        self.arena = XVMPageArena(budget_bytes=xvm_budget_bytes, vault_path=vault_path)
+        self.allow_direct_loopback = bool(allow_direct_loopback)
+        self.blocked_ports: Set[int] = set()
+        self.arena = XVMPageArena(
+            budget_bytes=xvm_budget_bytes,
+            vault_path=vault_path,
+            max_backing_bytes=(32 * 1024 * 1024 if vault_path else None),
+        )
         self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="xvm-prefetch")
         self._inflight: Set[str] = set()
         self._pf_lock = threading.Lock()
+        self._closed = False
         self.prefetched_count = 0
         self.total_blocked = 0
         app_root = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
@@ -558,26 +995,33 @@ class XenoBrowserEngine:
             prefs_path = os.path.join(prof_base, "prefs.json")
             user_mods = os.path.join(os.environ.get("LOCALAPPDATA", tempfile.gettempdir()), "XENO-Browser", "modules")
         else:
-            logs_root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "sessions")
+            logs_root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "sessions", self.profile)
             prefs_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", f"prefs_{self.profile}.json")
             user_mods = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "modules")
         self.recorder = SessionRecorder(logs_root)
         self.prefs = PrefsStore(prefs_path)
-        self.modules = ModuleManager([os.path.join(app_root, "modules"), user_mods])
+        self.modules = ModuleManager([os.path.join(app_root, "modules")], user_dirs=[user_mods])
         self.downloads = DownloadManager()
 
     def prefetch_async(self, raw_url: str) -> bool:
         url = normalize_input_url(raw_url)
-        if is_blocked_url(url) or self.arena.get(url) is not None:
+        if not is_safe_http_url(url) or is_blocked_url(url) or self.arena.contains(url):
             return False
         with self._pf_lock:
-            if url in self._inflight:
+            if self._closed or url in self._inflight or len(self._inflight) >= MAX_PREFETCH_INFLIGHT:
                 return False
             self._inflight.add(url)
+            blocked_ports = set(self.blocked_ports)
 
         def _job() -> None:
             try:
-                doc = fetch_and_parse(url, timeout=6.0)
+                doc = fetch_and_parse(
+                    url,
+                    timeout=6.0,
+                    allow_loopback=self.allow_direct_loopback,
+                    blocked_ports=blocked_ports,
+                    arena=self.arena,
+                )
                 self.arena.put(doc["url"], doc)
                 if doc["url"] != url:
                     self.arena.put(url, doc)
@@ -590,8 +1034,13 @@ class XenoBrowserEngine:
                 with self._pf_lock:
                     self._inflight.discard(url)
 
-        self._pool.submit(_job)
-        return True
+        try:
+            self._pool.submit(_job)
+            return True
+        except RuntimeError:
+            with self._pf_lock:
+                self._inflight.discard(url)
+            return False
 
     def navigate(
         self,
@@ -609,7 +1058,14 @@ class XenoBrowserEngine:
             pack_meta = None
         else:
             try:
-                doc = fetch_and_parse(url)
+                with self._pf_lock:
+                    blocked_ports = set(self.blocked_ports)
+                doc = fetch_and_parse(
+                    url,
+                    allow_loopback=self.allow_direct_loopback,
+                    blocked_ports=blocked_ports,
+                    arena=self.arena,
+                )
             except urllib.error.HTTPError as exc:
                 if exc.code in (403, 429, 503):
                     doc = {
@@ -663,8 +1119,9 @@ class XenoBrowserEngine:
         n_total = len(blocks)
         culled_pct = round(100.0 * (1.0 - (n_vis / max(1, n_total))), 1) if n_total else 0.0
         xvm_stats = self.arena.stats()
-        xvm_stats["prefetched_count"] = self.prefetched_count
-        xvm_stats["total_blocked"] = self.total_blocked
+        with self._pf_lock:
+            xvm_stats["prefetched_count"] = self.prefetched_count
+            xvm_stats["total_blocked"] = self.total_blocked
         diag = classify_site_format(
             url=doc["url"],
             content_type=doc.get("content_type", "text/html"),
@@ -728,7 +1185,10 @@ class XenoBrowserEngine:
         }
 
     def close(self) -> None:
+        with self._pf_lock:
+            self._closed = True
         self._pool.shutdown(wait=False, cancel_futures=True)
+        _HTTP_POOL.close_all()
         self.arena.close()
 
 
@@ -740,10 +1200,8 @@ BROWSER_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>XENO-Browser v2 // Hyper-Accelerator &amp; Media Theater</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Syne:wght@700;800&display=swap" rel="stylesheet">
+<title>XENO-Browser __XENO_VERSION__ // Hyper-Accelerator &amp; Media Theater</title>
+<meta name="xeno-api-token" content="__XENO_API_TOKEN_META__">
 <style>
   :root {
     --bg: #06070a;
@@ -1015,7 +1473,7 @@ BROWSER_HTML = r"""<!DOCTYPE html>
 <body>
   <header class="chrome">
     <div class="tabs-row" id="tabsRow">
-      <span class="brand-chip"><span class="x-sprite i-reactor" style="--sz:20px;"></span> XENO-BROWSER v6.0</span>
+      <span class="brand-chip"><span class="x-sprite i-reactor" style="--sz:20px;"></span> XENO-BROWSER __XENO_VERSION__</span>
       <button class="nbtn" id="newTabBtn" title="New Tab (Ctrl+T)">+ Tab</button>
       <button class="nbtn" id="palBtn" title="Command Palette (Ctrl+K)">⌘ Ctrl+K</button>
       <button class="nbtn" id="jingleBtn" title="Play 5s Tenor Choir XENO Jingle">♫ Jingle</button>
@@ -1087,7 +1545,7 @@ BROWSER_HTML = r"""<!DOCTYPE html>
   <div class="viewport-wrap">
     <main class="viewport" id="viewport">
       <div class="page-sheet" id="pageSheet">
-        <h1 class="page-h1">XENO-Browser v6.0 Ready</h1>
+        <h1 class="page-h1">XENO-Browser __XENO_VERSION__ Ready</h1>
         <p class="page-p">Hyper-accelerated browsing with <b>3x Native C99 Kernels</b>, <b>XVM mmap Vault</b>, <b>Split-View</b>, <b>PDF Reader</b>, <b>Offline Pins</b>, <b>E2E Sync</b>, and <b>Auto-Live WebView2 GPU</b>.</p>
       </div>
     </main>
@@ -1113,6 +1571,40 @@ BROWSER_HTML = r"""<!DOCTYPE html>
 
 <script>
 (() => {
+  const XENO_API_TOKEN = /*__XENO_API_TOKEN_JS__*/"";
+  const _origFetch = window.fetch.bind(window);
+  window.fetch = (input, init) => {
+    const opts = init ? Object.assign({}, init) : {};
+    const isReq = typeof Request !== "undefined" && input instanceof Request;
+    const method = String(opts.method || (isReq ? input.method : "GET")).toUpperCase();
+    const urlStr = typeof input === "string" ? input : (input && input.url ? input.url : "");
+    let isSameOriginApi = false;
+    try {
+      const parsed = new URL(urlStr, window.location.origin);
+      isSameOriginApi = parsed.origin === window.location.origin && parsed.pathname.startsWith("/api/");
+    } catch (_) {}
+    if ((method === "GET" || method === "POST") && isSameOriginApi && XENO_API_TOKEN) {
+      const hdrs = new Headers(opts.headers || (isReq ? input.headers : undefined));
+      hdrs.set("X-Xeno-Token", XENO_API_TOKEN);
+      opts.headers = hdrs;
+    }
+    return _origFetch(input, opts);
+  };
+  function safeUrl(raw, allowSameOrigin = true) {
+    try {
+      const u = new URL(String(raw || ""), window.location.href);
+      if (u.protocol !== "http:" && u.protocol !== "https:") return "";
+      if (!u.hostname) return "";
+      if (!allowSameOrigin) {
+        if (u.origin === window.location.origin) return "";
+        const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+        if (h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "0.0.0.0" || h.startsWith("127.")) return "";
+      }
+      return u.href;
+    } catch (_) {
+      return "";
+    }
+  }
   let tabs = [{ id: 1, title: "XENO Core", url: "https://github.com/bahira/xeno", history: [], hIdx: -1, data: null }];
   let activeId = 1;
   let nextId = 2;
@@ -1335,33 +1827,38 @@ BROWSER_HTML = r"""<!DOCTYPE html>
   }
 
   function renderMediaWidget(m, idx) {
+    const safeSrcUrl = safeUrl(m.url, true);
+    const safeEmbed = safeUrl(m.embed, false);
     if (m.kind === "youtube" || m.kind === "vimeo") {
+      if (!safeEmbed) return "";
       return `<div class="theater-box">
         <div class="theater-head">
           <div class="theater-title">🎬 ${esc(m.title)}</div>
-          <a class="xlink" href="${esc(m.url)}" target="_blank" rel="noopener">↗ Source</a>
+          ${safeSrcUrl ? `<a class="xlink" href="${esc(safeSrcUrl)}" target="_blank" rel="noopener">↗ Source</a>` : ""}
         </div>
-        <iframe class="theater-frame" src="${esc(m.embed)}" allow="accelerometer; autoplay; encrypted-media; picture-in-picture; fullscreen" allowfullscreen></iframe>
+        <iframe class="theater-frame" src="${esc(safeEmbed)}" referrerpolicy="no-referrer" sandbox="allow-scripts allow-same-origin allow-presentation allow-popups" allow="accelerometer; autoplay; encrypted-media; picture-in-picture; fullscreen" allowfullscreen></iframe>
       </div>`;
     }
     if (m.kind === "video") {
+      if (!safeSrcUrl) return "";
       const vidId = "xvid_" + idx;
       return `<div class="theater-box">
         <div class="theater-head">
           <div class="theater-title">🎬 ${esc(m.title)}</div>
           <div class="speed-bar">${[0.5,1,1.25,1.5,2,2.5].map((s)=>`<button class="spd-btn ${s===1?'on':''}" data-vid="${vidId}" data-spd="${s}">${s}x</button>`).join("")}</div>
         </div>
-        <video id="${vidId}" class="theater-video" controls preload="metadata" src="${esc(m.url)}"></video>
+        <video id="${vidId}" class="theater-video" controls preload="metadata" src="${esc(safeSrcUrl)}"></video>
       </div>`;
     }
     if (m.kind === "audio") {
+      if (!safeSrcUrl) return "";
       const aid = "xaud_" + idx;
       return `<div class="theater-box">
         <div class="theater-head">
           <div class="theater-title">🎧 ${esc(m.title)}</div>
           <div class="speed-bar">${[1,1.25,1.5,2].map((s)=>`<button class="spd-btn ${s===1?'on':''}" data-vid="${aid}" data-spd="${s}">${s}x</button>`).join("")}</div>
         </div>
-        <audio id="${aid}" style="width:100%;" controls preload="metadata" src="${esc(m.url)}"></audio>
+        <audio id="${aid}" style="width:100%;" controls preload="metadata" src="${esc(safeSrcUrl)}"></audio>
       </div>`;
     }
     return "";
@@ -1375,8 +1872,11 @@ BROWSER_HTML = r"""<!DOCTYPE html>
     });
     pageSheet.querySelectorAll("img[data-zoom]").forEach((im) => {
       im.addEventListener("click", () => {
-        lightboxImg.src = im.getAttribute("data-zoom");
-        lightbox.classList.add("open");
+        const zu = safeUrl(im.getAttribute("data-zoom"), true);
+        if (zu) {
+          lightboxImg.src = zu;
+          lightbox.classList.add("open");
+        }
       });
     });
     pageSheet.querySelectorAll("button.spd-btn").forEach((btn) => {
@@ -1405,7 +1905,9 @@ BROWSER_HTML = r"""<!DOCTYPE html>
       if (imgs.length) {
         out += `<h2 class="page-h2">Image Gallery (Click to Zoom)</h2><div class="media-grid">`;
         imgs.forEach((im) => {
-          out += `<div class="media-card"><img src="${esc(im.url)}" data-zoom="${esc(im.url)}" alt="${esc(im.title)}" loading="lazy"><div style="font-size:10px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(im.title)}</div></div>`;
+          const iu = safeUrl(im.url, true);
+          if (!iu) return;
+          out += `<div class="media-card"><img src="${esc(iu)}" data-zoom="${esc(iu)}" alt="${esc(im.title)}" loading="lazy"><div style="font-size:10px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(im.title)}</div></div>`;
         });
         out += `</div>`;
       }
@@ -1447,7 +1949,12 @@ BROWSER_HTML = r"""<!DOCTYPE html>
       if (diag.iframe_blocked || diag.requires_live_webview) {
         out += `<div class="page-quote"><b>Auth / SPA Notice:</b> <code>${esc(d.url)}</code> requires a full native Chromium/WebView2 session (cookies, OAuth2, passkeys, or blocked iframe headers). Click <b>Open Native Live Window</b> above to launch it with your persistent XENO-Browser profile (Google, GitHub, Gmail stay signed in!).</div>`;
       } else {
-        out += `<iframe src="${esc(d.url)}" style="width:100%;height:74vh;border:1px solid var(--border);border-radius:8px;background:#06070a;color-scheme:dark;" sandbox="allow-scripts allow-same-origin allow-forms allow-popups"></iframe>`;
+        const liveSrc = safeUrl(d.url, false);
+        if (liveSrc) {
+          out += `<iframe src="${esc(liveSrc)}" style="width:100%;height:74vh;border:1px solid var(--border);border-radius:8px;background:#06070a;color-scheme:dark;" sandbox="allow-scripts allow-same-origin allow-forms allow-popups"></iframe>`;
+        } else {
+          out += `<div class="page-quote">Blocked unsafe or local XENO origin inside Live iframe.</div>`;
+        }
       }
       pageSheet.innerHTML = out;
       const nb = document.getElementById("openNativeLiveBtn");
@@ -1473,7 +1980,7 @@ BROWSER_HTML = r"""<!DOCTYPE html>
       pageSheet.innerHTML = `<h1 class="page-h1">🔐 Offline Pins, Downloads &amp; E2E Sync</h1><p class="page-p">Loading vault state...</p>`;
       Promise.all([fetch("/api/downloads").then((r) => r.json()), fetch("/api/prefs").then((r) => r.json())]).then(([dl, pr]) => {
         const dlRows = (dl.items || []).map((x) =>
-          `<tr><td>${esc(x.ts)}</td><td><b>${esc(x.filename)}</b></td><td>${x.size_kb} KB</td><td><code>${esc(x.sha256)}</code></td><td>${esc(x.path)}</td></tr>`
+          `<tr><td>${esc(x.ts)}</td><td><b>${esc(x.filename)}</b></td><td>${x.size_kb} KB</td><td><code title="${esc(x.sha256)}">${esc(String(x.sha256 || "").slice(0, 16))}</code></td><td>${esc(x.path)}</td></tr>`
         ).join("") || `<tr><td colspan="5" style="color:var(--muted);">No downloads yet — click ⬇ on any URL or PDF.</td></tr>`;
         const pinRows = (pr.pinned_offline || []).map((p) =>
           `<tr><td><a class="xlink" data-href="${esc(p.url)}">📌 ${esc(p.title)}</a></td><td>${esc(p.url.slice(0, 64))}</td></tr>`
@@ -1485,11 +1992,11 @@ BROWSER_HTML = r"""<!DOCTYPE html>
           <table class="inspector-table"><thead><tr><th>Time</th><th>File</th><th>Size</th><th>SHA-256</th><th>Path</th></tr></thead><tbody>${dlRows}</tbody></table>
           <h2 class="page-h2">🔐 E2E Encrypted Sync (PBKDF2 + HMAC-SHA256)</h2>
           <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
-            <input id="syncPass" type="password" class="url-input" placeholder="Passphrase (min 4 chars)..." style="max-width:260px;" />
+            <input id="syncPass" type="password" class="url-input" placeholder="Passphrase (min 12 chars)..." style="max-width:260px;" />
             <button class="nbtn active" id="syncEncBtn">Export Encrypted Bundle</button>
             <button class="nbtn" id="syncDecBtn">Import Encrypted Bundle</button>
           </div>
-          <textarea id="syncBox" rows="4" style="width:100%;background:#06070a;color:var(--cyan);border:1px solid var(--border);border-radius:6px;padding:8px;font-family:inherit;font-size:11px;" placeholder="Encrypted XSYNC1 bundle appears here..."></textarea>`;
+          <textarea id="syncBox" rows="4" style="width:100%;background:#06070a;color:var(--cyan);border:1px solid var(--border);border-radius:6px;padding:8px;font-family:inherit;font-size:11px;" placeholder="Encrypted XSYNC1/XSYNC2 bundle appears here..."></textarea>`;
         bindInteractiveMediaAndLinks();
         document.getElementById("syncEncBtn").onclick = async () => {
           const pass = document.getElementById("syncPass").value;
@@ -1552,7 +2059,10 @@ BROWSER_HTML = r"""<!DOCTYPE html>
       else if (tag === "pre") htmlOut += `<pre class="page-pre">${esc(b.text)}</pre>`;
       else if (tag === "blockquote") htmlOut += `<blockquote class="page-quote">${esc(b.text)}</blockquote>`;
       else if (tag === "hr") htmlOut += `<hr style="border:none;border-top:1px solid var(--border);margin:16px 0;">`;
-      else if (tag === "img") htmlOut += `<div><img class="page-img" src="${esc(b.src)}" data-zoom="${esc(b.src)}" alt="${esc(b.text)}" loading="lazy"></div>`;
+      else if (tag === "img") {
+        const su = safeUrl(b.src, true);
+        if (su) htmlOut += `<div><img class="page-img" src="${esc(su)}" data-zoom="${esc(su)}" alt="${esc(b.text)}" loading="lazy"></div>`;
+      }
       else if (tag === "link" && b.links && b.links[0]) {
         htmlOut += `<div style="margin:4px 0;"><a class="xlink" data-href="${esc(b.links[0].href)}">↗ ${esc(b.text)}</a></div>`;
       } else if (tag === "li") htmlOut += `<li class="page-li">${esc(b.text)}</li>`;
@@ -1860,9 +2370,15 @@ BROWSER_HTML = r"""<!DOCTYPE html>
   document.getElementById("splitBtn").onclick = () => {
     const open = splitPane.classList.toggle("open");
     document.getElementById("splitBtn").classList.toggle("active", open);
-    if (open && splitFrame.src === "about:blank") splitFrame.src = splitUrlInput.value;
+    if (open && splitFrame.src === "about:blank") {
+      const su = safeUrl(splitUrlInput.value, false);
+      if (su) splitFrame.src = su;
+    }
   };
-  document.getElementById("splitGoBtn").onclick = () => { splitFrame.src = splitUrlInput.value; };
+  document.getElementById("splitGoBtn").onclick = () => {
+    const su = safeUrl(splitUrlInput.value, false);
+    if (su) splitFrame.src = su;
+  };
   document.getElementById("splitCloseBtn").onclick = () => {
     splitPane.classList.remove("open");
     document.getElementById("splitBtn").classList.remove("active");
@@ -1941,17 +2457,135 @@ BROWSER_HTML = r"""<!DOCTYPE html>
 </script>
 </body>
 </html>
-"""
+""".replace("__XENO_VERSION__", CURRENT_VERSION)
+
+
+def _render_browser_html(api_token: str) -> bytes:
+    meta_tok = html.escape(api_token, quote=True)
+    js_tok = json.dumps(api_token).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+    rendered = (
+        BROWSER_HTML
+        .replace("__XENO_API_TOKEN_META__", meta_tok)
+        .replace('/*__XENO_API_TOKEN_JS__*/""', js_tok)
+    )
+    return rendered.encode("utf-8")
 
 
 class BrowserHandler(BaseHTTPRequestHandler):
+    timeout = 15
+
     def log_message(self, fmt: str, *args: Any) -> None:
         pass
+
+    def _allowed_hosts(self) -> Set[str]:
+        hosts = set(_LOOPBACK_HOSTS)
+        extra = getattr(self.server, "allowed_hosts", ())
+        for h in extra:
+            if h:
+                hosts.add(str(h).lower().strip("[]"))
+        return hosts
+
+    def _server_port(self) -> int:
+        addr = self.server.server_address
+        if isinstance(addr, tuple) and len(addr) >= 2:
+            return int(addr[1])
+        return 0
+
+    def _self_ports(self) -> Set[int]:
+        port = self._server_port()
+        return {port} if port > 0 else set()
+
+    def _validate_host_header(self) -> bool:
+        raw_host = (self.headers.get("Host") or "").strip()
+        if not raw_host:
+            return False
+        if any(ch.isspace() or ch in "@/?#\\" for ch in raw_host):
+            return False
+        try:
+            parsed = urllib.parse.urlparse(f"http://{raw_host}")
+            if (
+                parsed.username is not None
+                or parsed.password is not None
+                or parsed.path
+                or parsed.params
+                or parsed.query
+                or parsed.fragment
+            ):
+                return False
+            host = (parsed.hostname or "").rstrip(".").lower()
+            port = parsed.port
+        except ValueError:
+            return False
+        if host not in self._allowed_hosts():
+            return False
+        srv_port = self._server_port()
+        effective_port = port if port is not None else 80
+        if effective_port != srv_port:
+            return False
+        return True
+
+    def _validate_origin_header(self) -> bool:
+        origin = (self.headers.get("Origin") or "").strip()
+        if not origin:
+            return True
+        if origin.lower() == "null":
+            return False
+        try:
+            parsed = urllib.parse.urlparse(origin)
+            host = (parsed.hostname or "").rstrip(".").lower()
+            port = parsed.port
+        except ValueError:
+            return False
+        if parsed.scheme.lower() not in ("http", "https") or host not in self._allowed_hosts():
+            return False
+        if port is not None and port != self._server_port():
+            return False
+        return True
+
+    def _validate_api_token(self) -> bool:
+        expected = getattr(self.server, "api_token", "")
+        if not expected:
+            return False
+        provided = (self.headers.get("X-Xeno-Token") or "").strip()
+        return bool(provided) and hmac.compare_digest(provided, expected)
+
+    def _read_body_strict(self, max_len: int) -> Optional[bytes]:
+        if self.headers.get("Transfer-Encoding") is not None:
+            self._send(HTTPStatus.BAD_REQUEST, "application/json", b'{"error":"Transfer-Encoding not supported"}')
+            return None
+        all_lens = self.headers.get_all("Content-Length") or []
+        if len(all_lens) > 1:
+            self._send(HTTPStatus.BAD_REQUEST, "application/json", b'{"error":"multiple Content-Length headers"}')
+            return None
+        raw_len = all_lens[0] if all_lens else None
+        if raw_len is None or raw_len.strip() == "":
+            return b"{}"
+        len_str = raw_len.strip()
+        if not (len_str.isascii() and len_str.isdigit()):
+            self._send(HTTPStatus.BAD_REQUEST, "application/json", b'{"error":"invalid Content-Length"}')
+            return None
+        length = int(len_str)
+        if length > max_len:
+            self._send(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "application/json", b'{"error":"payload too large"}')
+            return None
+        if length == 0:
+            return b"{}"
+        data = self.rfile.read(length)
+        if len(data) != length:
+            self._send(HTTPStatus.BAD_REQUEST, "application/json", b'{"error":"truncated request body"}')
+            return None
+        return data
 
     def _send(self, status: int, ctype: str, body: bytes, extra_headers: Optional[Dict[str, str]] = None) -> None:
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
+        if ctype.startswith("text/html"):
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+        else:
+            self.send_header("X-Content-Type-Options", "nosniff")
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
@@ -1959,10 +2593,25 @@ class BrowserHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self) -> None:
+        if not self._validate_host_header():
+            self._send(HTTPStatus.FORBIDDEN, "application/json", b'{"error":"forbidden host"}')
+            return
         path = urllib.parse.urlparse(self.path).path
+        if path in POST_ONLY_PATHS:
+            self._send(
+                HTTPStatus.METHOD_NOT_ALLOWED,
+                "application/json",
+                b'{"error":"method not allowed"}',
+                {"Allow": "POST"},
+            )
+            return
+        if path in AUTH_REQUIRED_GET_PATHS and not self._validate_api_token():
+            self._send(HTTPStatus.FORBIDDEN, "application/json", b'{"error":"invalid or missing X-Xeno-Token"}')
+            return
         engine: XenoBrowserEngine = self.server.engine  # type: ignore[attr-defined]
         if path in ("/", "/index.html"):
-            self._send(HTTPStatus.OK, "text/html; charset=utf-8", BROWSER_HTML.encode("utf-8"))
+            api_token = str(getattr(self.server, "api_token", ""))
+            self._send(HTTPStatus.OK, "text/html; charset=utf-8", _render_browser_html(api_token))
         elif path == "/assets/xeno_icons_sheet.png":
             root = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
             p = os.path.join(root, "assets", "xeno_icons_sheet.png")
@@ -2015,8 +2664,9 @@ class BrowserHandler(BaseHTTPRequestHandler):
             self._send(HTTPStatus.OK, "application/json", json.dumps(engine.recorder.summary(), ensure_ascii=False).encode("utf-8"))
         elif path == "/api/xvm":
             st = engine.arena.stats()
-            st["prefetched_count"] = engine.prefetched_count
-            st["total_blocked"] = engine.total_blocked
+            with engine._pf_lock:
+                st["prefetched_count"] = engine.prefetched_count
+                st["total_blocked"] = engine.total_blocked
             self._send(HTTPStatus.OK, "application/json", json.dumps(st).encode("utf-8"))
         elif path == "/api/health":
             media_backend = "none"
@@ -2042,134 +2692,30 @@ class BrowserHandler(BaseHTTPRequestHandler):
                     "profile": engine.profile,
                     "modules_loaded": len(engine.modules.list_modules()),
                     "xeno_media": media_backend,
+                    "xl_browser": "xl-c99" if engine.arena.engine_name == "xl-c99" else "xl-py-parity",
                     "xl_html_shield": "xl-shield-c99" if is_xl_shield_available() else "py-fallback",
                     "url_shield": url_shield_backend,
                 }).encode("utf-8"),
             )
-        elif path == "/api/ingest-dom":
-            try:
-                raw_big = raw
-                if length > len(raw):
-                    raw_big = raw + self.rfile.read(min(length - len(raw), 2 * 1024 * 1024))
-                payload = json.loads(raw_big.decode("utf-8", errors="replace"))
-                u = normalize_input_url(str(payload.get("url", "https://live.local")))
-                html_txt = str(payload.get("html", ""))
-                doc = parse_html_document(html_txt, u)
-                if payload.get("title"):
-                    doc["title"] = str(payload["title"])[:160]
-                doc["fetch_ms"] = 0.0
-                doc["content_type"] = "text/html"
-                doc = engine.modules.apply_document_hooks(doc)
-                meta = engine.arena.put(u, doc)
-                self._send(HTTPStatus.OK, "application/json", json.dumps({"ingested": True, "url": u, "blocks": len(doc["blocks"]), "pack_meta": meta}).encode("utf-8"))
-            except Exception as exc:
-                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
-        elif path == "/api/index-snippet":
-            try:
-                payload = json.loads(raw.decode("utf-8", errors="replace"))
-                u = normalize_input_url(str(payload.get("url", "")))
-                title = str(payload.get("title") or u)[:160]
-                text = str(payload.get("text") or "")[:4000]
-                if u.startswith(("http://", "https://")) and text:
-                    doc = {
-                        "url": u,
-                        "title": title,
-                        "blocks": [{"kind": "p", "text": text, "href": ""}],
-                        "media": [],
-                        "links": [],
-                        "blocked_count": 0,
-                        "fetch_ms": 0.0,
-                        "content_type": "text/plain",
-                        "raw_bytes": len(text.encode("utf-8", errors="replace")),
-                    }
-                    meta = engine.arena.put(u, doc)
-                    self._send(HTTPStatus.OK, "application/json", json.dumps({"indexed": True, "url": u, "pack_meta": meta}).encode("utf-8"))
-                else:
-                    self._send(HTTPStatus.OK, "application/json", json.dumps({"indexed": False}).encode("utf-8"))
-            except Exception as exc:
-                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
-        elif path == "/api/update-apply":
-            try:
-                res = apply_self_update(current_version=CURRENT_VERSION, relaunch=True)
-                self._send(HTTPStatus.OK, "application/json", json.dumps(res, ensure_ascii=False).encode("utf-8"))
-                if res.get("updated") and res.get("restarting"):
-                    threading.Timer(0.6, lambda: os._exit(0)).start()
-            except Exception as exc:
-                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"updated": False, "reason": str(exc)}).encode("utf-8"))
-        elif path == "/api/download":
-            try:
-                payload = json.loads(raw.decode("utf-8"))
-                target_url = normalize_input_url(str(payload.get("url", "")))
-                final_u, _, body_b = _HTTP_POOL.get(target_url, headers={"User-Agent": USER_AGENT}, timeout=15.0)
-                item = engine.downloads.save_bytes(final_u, body_b)
-                self._send(HTTPStatus.OK, "application/json", json.dumps(item, ensure_ascii=False).encode("utf-8"))
-            except Exception as exc:
-                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
-        elif path == "/api/prefs/pin":
-            try:
-                payload = json.loads(raw.decode("utf-8"))
-                res = engine.prefs.toggle_pin_offline(str(payload.get("url", "")), str(payload.get("title", "")))
-                self._send(HTTPStatus.OK, "application/json", json.dumps(res, ensure_ascii=False).encode("utf-8"))
-            except Exception as exc:
-                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
-        elif path == "/api/sync/export":
-            try:
-                payload = json.loads(raw.decode("utf-8"))
-                bundle = encrypt_sync_bundle(engine.prefs.get(), str(payload.get("passphrase", "")))
-                self._send(HTTPStatus.OK, "application/json", json.dumps({"ok": True, "bundle": bundle}).encode("utf-8"))
-            except Exception as exc:
-                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
-        elif path == "/api/sync/import":
-            try:
-                payload = json.loads(raw.decode("utf-8"))
-                dec = decrypt_sync_bundle(str(payload.get("bundle", "")), str(payload.get("passphrase", "")))
-                merged = engine.prefs.merge_synced(dec)
-                self._send(HTTPStatus.OK, "application/json", json.dumps({"ok": True, "prefs": merged}, ensure_ascii=False).encode("utf-8"))
-            except Exception as exc:
-                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
-        elif path == "/api/modules/toggle":
-            try:
-                payload = json.loads(raw.decode("utf-8"))
-                res = engine.modules.toggle(str(payload.get("id", "")))
-                self._send(HTTPStatus.OK, "application/json", json.dumps(res, ensure_ascii=False).encode("utf-8"))
-            except Exception as exc:
-                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
-        elif path == "/api/prefs/import-bookmarks":
-            try:
-                res = engine.prefs.import_chromium_bookmarks()
-                self._send(HTTPStatus.OK, "application/json", json.dumps(res, ensure_ascii=False).encode("utf-8"))
-            except Exception as exc:
-                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
-        elif path == "/api/prefs/bookmark":
-            try:
-                payload = json.loads(raw.decode("utf-8"))
-                res = engine.prefs.toggle_bookmark(str(payload.get("url", "")), str(payload.get("title", "")))
-                self._send(HTTPStatus.OK, "application/json", json.dumps(res, ensure_ascii=False).encode("utf-8"))
-            except Exception as exc:
-                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
-        elif path == "/api/prefs/always-live":
-            try:
-                payload = json.loads(raw.decode("utf-8"))
-                res = engine.prefs.toggle_always_live(str(payload.get("url", "")))
-                self._send(HTTPStatus.OK, "application/json", json.dumps(res, ensure_ascii=False).encode("utf-8"))
-            except Exception as exc:
-                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
-        elif path == "/api/open-native":
-            try:
-                payload = json.loads(raw.decode("utf-8"))
-                target_url = normalize_input_url(str(payload.get("url", "https://accounts.google.com")))
-                ok = _open_persistent_live_window(target_url)
-                self._send(HTTPStatus.OK, "application/json", json.dumps({"opened": ok, "url": target_url}).encode("utf-8"))
-            except Exception as exc:
-                self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
         else:
             self._send(HTTPStatus.NOT_FOUND, "application/json", b'{"error":"not found"}')
 
     def do_POST(self) -> None:
+        if not self._validate_host_header():
+            self._send(HTTPStatus.FORBIDDEN, "application/json", b'{"error":"forbidden host"}')
+            return
+        if not self._validate_origin_header():
+            self._send(HTTPStatus.FORBIDDEN, "application/json", b'{"error":"forbidden origin"}')
+            return
         path = urllib.parse.urlparse(self.path).path
+        if path.startswith("/api/") and not self._validate_api_token():
+            self._send(HTTPStatus.FORBIDDEN, "application/json", b'{"error":"invalid or missing X-Xeno-Token"}')
+            return
+        max_len = _POST_MAX_LENGTHS.get(path, _DEFAULT_POST_MAX_LENGTH)
+        raw = self._read_body_strict(max_len)
+        if raw is None:
+            return
         engine: XenoBrowserEngine = self.server.engine  # type: ignore[attr-defined]
-        length = int(self.headers.get("Content-Length", "0") or "0")
-        raw = self.rfile.read(min(length, 65536)) if length > 0 else b"{}"
         if path == "/api/navigate":
             try:
                 payload = json.loads(raw.decode("utf-8"))
@@ -2192,10 +2738,7 @@ class BrowserHandler(BaseHTTPRequestHandler):
                 self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
         elif path == "/api/ingest-dom":
             try:
-                raw_big = raw
-                if length > len(raw):
-                    raw_big = raw + self.rfile.read(min(length - len(raw), 2 * 1024 * 1024))
-                payload = json.loads(raw_big.decode("utf-8", errors="replace"))
+                payload = json.loads(raw.decode("utf-8", errors="replace"))
                 u = normalize_input_url(str(payload.get("url", "https://live.local")))
                 html_txt = str(payload.get("html", ""))
                 doc = parse_html_document(html_txt, u)
@@ -2214,17 +2757,27 @@ class BrowserHandler(BaseHTTPRequestHandler):
                 u = normalize_input_url(str(payload.get("url", "")))
                 title = str(payload.get("title") or u)[:160]
                 text = str(payload.get("text") or "")[:4000]
-                if u.startswith(("http://", "https://")) and text:
+                if is_safe_http_url(u) and text:
+                    est_lines = max(1, (len(text) // 78) + 1)
+                    height = min(640.0, est_lines * 22.0 + 12.0)
                     doc = {
                         "url": u,
                         "title": title,
-                        "blocks": [{"kind": "p", "text": text, "href": ""}],
+                        "blocks": [{
+                            "tag": "p",
+                            "text": text,
+                            "links": [],
+                            "height": round(height, 1),
+                            "margin": 10.0,
+                        }],
                         "media": [],
-                        "links": [],
+                        "link_count": 0,
+                        "top_links": [],
                         "blocked_count": 0,
+                        "bloat_stripped_pct": 0.0,
                         "fetch_ms": 0.0,
                         "content_type": "text/plain",
-                        "raw_bytes": len(text.encode("utf-8", errors="replace")),
+                        "raw_html_bytes": len(text.encode("utf-8", errors="replace")),
                     }
                     meta = engine.arena.put(u, doc)
                     self._send(HTTPStatus.OK, "application/json", json.dumps({"indexed": True, "url": u, "pack_meta": meta}).encode("utf-8"))
@@ -2237,14 +2790,28 @@ class BrowserHandler(BaseHTTPRequestHandler):
                 res = apply_self_update(current_version=CURRENT_VERSION, relaunch=True)
                 self._send(HTTPStatus.OK, "application/json", json.dumps(res, ensure_ascii=False).encode("utf-8"))
                 if res.get("updated") and res.get("restarting"):
-                    threading.Timer(0.6, lambda: os._exit(0)).start()
+                    def _trigger_shutdown() -> None:
+                        cb = getattr(self.server, "shutdown_callback", None)
+                        if cb is not None:
+                            try:
+                                cb()
+                            except Exception:
+                                pass
+                        self.server.shutdown()
+                    threading.Timer(0.6, _trigger_shutdown).start()
             except Exception as exc:
                 self._send(HTTPStatus.BAD_REQUEST, "application/json", json.dumps({"updated": False, "reason": str(exc)}).encode("utf-8"))
         elif path == "/api/download":
             try:
                 payload = json.loads(raw.decode("utf-8"))
                 target_url = normalize_input_url(str(payload.get("url", "")))
-                final_u, _, body_b = _HTTP_POOL.get(target_url, headers={"User-Agent": USER_AGENT}, timeout=15.0)
+                final_u, _, body_b = _HTTP_POOL.get(
+                    target_url,
+                    headers={"User-Agent": USER_AGENT},
+                    timeout=15.0,
+                    allow_loopback=False,
+                    blocked_ports=self._self_ports(),
+                )
                 item = engine.downloads.save_bytes(final_u, body_b)
                 self._send(HTTPStatus.OK, "application/json", json.dumps(item, ensure_ascii=False).encode("utf-8"))
             except Exception as exc:
@@ -2313,9 +2880,48 @@ class BrowserHandler(BaseHTTPRequestHandler):
 class BrowserServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
-    def __init__(self, addr: Tuple[str, int], engine: XenoBrowserEngine) -> None:
+    def __init__(
+        self,
+        addr: Tuple[str, int],
+        engine: XenoBrowserEngine,
+        *,
+        api_token: Optional[str] = None,
+        allowed_hosts: Optional[List[str]] = None,
+        shutdown_callback: Optional[Callable[[], None]] = None,
+    ) -> None:
         self.engine = engine
+        self.api_token = _resolve_api_token(api_token)
+        self.shutdown_callback = shutdown_callback
+        extra_hosts: List[str] = list(allowed_hosts or [])
+        bind_host = str(addr[0] or "").strip().strip("[]").lower()
+        if bind_host and bind_host not in ("0.0.0.0", "::"):
+            extra_hosts.append(bind_host)
+        self.allowed_hosts = tuple(extra_hosts)
         super().__init__(addr, BrowserHandler)
+        srv_addr = self.server_address
+        if isinstance(srv_addr, tuple) and len(srv_addr) >= 2:
+            with engine._pf_lock:
+                engine.blocked_ports.add(int(srv_addr[1]))
+
+
+XenoBrowserServer = BrowserServer
+
+
+def create_server(
+    addr: Tuple[str, int],
+    engine: XenoBrowserEngine,
+    *,
+    api_token: Optional[str] = None,
+    allowed_hosts: Optional[List[str]] = None,
+    shutdown_callback: Optional[Callable[[], None]] = None,
+) -> BrowserServer:
+    return BrowserServer(
+        addr,
+        engine,
+        api_token=api_token,
+        allowed_hosts=allowed_hosts,
+        shutdown_callback=shutdown_callback,
+    )
 
 
 def _find_app_mode_browser() -> Optional[str]:
@@ -2420,12 +3026,18 @@ def _install_windows_shortcut() -> str:
         "XENO_ROOT": root,
         "XENO_ICON": icon if os.path.isfile(icon) else "",
     })
-    subprocess.run(["powershell", "-NoProfile", "-Command", ps], env=ps_env, check=False)
+    sys_root = os.environ.get("SystemRoot") or r"C:\Windows"
+    ps_exe = os.path.join(sys_root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    if not os.path.isfile(ps_exe):
+        ps_exe = "powershell.exe"
+    subprocess.run([ps_exe, "-NoProfile", "-Command", ps], env=ps_env, check=False)
     return lnk
 
 
 def _open_persistent_live_window(url: str) -> bool:
     """Open a full Chromium/Edge persistent-profile dark window (Google/OAuth/cookies/WebGL)."""
+    if not is_safe_http_url(url):
+        return False
     browser_bin = _find_app_mode_browser()
     if browser_bin:
         profile_dir = _persistent_profile_dir("LiveProfile")
@@ -2448,8 +3060,10 @@ def _open_persistent_live_window(url: str) -> bool:
 
 class _DesktopBridge:
     def open_live_window(self, url: str, title: str = "XENO-Browser Live") -> bool:
+        if not is_safe_http_url(url):
+            return False
         try:
-            import webview  # type: ignore
+            import webview
 
             w = webview.create_window(
                 title=f"XENO Live — {title[:48]}",
@@ -2458,16 +3072,23 @@ class _DesktopBridge:
                 height=860,
                 background_color="#06070a",
             )
-            try:
-                w.events.shown += lambda: threading.Timer(0.15, _apply_windows_dark_titlebar).start()
-            except Exception:
-                pass
+            if w is not None:
+                try:
+                    w.events.shown += lambda: threading.Timer(0.15, _apply_windows_dark_titlebar).start()
+                except Exception:
+                    pass
             return True
         except Exception:
             return _open_persistent_live_window(url)
 
 
-def _run_desktop_window(url: str, profile_name: str = "default", open_url: str = "") -> bool:
+def _run_desktop_window(
+    url: str,
+    profile_name: str = "default",
+    open_url: str = "",
+    api_token: str = "",
+    srv: Optional[BrowserServer] = None,
+) -> bool:
     """
     Launch XENO-Browser directly in a standalone unified native dark desktop window.
     Tier 1 (Windows): Unified Multi-Tab Win32 + Shared CoreWebView2Environment host (xeno_native_host.py)
@@ -2480,16 +3101,23 @@ def _run_desktop_window(url: str, profile_name: str = "default", open_url: str =
         try:
             from xeno_native_host import run_unified_win32_host
 
-            if run_unified_win32_host(url, profile_dir=profile, profile_name=profile_name, open_url=open_url):
+            kwargs: Dict[str, Any] = {
+                "profile_dir": profile,
+                "profile_name": profile_name,
+                "open_url": open_url,
+            }
+            if "api_token" in inspect.signature(run_unified_win32_host).parameters:
+                kwargs["api_token"] = api_token
+            if run_unified_win32_host(url, **kwargs):
                 return True
         except Exception as exc:
-            print(f"[xeno-browser v6.0] Unified Win32 host fallback ({exc})", flush=True)
+            print(f"[xeno-browser {CURRENT_VERSION}] Unified Win32 host fallback ({exc})", flush=True)
 
     try:
-        import webview  # type: ignore
+        import webview
 
         win = webview.create_window(
-            title=f"XENO-Browser v6.0 — XL + XVM [{profile_name}]",
+            title=f"XENO-Browser {CURRENT_VERSION} — XL + XVM [{profile_name}]",
             url=url,
             width=1340,
             height=880,
@@ -2498,14 +3126,17 @@ def _run_desktop_window(url: str, profile_name: str = "default", open_url: str =
             text_select=True,
             js_api=_DesktopBridge(),
         )
-        try:
-            win.events.shown += lambda: threading.Timer(0.15, _apply_windows_dark_titlebar).start()
-        except Exception:
-            pass
+        if win is not None:
+            if srv is not None:
+                srv.shutdown_callback = win.destroy
+            try:
+                win.events.shown += lambda: threading.Timer(0.15, _apply_windows_dark_titlebar).start()
+            except Exception:
+                pass
         webview.start(private_mode=False, storage_path=profile)
         return True
     except Exception as exc:
-        print(f"[xeno-browser v6.0] Native webview unavailable ({exc}); trying standalone app window...", flush=True)
+        print(f"[xeno-browser {CURRENT_VERSION}] Native webview unavailable ({exc}); trying standalone app window...", flush=True)
 
     browser_bin = _find_app_mode_browser()
     if browser_bin:
@@ -2524,7 +3155,7 @@ def _run_desktop_window(url: str, profile_name: str = "default", open_url: str =
             proc.wait()
             return True
         except Exception as exc:
-            print(f"[xeno-browser v2] Standalone app window failed ({exc}); falling back to browser tab.", flush=True)
+            print(f"[xeno-browser {CURRENT_VERSION}] Standalone app window failed ({exc}); falling back to browser tab.", flush=True)
         finally:
             shutil.rmtree(profile_dir, ignore_errors=True)
     return False
@@ -2538,8 +3169,9 @@ def main() -> int:
         _null_stream = open(os.devnull, "w", encoding="utf-8")
         sys.stdout = sys.stdout or _null_stream
         sys.stderr = sys.stderr or _null_stream
-    ap = argparse.ArgumentParser(description="XENO-Browser v2 (XL + XVM + Media Theater)")
+    ap = argparse.ArgumentParser(description=f"XENO-Browser {CURRENT_VERSION} (XL + XVM + Media Theater)")
     ap.add_argument("--host", default=DEFAULT_HOST)
+    ap.add_argument("--allow-remote", action="store_true", help="Allow binding to a non-loopback host (requires explicit opt-in or XENO_API_TOKEN)")
     ap.add_argument("--port", type=int, default=None, help="Bind port (default: 0 in desktop mode, 8780 in server mode)")
     ap.add_argument("--xvm-budget-kb", type=int, default=2048, help="XVM live RAM window in KiB (default: 2048)")
     mode_grp = ap.add_mutually_exclusive_group()
@@ -2571,15 +3203,30 @@ def main() -> int:
         print(f"[xeno-browser] Shortcut created: {_install_windows_shortcut()}", flush=True)
         return 0
 
+    norm_host = (args.host or DEFAULT_HOST).strip().strip("[]").lower()
+    if norm_host not in _LOOPBACK_HOSTS:
+        if not args.allow_remote and not os.environ.get("XENO_API_TOKEN"):
+            print(
+                f"[xeno-browser {CURRENT_VERSION}] Refusing non-loopback --host {args.host!r} without --allow-remote or XENO_API_TOKEN.",
+                file=sys.stderr,
+                flush=True,
+            )
+            return 2
+        print(
+            f"[xeno-browser {CURRENT_VERSION}] WARNING: binding to non-loopback host {args.host!r}; ensure X-Xeno-Token protection and firewalling.",
+            file=sys.stderr,
+            flush=True,
+        )
+
     prof = sanitize_profile_name(args.profile)
     bind_port = args.port if args.port is not None else (0 if args.desktop else DEFAULT_PORT)
     vault_path = args.vault_path
     if not vault_path and (args.persist or args.desktop):
         vault_path = os.path.join(_persistent_profile_dir(os.path.join("profiles", prof, "XVMVault")), "xvm_vault.mmap")
     engine = XenoBrowserEngine(xvm_budget_bytes=args.xvm_budget_kb * 1024, vault_path=vault_path, profile=prof)
-    srv = BrowserServer((args.host, bind_port), engine)
+    srv = create_server((args.host, bind_port), engine)
     url = f"http://{args.host}:{srv.server_address[1]}/"
-    print(f"[xeno-browser v2] Serving on {url} | mode = {'desktop' if args.desktop else 'server'} | XVM window = {args.xvm_budget_kb} KiB | XL = {engine.arena.stats()['engine']}", flush=True)
+    print(f"[xeno-browser {CURRENT_VERSION}] Serving on {url} | mode = {'desktop' if args.desktop else 'server'} | XVM window = {args.xvm_budget_kb} KiB | XL = {engine.arena.stats()['engine']}", flush=True)
 
     def _stop(_sig: int, _frm: Any) -> None:
         threading.Thread(target=srv.shutdown, daemon=True).start()
@@ -2592,7 +3239,7 @@ def main() -> int:
         srv_thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.25}, daemon=True)
         srv_thread.start()
         try:
-            launched = _run_desktop_window(url, profile_name=prof, open_url=open_url)
+            launched = _run_desktop_window(url, profile_name=prof, open_url=open_url, api_token=srv.api_token, srv=srv)
             if not launched:
                 webbrowser.open(url)
                 srv_thread.join()

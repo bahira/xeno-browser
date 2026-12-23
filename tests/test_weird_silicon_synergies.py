@@ -8,7 +8,6 @@ import random
 import subprocess
 import sys
 import tempfile
-import time
 
 import pytest
 
@@ -57,9 +56,7 @@ def test_m6_xeno_pdf_shield_blocks_js_and_renders_type4_to_xvm():
     bad_hex = _make_pdf(b"{ 1 0 0 }", b"/J#53 (x) ")
     assert xeno_pdf_shield.audit_pdf_bytes(bad_hex).safe is False
 
-    # Valid shader: (x, y) -> (x, y, 1-x)
-    good = _make_pdf(b"{ exch dup 1 exch sub 3 -1 roll exch }")
-    # Simpler clean Type 4 (x, y -> x, y, 0.5)
+    # Clean Type 4 shader: (x, y) -> (x, y, 0.5)
     good = _make_pdf(b"{ 0.5 }")
     arena = XVMPageArena(budget_bytes=256 * 1024)
     rendered = xeno_pdf_shield.render_type4_ppm_and_cache(good, arena, "pdf://grad", width=16, height=16)

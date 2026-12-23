@@ -19,9 +19,11 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "search_engine": "https://www.google.com/search?q={q}",
     "home_page": "https://github.com/bahira/xeno",
     "download_dir": "",          # empty -> <profile_dir>/downloads
-    "startup": "restore",        # "restore" | "home"
+    "startup": "restore",        # "restore" | "home" | "ask"
     "password_autosave": True,
+    "general_autofill": True,
     "zoom_default": 1.0,
+    "ui_sounds": True,
 }
 
 HISTORY_LIMIT = 5000
@@ -29,6 +31,33 @@ HISTORY_DEDUPE_WINDOW = 60.0
 DOWNLOAD_LIMIT = 500
 
 _PERMISSION_DECISIONS = ("allow", "block")
+_STARTUP_MODES = ("restore", "home", "ask")
+
+
+def _validate_setting(key: str, value: Any) -> Any:
+    """Normalize known setting keys to safe values; pass custom keys through."""
+    if key == "startup":
+        val = str(value or "").strip().lower()
+        return val if val in _STARTUP_MODES else str(DEFAULT_SETTINGS["startup"])
+    if key == "zoom_default":
+        try:
+            z = float(value)
+        except (TypeError, ValueError):
+            return float(DEFAULT_SETTINGS["zoom_default"])
+        if z != z or z <= 0.0:  # NaN or non-positive
+            return float(DEFAULT_SETTINGS["zoom_default"])
+        return round(max(0.25, min(5.0, z)), 2)
+    if key in ("password_autosave", "general_autofill", "ui_sounds"):
+        return bool(value)
+    if key == "search_engine":
+        s = str(value or "").strip()
+        return s if s and "{q}" in s else str(DEFAULT_SETTINGS["search_engine"])
+    if key == "home_page":
+        s = str(value or "").strip()
+        return s if s.startswith(("http://", "https://")) else str(DEFAULT_SETTINGS["home_page"])
+    if key == "download_dir":
+        return str(value).strip() if isinstance(value, str) else ""
+    return value
 
 
 def default_download_dir(profile_dir: str) -> str:
@@ -56,6 +85,9 @@ def _normalize_origin(origin: str) -> str:
         port = None
     netloc = host if port is None else f"{host}:{port}"
     return f"{scheme}://{netloc}"
+
+
+normalize_origin = _normalize_origin
 
 
 class DailyDriverStore:
@@ -105,7 +137,8 @@ class DailyDriverStore:
     def _load_all(self) -> None:
         loaded_settings = self._load_json(self._settings_path, {})
         if isinstance(loaded_settings, dict):
-            self._settings.update(loaded_settings)
+            for k, v in loaded_settings.items():
+                self._settings[k] = _validate_setting(str(k), v)
 
         loaded_history = self._load_json(self._history_path, [])
         if isinstance(loaded_history, list):
@@ -157,8 +190,9 @@ class DailyDriverStore:
             return self._settings.get(key, default)
 
     def set_setting(self, key: str, value: Any) -> None:
+        clean_val = _validate_setting(key, value)
         with self._lock:
-            self._settings[key] = value
+            self._settings[key] = clean_val
             self._atomic_write(self._settings_path, self._settings)
 
     def all_settings(self) -> dict[str, Any]:
@@ -197,6 +231,22 @@ class DailyDriverStore:
             items = items[: max(0, int(limit))]
             return [dict(entry) for entry in items]
 
+    def remove_history_entry(self, url: str, ts: int | None = None) -> int:
+        clean_url = (url or "").strip()
+        if not clean_url:
+            return 0
+        target_ts = None if ts is None else int(ts)
+        with self._lock:
+            before = len(self._history)
+            self._history = [
+                entry for entry in self._history
+                if not (entry["url"] == clean_url and (target_ts is None or entry["ts"] == target_ts))
+            ]
+            removed = before - len(self._history)
+            if removed > 0:
+                self._atomic_write(self._history_path, self._history)
+            return removed
+
     def clear_history(self) -> None:
         with self._lock:
             self._history = []
@@ -222,6 +272,30 @@ class DailyDriverStore:
         with self._lock:
             self._permissions.setdefault(origin_key, {})[kind_key] = decision
             self._atomic_write(self._permissions_path, self._permissions)
+
+    def list_permissions(self) -> list[dict[str, str]]:
+        with self._lock:
+            out: list[dict[str, str]] = []
+            for origin in sorted(self._permissions):
+                kinds = self._permissions[origin]
+                for kind in sorted(kinds):
+                    out.append({"origin": origin, "kind": kind, "decision": kinds[kind]})
+            return out
+
+    def remove_permission(self, origin: str, kind: str) -> bool:
+        origin_key = _normalize_origin(origin)
+        kind_key = (kind or "").strip().lower()
+        if not origin_key or not kind_key:
+            return False
+        with self._lock:
+            kinds = self._permissions.get(origin_key)
+            if not kinds or kind_key not in kinds:
+                return False
+            del kinds[kind_key]
+            if not kinds:
+                del self._permissions[origin_key]
+            self._atomic_write(self._permissions_path, self._permissions)
+            return True
 
     def clear_permissions(self) -> None:
         with self._lock:
@@ -259,6 +333,18 @@ class DailyDriverStore:
         with self._lock:
             items = self._downloads[: max(0, int(limit))]
             return [dict(entry) for entry in items]
+
+    def remove_download(self, path: str) -> bool:
+        clean_path = (path or "").strip()
+        if not clean_path:
+            return False
+        with self._lock:
+            before = len(self._downloads)
+            self._downloads = [item for item in self._downloads if item.get("path") != clean_path]
+            removed = before - len(self._downloads)
+            if removed > 0:
+                self._atomic_write(self._downloads_path, self._downloads)
+            return removed > 0
 
     def clear_downloads(self) -> None:
         with self._lock:

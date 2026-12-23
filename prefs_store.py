@@ -7,10 +7,28 @@ Saved atomically to %LOCALAPPDATA%/XENO-Browser/prefs.json (or custom path).
 from __future__ import annotations
 
 import json
+import logging
 import os
+import tempfile
 import threading
 import urllib.parse
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger(__name__)
+
+MAX_BOOKMARKS = 64
+MAX_ALWAYS_LIVE = 128
+MAX_PINNED_OFFLINE = 64
+MAX_URL_LENGTH = 2048
+MAX_IMPORT_DEPTH = 16
+MAX_IMPORT_SCAN = 2000
+MAX_BOOKMARKS_FILE_BYTES = 16 * 1024 * 1024
+
+_WIN32_RESERVED_NAMES = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{i}" for i in range(1, 10)}
+    | {f"lpt{i}" for i in range(1, 10)}
+)
 
 DEFAULT_BOOKMARKS: List[Dict[str, str]] = [
     {"title": "XENO Core", "url": "https://github.com/bahira/xeno"},
@@ -40,13 +58,84 @@ DEFAULT_ALWAYS_LIVE: List[str] = [
 ]
 
 
+def _validate_http_url(url: str) -> Optional[str]:
+    if not isinstance(url, str):
+        return None
+    u = url.strip()
+    if not u or len(u) > MAX_URL_LENGTH:
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in u):
+        return None
+    try:
+        parsed = urllib.parse.urlparse(u)
+    except ValueError:
+        return None
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        return None
+    return u
+
+
+def _normalize_domain(domain_or_url: str) -> str:
+    if not isinstance(domain_or_url, str):
+        return ""
+    raw = domain_or_url.strip()
+    if not raw or len(raw) > MAX_URL_LENGTH:
+        return ""
+    try:
+        parsed = urllib.parse.urlparse(raw if "://" in raw else f"https://{raw}")
+        host = (parsed.hostname or "").rstrip(".").lower()
+    except ValueError:
+        return ""
+    if not host or len(host) > 253 or any(ch.isspace() or ord(ch) < 0x20 for ch in host):
+        return ""
+    return host
+
+
+def _sanitize_bookmark_list(raw: Any, cap: int, title_len: int) -> List[Dict[str, str]]:
+    if not isinstance(raw, list):
+        return []
+    out: List[Dict[str, str]] = []
+    seen = set()
+    for item in raw:
+        if len(out) >= cap:
+            break
+        if not isinstance(item, dict):
+            continue
+        u = _validate_http_url(item.get("url", ""))
+        if not u or u in seen:
+            continue
+        title = item.get("title", u)
+        if not isinstance(title, str):
+            title = u
+        out.append({"title": title.strip()[:title_len] or u[:title_len], "url": u})
+        seen.add(u)
+    return out
+
+
+def _sanitize_domain_list(raw: Any, cap: int) -> List[str]:
+    if not isinstance(raw, list):
+        return []
+    out: List[str] = []
+    seen = set()
+    for item in raw:
+        if len(out) >= cap:
+            break
+        if not isinstance(item, str):
+            continue
+        host = _normalize_domain(item)
+        if host and host not in seen:
+            out.append(host)
+            seen.add(host)
+    return out
+
+
 class PrefsStore:
     def __init__(self, path: str) -> None:
         self.path = path
         parent = os.path.dirname(os.path.abspath(path))
         if parent:
             os.makedirs(parent, exist_ok=True)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._data: Dict[str, Any] = {
             "bookmarks": list(DEFAULT_BOOKMARKS),
             "always_live": list(DEFAULT_ALWAYS_LIVE),
@@ -60,88 +149,141 @@ class PrefsStore:
         try:
             with open(self.path, "r", encoding="utf-8") as fh:
                 loaded = json.load(fh)
-            if isinstance(loaded.get("bookmarks"), list):
-                self._data["bookmarks"] = loaded["bookmarks"][:64]
-            if isinstance(loaded.get("always_live"), list):
-                self._data["always_live"] = [str(d).lower() for d in loaded["always_live"][:128]]
-            if isinstance(loaded.get("pinned_offline"), list):
-                self._data["pinned_offline"] = loaded["pinned_offline"][:64]
-        except Exception:
-            pass
+            if not isinstance(loaded, dict):
+                raise ValueError("prefs.json root must be a JSON object")
+            if "bookmarks" in loaded:
+                self._data["bookmarks"] = _sanitize_bookmark_list(loaded["bookmarks"], MAX_BOOKMARKS, 64)
+            if "always_live" in loaded:
+                self._data["always_live"] = _sanitize_domain_list(loaded["always_live"], MAX_ALWAYS_LIVE)
+            if "pinned_offline" in loaded:
+                self._data["pinned_offline"] = _sanitize_bookmark_list(
+                    loaded["pinned_offline"], MAX_PINNED_OFFLINE, 64
+                )
+        except Exception as exc:
+            logger.warning("Corrupt prefs file %s (%s); backing up and using defaults", self.path, exc)
+            backup = f"{self.path}.corrupt"
+            try:
+                os.replace(self.path, backup)
+            except OSError as bk_exc:
+                logger.warning("Failed to back up corrupt prefs file %s: %s", self.path, bk_exc)
 
     def _save_locked(self) -> None:
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(self._data, fh, indent=2, ensure_ascii=False)
-        os.replace(tmp, self.path)
+        parent = os.path.dirname(os.path.abspath(self.path)) or "."
+        fd, tmp = tempfile.mkstemp(prefix=".prefs_", suffix=".tmp", dir=parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(self._data, fh, indent=2, ensure_ascii=False)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, self.path)
+        except Exception:
+            try:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
     def get(self) -> Dict[str, Any]:
         with self._lock:
             return {
-                "bookmarks": list(self._data["bookmarks"]),
+                "bookmarks": [dict(b) for b in self._data["bookmarks"]],
                 "always_live": list(self._data["always_live"]),
-                "pinned_offline": list(self._data.get("pinned_offline", [])),
+                "pinned_offline": [dict(p) for p in self._data.get("pinned_offline", [])],
                 "path": self.path,
             }
 
     def toggle_pin_offline(self, url: str, title: str = "") -> Dict[str, Any]:
-        u = url.strip()
+        u = _validate_http_url(url)
+        if not u:
+            raise ValueError("Only valid http/https URLs can be pinned offline")
         with self._lock:
             pins = self._data.setdefault("pinned_offline", [])
             if any(p.get("url") == u for p in pins):
                 self._data["pinned_offline"] = [p for p in pins if p.get("url") != u]
                 pinned = False
             else:
-                pins.append({"url": u, "title": (title or u)[:64]})
+                if len(pins) >= MAX_PINNED_OFFLINE:
+                    raise ValueError(f"Offline pin limit reached ({MAX_PINNED_OFFLINE})")
+                pins.append({"url": u, "title": (str(title or u).strip() or u)[:64]})
                 pinned = True
             self._save_locked()
-            return {"pinned": pinned, "pinned_offline": list(self._data["pinned_offline"])}
+            return {"pinned": pinned, "pinned_offline": [dict(p) for p in self._data["pinned_offline"]]}
 
     def merge_synced(self, incoming: Dict[str, Any]) -> Dict[str, Any]:
+        if not isinstance(incoming, dict):
+            raise ValueError("Synced preferences payload must be a JSON object")
         with self._lock:
             if isinstance(incoming.get("bookmarks"), list):
-                have = {b.get("url") for b in self._data["bookmarks"]}
+                bms = self._data["bookmarks"]
+                have = {b.get("url") for b in bms}
                 for b in incoming["bookmarks"]:
-                    if isinstance(b, dict) and b.get("url") and b["url"] not in have:
-                        self._data["bookmarks"].append({"title": str(b.get("title", b["url"]))[:32], "url": str(b["url"])})
-                        have.add(b["url"])
+                    if len(bms) >= MAX_BOOKMARKS:
+                        break
+                    if not isinstance(b, dict):
+                        continue
+                    u = _validate_http_url(b.get("url", ""))
+                    if u and u not in have:
+                        raw_title = b.get("title", u)
+                        lbl = (raw_title if isinstance(raw_title, str) else u).strip()[:32] or u[:32]
+                        bms.append({"title": lbl, "url": u})
+                        have.add(u)
             if isinstance(incoming.get("always_live"), list):
                 s = set(self._data["always_live"])
                 for d in incoming["always_live"]:
-                    s.add(str(d).lower())
-                self._data["always_live"] = sorted(s)
+                    if len(s) >= MAX_ALWAYS_LIVE:
+                        break
+                    if not isinstance(d, str):
+                        continue
+                    host = _normalize_domain(d)
+                    if host:
+                        s.add(host)
+                self._data["always_live"] = sorted(s)[:MAX_ALWAYS_LIVE]
             if isinstance(incoming.get("pinned_offline"), list):
-                have_p = {p.get("url") for p in self._data.setdefault("pinned_offline", [])}
+                pins = self._data.setdefault("pinned_offline", [])
+                have_p = {p.get("url") for p in pins}
                 for p in incoming["pinned_offline"]:
-                    if isinstance(p, dict) and p.get("url") and p["url"] not in have_p:
-                        self._data["pinned_offline"].append({"url": str(p["url"]), "title": str(p.get("title", p["url"]))[:64]})
-                        have_p.add(p["url"])
+                    if len(pins) >= MAX_PINNED_OFFLINE:
+                        break
+                    if not isinstance(p, dict):
+                        continue
+                    u = _validate_http_url(p.get("url", ""))
+                    if u and u not in have_p:
+                        raw_title = p.get("title", u)
+                        lbl = (raw_title if isinstance(raw_title, str) else u).strip()[:64] or u[:64]
+                        pins.append({"url": u, "title": lbl})
+                        have_p.add(u)
             self._save_locked()
             return self.get()
 
     def toggle_bookmark(self, url: str, title: str = "") -> Dict[str, Any]:
-        u = url.strip()
+        u = _validate_http_url(url)
+        if not u:
+            raise ValueError("Only valid http/https URLs can be bookmarked")
         with self._lock:
             bms = self._data["bookmarks"]
-            existing = [b for b in bms if b.get("url") == u]
-            if existing:
+            if any(b.get("url") == u for b in bms):
                 self._data["bookmarks"] = [b for b in bms if b.get("url") != u]
                 starred = False
             else:
-                lbl = (title or urllib.parse.urlparse(u).hostname or u).strip()[:32]
+                if len(bms) >= MAX_BOOKMARKS:
+                    raise ValueError(f"Bookmark limit reached ({MAX_BOOKMARKS})")
+                lbl = (str(title or "").strip() or urllib.parse.urlparse(u).hostname or u).strip()[:32]
                 bms.append({"title": lbl, "url": u})
                 starred = True
             self._save_locked()
-            return {"starred": starred, "bookmarks": list(self._data["bookmarks"])}
+            return {"starred": starred, "bookmarks": [dict(b) for b in self._data["bookmarks"]]}
 
     def toggle_always_live(self, domain_or_url: str) -> Dict[str, Any]:
-        host = (urllib.parse.urlparse(domain_or_url).hostname or domain_or_url).strip().lower()
+        host = _normalize_domain(domain_or_url)
         with self._lock:
             lst = self._data["always_live"]
             if host in lst:
                 lst.remove(host)
                 enabled = False
             elif host:
+                if len(lst) >= MAX_ALWAYS_LIVE:
+                    raise ValueError(f"Always-live domain limit reached ({MAX_ALWAYS_LIVE})")
                 lst.append(host)
                 enabled = True
             else:
@@ -150,7 +292,10 @@ class PrefsStore:
             return {"domain": host, "enabled": enabled, "always_live": list(lst)}
 
     def is_always_live(self, url: str) -> bool:
-        host = (urllib.parse.urlparse(url).hostname or "").lower()
+        try:
+            host = (urllib.parse.urlparse(url).hostname or "").rstrip(".").lower()
+        except ValueError:
+            return False
         with self._lock:
             return host in self._data["always_live"]
 
@@ -173,36 +318,57 @@ class PrefsStore:
 
         found_items: List[Dict[str, str]] = []
         sources: List[str] = []
+        scanned = [0]
 
-        def _walk(node: Any) -> None:
-            if isinstance(node, dict):
-                if node.get("type") == "url" and isinstance(node.get("url"), str):
-                    u = node["url"].strip()
-                    if u.startswith(("http://", "https://")):
-                        found_items.append({
-                            "title": str(node.get("name", u))[:32],
-                            "url": u,
-                        })
-                for child in node.get("children", []) or []:
-                    _walk(child)
+        def _walk(node: Any, depth: int = 0) -> None:
+            if depth > MAX_IMPORT_DEPTH or scanned[0] >= MAX_IMPORT_SCAN or len(found_items) >= MAX_BOOKMARKS * 4:
+                return
+            if not isinstance(node, dict):
+                return
+            scanned[0] += 1
+            if node.get("type") == "url" and isinstance(node.get("url"), str):
+                u = _validate_http_url(node["url"])
+                if u:
+                    raw_name = node.get("name", u)
+                    lbl = (raw_name if isinstance(raw_name, str) else u).strip()[:32] or u[:32]
+                    found_items.append({"title": lbl, "url": u})
+            children = node.get("children")
+            if isinstance(children, list):
+                for child in children:
+                    _walk(child, depth + 1)
 
         for p in paths:
-            if p and os.path.isfile(p):
+            if p and not os.path.islink(p) and os.path.isfile(p):
                 try:
+                    if os.path.getsize(p) > MAX_BOOKMARKS_FILE_BYTES:
+                        logger.warning(
+                            "Skipping oversized Chromium bookmarks file %s (>%d bytes)",
+                            p,
+                            MAX_BOOKMARKS_FILE_BYTES,
+                        )
+                        continue
                     with open(p, "r", encoding="utf-8", errors="replace") as fh:
-                        tree = json.load(fh)
+                        raw_text = fh.read(MAX_BOOKMARKS_FILE_BYTES + 1)
+                    if len(raw_text) > MAX_BOOKMARKS_FILE_BYTES:
+                        logger.warning("Skipping oversized Chromium bookmarks file %s", p)
+                        continue
+                    tree = json.loads(raw_text)
+                    if not isinstance(tree, dict):
+                        continue
                     roots = tree.get("roots", {})
-                    for rnode in roots.values():
-                        _walk(rnode)
+                    if isinstance(roots, dict):
+                        for rnode in roots.values():
+                            _walk(rnode, 0)
                     sources.append(os.path.basename(os.path.dirname(os.path.dirname(p))))
-                except Exception:
+                except Exception as exc:
+                    logger.warning("Failed to import Chromium bookmarks from %s: %s", p, exc)
                     continue
 
         added = 0
         with self._lock:
             existing = {b.get("url") for b in self._data["bookmarks"]}
             for item in found_items:
-                if added >= limit or len(self._data["bookmarks"]) >= 64:
+                if added >= limit or len(self._data["bookmarks"]) >= MAX_BOOKMARKS:
                     break
                 if item["url"] not in existing:
                     self._data["bookmarks"].append(item)
@@ -214,11 +380,13 @@ class PrefsStore:
                 "imported": added,
                 "total": len(self._data["bookmarks"]),
                 "sources": sources,
-                "bookmarks": list(self._data["bookmarks"]),
+                "bookmarks": [dict(b) for b in self._data["bookmarks"]],
             }
 
 
 def sanitize_profile_name(name: str) -> str:
     clean = "".join(c for c in (name or "default").lower() if c.isalnum() or c in ("-", "_"))
-    return clean[:32] or "default"
-
+    clean = clean[:32] or "default"
+    if clean in _WIN32_RESERVED_NAMES:
+        clean = f"{clean}_profile"[:32]
+    return clean

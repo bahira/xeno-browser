@@ -414,7 +414,7 @@ footer a { color: var(--text-muted); }
   <h1>Lightweight Hybrid Browser with <span class="grad">Shaped Security</span> &amp; C99 Kernels</h1>
   <p class="hero-sub">
     Strips 88&ndash;98.5% bloat with native C99 kernels &amp; persistent <code>XVM</code> mmap vault while handing live WebGL/auth tabs to Chromium/WebView2.
-    Now with live <strong>XENO-PDF-SHIELD (M6)</strong>, OpenType 1.9 <strong>GSUB-SHIELD (M7)</strong>, <strong>XMVP</strong> (<code>4.80 kbps</code>), and <strong>H264-BIPRED-CNN (M8)</strong>.
+    Ships live <strong>XENO-PDF-SHIELD (M6)</strong>, OpenType 1.9 <strong>GSUB-SHIELD (M7)</strong>, <strong>XMVP</strong> (<code>4.80 kbps</code>), <strong>H264-BIPRED-CNN (M8)</strong>, plus Round 1/2 hardening (<code>X-Xeno-Token</code>, SSRF IP pinning, <code>XSYNC2</code>, C99 overflow/UB fixes, per-workspace <code>NetworkProfile</code>, and daily-driver UI).
   </p>
   <div class="cta-row">
     <a class="btn btn-primary" href="https://github.com/bahira/xeno-browser/releases/latest/download/xeno-browser-windows-x64.exe">Windows x64 (.exe)</a>
@@ -429,13 +429,13 @@ footer a { color: var(--text-muted); }
   <div class="kpi-grid">
     <div class="kpi">
       <div class="kpi-label">Pytest Suite</div>
-      <div class="kpi-val c2">46 / 46 PASS</div>
-      <div class="kpi-note">Incl. live <code>_apply_pdf_shield_to_doc</code> &amp; GSUB LT6</div>
+      <div class="kpi-val c2">94 / 94 PASS</div>
+      <div class="kpi-note"><code>ruff 0</code> &middot; <code>mypy 0</code> (21 files) &middot; 1 expected PIL cap warning</div>
     </div>
     <div class="kpi">
       <div class="kpi-label">GSUB-SHIELD (M7)</div>
-      <div class="kpi-val c1">920 B .otf</div>
-      <div class="kpi-note">13.00 &mu;s/call &middot; 76 920 urls/s &middot; LT4 + LT6 Format 3</div>
+      <div class="kpi-val c1">1 236 B .otf</div>
+      <div class="kpi-note">LT4 (8 rules) + LT6 Fmt 3 (3 chains) &middot; M7: 13.00 &mu;s/call</div>
     </div>
     <div class="kpi">
       <div class="kpi-label">XMVP 720p CBP=0 (M8)</div>
@@ -453,14 +453,15 @@ footer a { color: var(--text-muted); }
 <section id="gsub-lab">
   <h2>Interactive <code>GSUB-SHIELD</code> URL Tester (M7 OpenType 1.9 Engine)</h2>
   <p class="sec-lead">
-    Simulates our clean-room <code>GSUB</code> table: <strong>LookupType 4</strong> (ligature substitution) handles single-token trackers, while <strong>LookupType 6 Format 3</strong> (chaining context) distinguishes <code>login</code> + <code>verify</code>/<code>confirm</code> (&rarr; <code>badge.PHISH</code>) from benign <code>login</code> alone (&rarr; <code>badge.SAFE</code>).
+    Mirrors our clean-room <code>GSUB</code> table in <code>xeno_gsub_shield.py</code> (<code>1 236 B .otf</code>): <strong>LookupType 4</strong> matches 8 literal host/domain ligatures (<code>doubleclick.net</code>, <code>googlesyndication.com</code>, <code>google-analytics.com</code>, <code>taboola.com</code> &rarr; <code>TRACKER</code>; <code>paypal-login.evil</code>, <code>secure-verify.xyz</code> &rarr; <code>PHISH</code>; <code>github.com</code>, <code>arxiv.org</code> &rarr; <code>SAFE</code>), while <strong>LookupType 6 Format 3</strong> chains <code>login</code>&rarr;<code>verify</code>, <code>login</code>&rarr;<code>confirm</code>, and <code>account</code>&rarr;<code>suspended</code> (&rarr; <code>badge.PHISH</code>). Query params like <code>utm_*</code>, <code>fbclid</code>, and <code>gclid</code> are stripped separately by <code>modules/mod_url_cleaner.py</code>, not <code>GSUB-SHIELD</code>.
   </p>
   <div class="card">
     <div class="tab-row">
       <button class="tab" type="button" data-url="https://secure-login.example/verify/account">Phishing Chain</button>
+      <button class="tab" type="button" data-url="https://example.org/account/suspended">Account Chain</button>
+      <button class="tab" type="button" data-url="https://paypal-login.evil/auth">LT4 Phish</button>
       <button class="tab" type="button" data-url="https://github.com/login">Benign Login</button>
-      <button class="tab" type="button" data-url="https://example.com/page?utm_source=ads&fbclid=123">Tracker URL</button>
-      <button class="tab" type="button" data-url="https://bank-confirm.example/login?step=confirm">Confirm Chain</button>
+      <button class="tab" type="button" data-url="https://ads.doubleclick.net/track">Tracker URL</button>
     </div>
     <div style="display:flex;flex-wrap:wrap;gap:0.6rem;margin-bottom:0.8rem">
       <input id="gsubInput" type="text" value="https://secure-login.example/verify/account" aria-label="Test URL"
@@ -496,13 +497,23 @@ footer a { color: var(--text-muted); }
     </div>
     <div class="card">
       <h3>M7 &middot; XENO-GSUB-SHIELD</h3>
-      <p>Binary <code>920 B .otf</code> table with <code>LookupType 4 + LookupType 6 Format 3</code>, opt-in <code>xeno_adblock.classify_url_gsub(url)</code>, and real compilable <code>kernels/html_shield.xl</code>.</p>
-      <span class="pill info">76 920 urls/s</span>
+      <p>Binary <code>1 236 B .otf</code> table with <code>LookupType 4 + LookupType 6 Format 3</code>, opt-in <code>xeno_adblock.classify_url_gsub(url)</code>, and real compilable <code>kernels/html_shield.xl</code>.</p>
+      <span class="pill info">LT4 + LT6 Fmt 3</span>
     </div>
     <div class="card">
       <h3>M8 &middot; XMVP + H264-CNN</h3>
       <p>Zero-residual 720p <code>XMVP</code> (<code>20 B/frame</code>, <code>5 694 FPS</code> unpack) plus ITU-T H.264 &sect;8.4.2.3.2 integer <code>conv3x3</code> at <strong>0.78 ms/layer</strong> (<code>83.7 Mpx/s</code>, 0 diff).</p>
       <span class="pill purp">0-diff integer</span>
+    </div>
+  </div>
+  <div class="card" style="margin-top:1rem">
+    <h3>v6.7.0 Round 1/2 Hardening &amp; Daily-Driver Polish (<code>2026-12-23</code>)</h3>
+    <p>Added local API <code>X-Xeno-Token</code> guards, SSRF IP pinning, <code>XSYNC2</code> encrypted sync (600k PBKDF2, backward-compat <code>XSYNC1</code>), C99 overflow/UB fixes (0 warnings under <code>-pedantic -Wconversion -Wshadow</code>), per-workspace <code>NetworkProfile</code> (with honest Tor &ne; anonymity warnings), and daily-driver Win32 UI (Permissions Manager, <code>Ctrl+Shift+Delete</code>, hover URL bar, star state, crash-restore prompt). Canonical <code>xeno-browser.spec</code> standalone build smoke-verified (<code>status=ok</code>, <code>version=v6.7.0</code>, <code>405</code>/<code>403</code> API guards, <code>441 044 B</code> jingle).</p>
+    <div class="pill-row">
+      <span class="pill ok">94/94 pytest</span>
+      <span class="pill info">ruff 0 &middot; mypy 0</span>
+      <span class="pill purp">XSYNC2 600k PBKDF2</span>
+      <span class="pill warn">C99 -Werror clean</span>
     </div>
   </div>
 </section>
@@ -520,7 +531,7 @@ footer a { color: var(--text-muted); }
 </section>
 
     <footer>
-      <div><strong>XENO-Browser</strong> &middot; Updated <code>2026-12-21</code> &middot; Zero-CDN Dark Silicon Observatory &middot; MIT License</div>
+      <div><strong>XENO-Browser</strong> &middot; Updated <code>2026-12-23</code> &middot; Zero-CDN Dark Silicon Observatory &middot; MIT License</div>
       <div>
         <a href="https://github.com/bahira/xeno-browser">Source on GitHub</a>
         &middot; <a href="https://bahira.github.io/">Ecosystem Hub</a>
@@ -568,22 +579,57 @@ footer a { color: var(--text-muted); }
   const inp = document.getElementById('gsubInput');
   const out = document.getElementById('gsubOut');
   const exp = document.getElementById('gsubExplain');
+  const LT4_RULES = [
+    ['doubleclick.net', 'badge.TRACKER'],
+    ['googlesyndication.com', 'badge.TRACKER'],
+    ['google-analytics.com', 'badge.TRACKER'],
+    ['taboola.com', 'badge.TRACKER'],
+    ['paypal-login.evil', 'badge.PHISH'],
+    ['secure-verify.xyz', 'badge.PHISH'],
+    ['github.com', 'badge.SAFE'],
+    ['arxiv.org', 'badge.SAFE'],
+  ];
+  const LT6_RULES = [
+    ['login', 'verify', 'badge.PHISH'],
+    ['login', 'confirm', 'badge.PHISH'],
+    ['account', 'suspended', 'badge.PHISH'],
+  ];
   function classify(url) {
     const u = (url || '').toLowerCase();
-    const hasLogin = u.includes('login') || u.includes('signin');
-    const hasVerify = u.includes('verify') || u.includes('confirm');
-    const hasTracker = /(utm_|fbclid|gclid|doubleclick|adservice)/.test(u);
-    if (hasLogin && hasVerify) {
-      out.innerHTML = '<span class="pill bad">badge.PHISH</span><span class="pill purp">GSUB LookupType 6 Format 3</span><span class="pill info">Chaining Context Match</span>';
-      exp.textContent = 'Matched backtrack/input token "login" chained with lookahead token "' + (u.includes('verify') ? 'verify' : 'confirm') + '" -> substituted to badge.PHISH.';
-    } else if (hasTracker) {
+    let found = null;
+    let matchDesc = '';
+    for (const [tok, badge] of LT4_RULES) {
+      if (u.includes(tok)) {
+        if (badge === 'badge.PHISH') {
+          out.innerHTML = '<span class="pill bad">badge.PHISH</span><span class="pill purp">GSUB LookupType 4</span><span class="pill info">Ligature Match</span>';
+          exp.textContent = 'Matched literal LT4 ligature "' + tok + '" -> immediately substituted to badge.PHISH.';
+          return;
+        }
+        if (badge === 'badge.TRACKER') {
+          found = 'badge.TRACKER';
+          matchDesc = 'Matched LT4 tracker ligature "' + tok + '" -> flagged badge.TRACKER.';
+        } else if (badge === 'badge.SAFE' && found === null) {
+          found = 'badge.SAFE';
+          matchDesc = 'Matched LT4 allow-list ligature "' + tok + '" -> badge.SAFE (unless LT6 escalates).';
+        }
+      }
+    }
+    for (const [first, second, badge] of LT6_RULES) {
+      const i = u.indexOf(first);
+      if (i !== -1 && u.indexOf(second, i + first.length) !== -1) {
+        out.innerHTML = '<span class="pill bad">' + badge + '</span><span class="pill purp">GSUB LookupType 6 Format 3</span><span class="pill info">Chaining Context Match</span>';
+        exp.textContent = 'Matched LT6 Format 3 token "' + first + '" followed by lookahead "' + second + '" -> substituted to ' + badge + '.';
+        return;
+      }
+    }
+    if (found === 'badge.TRACKER') {
       out.innerHTML = '<span class="pill warn">badge.TRACKER</span><span class="pill info">GSUB LookupType 4</span><span class="pill ok">Ligature Match</span>';
-      exp.textContent = 'Matched tracking query/host token via LookupType 4 ligature substitution -> flagged badge.TRACKER.';
+      exp.textContent = matchDesc;
     } else {
       out.innerHTML = '<span class="pill ok">badge.SAFE</span><span class="pill info">No Chaining Threat</span>';
-      exp.textContent = hasLogin
+      exp.textContent = matchDesc || (u.includes('login')
         ? 'Saw "login" alone without "verify"/"confirm" lookahead -> LookupType 6 Format 3 does NOT fire (badge.SAFE).'
-        : 'No phishing chain or tracker ligature matched -> badge.SAFE.';
+        : 'No phishing chain or tracker ligature matched -> badge.SAFE. (Note: utm_*/fbclid/gclid are stripped by modules/mod_url_cleaner.py.)');
     }
   }
   document.getElementById('gsubRun').addEventListener('click', () => classify(inp.value));

@@ -10,4 +10,4 @@ permissions:
 
 jobs:
   shift-left:
-    uses: bahira/.github/.github/workflows/shift-left.yml@main
+    uses: bahira/.github/.github/workflows/shift-left.yml@5b08fd49558be2c3c25e19eeb4006a04555a5a26 # main

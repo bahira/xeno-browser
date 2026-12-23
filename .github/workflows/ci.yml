@@ -5,38 +5,187 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test-linux:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Build native C99 XL, HTML-Shield & XENO-Media runtimes
         run: |
-          cc -O3 -Wall -Wextra -Werror -shared -fPIC kernels/xl_browser_runtime.c -o kernels/libxl_browser.so
-          cc -O3 -Wall -Wextra -Werror -shared -fPIC kernels/xl_html_shield.c -o kernels/libxl_html_shield.so
-          cc -O3 -Wall -Wextra -Werror -shared -fPIC kernels/xeno_media_codec.c -o kernels/libxeno_media.so
+          cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xl_browser_runtime.c -o kernels/libxl_browser.so
+          cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xl_html_shield.c -o kernels/libxl_html_shield.so
+          cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xeno_media_codec.c -o kernels/libxeno_media.so
+      - name: ASan/UBSan smoke check for C99 kernels
+        run: |
+          cat <<'EOF' > /tmp/xeno_asan_smoke.c
+          #include <assert.h>
+          #include <stdint.h>
+          #include <string.h>
+          #include "xeno_kernels.h"
+          int main(void) {
+              assert(xeno_media_image_bound(0xFFFFFFFFu, 0xFFFFFFFFu, 4u) == 0u);
+              assert(xeno_media_mv_bound(0xFFFFFFFFu, 2u) == 0u);
+              assert(xeno_media_audio_bound(SIZE_MAX) == 0u);
+              uint8_t px[16] = {1,2,3,4, 1,2,3,4, 5,6,7,8, 9,10,11,12};
+              uint8_t dst[4096], out[16];
+              size_t n = xeno_media_pack_image(px, 2u, 2u, 4u, dst, sizeof(dst));
+              assert(n > 0u);
+              uint32_t w = 0u, h = 0u, b = 0u;
+              assert(xeno_media_unpack_image(dst, n, out, sizeof(out), &w, &h, &b) == 0);
+              assert(memcmp(px, out, sizeof(px)) == 0);
+              uint8_t unaligned_pcm[17] = {0};
+              unaligned_pcm[1] = 0x00u; unaligned_pcm[2] = 0x80u;
+              unaligned_pcm[3] = 0xFFu; unaligned_pcm[4] = 0x7Fu;
+              size_t an = xeno_media_pack_audio_pcm16(unaligned_pcm + 1, 8u, 44100u, 1u, dst, sizeof(dst));
+              assert(an > 0u);
+              uint8_t out_pcm[17] = {0};
+              assert(xeno_media_unpack_audio_pcm16(dst, an, out_pcm + 1, 8u, NULL, NULL) == 0);
+              assert(memcmp(unaligned_pcm + 1, out_pcm + 1, 16u) == 0);
+              /* >=256-byte compressible image hitting XMG2 + mode 0x01 5-lane tANS-11 */
+              uint8_t big_px[16 * 16 * 4];
+              uint8_t big_out[16 * 16 * 4];
+              for (uint32_t y = 0u; y < 16u; y++) {
+                  for (uint32_t x = 0u; x < 16u; x++) {
+                      size_t idx = (size_t)(y * 16u + x) * 4u;
+                      big_px[idx + 0u] = (uint8_t)((x < 8u) ? 0u : ((x - 8u) * 3u));
+                      big_px[idx + 1u] = (uint8_t)((y % 4u) * 2u);
+                      big_px[idx + 2u] = 40u;
+                      big_px[idx + 3u] = 255u;
+                  }
+              }
+              size_t bn = xeno_media_pack_image(big_px, 16u, 16u, 4u, dst, sizeof(dst));
+              assert(bn > 28u && memcmp(dst, "XMG2", 4u) == 0 && dst[28] == 0x01u);
+              assert(xeno_media_unpack_image(dst, bn, big_out, sizeof(big_out), &w, &h, &b) == 0);
+              assert(w == 16u && h == 16u && b == 4u && memcmp(big_px, big_out, sizeof(big_px)) == 0);
+              /* Corrupt XMG2 n_run > n_sym must fail without touching out-params */
+              uint8_t bad_xmg2[32];
+              memcpy(bad_xmg2, dst, 32u);
+              bad_xmg2[20] = 4u; bad_xmg2[21] = 0u; bad_xmg2[22] = 0u; bad_xmg2[23] = 0u;
+              bad_xmg2[24] = 5u; bad_xmg2[25] = 0u; bad_xmg2[26] = 0u; bad_xmg2[27] = 0u;
+              w = 99u; h = 99u; b = 99u;
+              assert(xeno_media_unpack_image(bad_xmg2, sizeof(bad_xmg2), big_out, sizeof(big_out), &w, &h, &b) == -4);
+              assert(w == 99u && h == 99u && b == 99u);
+              /* >=256-sample unaligned PCM16 audio hitting mode 0x01 5-lane tANS-11 */
+              uint8_t big_pcm[513], big_pcm_out[513];
+              big_pcm[0] = 0xAAu;
+              for (size_t i = 0u; i < 256u; i++) {
+                  int16_t s = (int16_t)(((i % 16u) < 8u) ? (int)(i % 8u) * 100 : (int)(16u - (i % 16u)) * 100);
+                  uint16_t u = (uint16_t)s;
+                  big_pcm[1u + i * 2u] = (uint8_t)(u & 0xFFu);
+                  big_pcm[2u + i * 2u] = (uint8_t)(u >> 8);
+              }
+              size_t ban = xeno_media_pack_audio_pcm16(big_pcm + 1, 256u, 48000u, 1u, dst, sizeof(dst));
+              assert(ban > 21u && memcmp(dst, "XAUD", 4u) == 0);
+              uint32_t sr_o = 0u, ch_o = 0u;
+              assert(xeno_media_unpack_audio_pcm16(dst, ban, big_pcm_out + 1, 256u, &sr_o, &ch_o) == 0);
+              assert(sr_o == 48000u && ch_o == 1u && memcmp(big_pcm + 1, big_pcm_out + 1, 512u) == 0);
+              /* XMVP round-trip for modes 0 (uniform), 1 (RLE), and 2 (raw) */
+              int8_t dx[32], dy[32], dx_o[32], dy_o[32];
+              uint8_t rf[32], rf_o[32];
+              uint32_t wb_o = 0u, hb_o = 0u;
+              for (size_t i = 0u; i < 32u; i++) { dx[i] = 3; dy[i] = -2; rf[i] = 1u; }
+              size_t mn = xeno_media_pack_mv_frame(dx, dy, rf, 8u, 4u, dst, sizeof(dst));
+              assert(mn == 20u && dst[16] == 0u);
+              assert(xeno_media_unpack_mv_frame(dst, mn, dx_o, dy_o, rf_o, 32u, &wb_o, &hb_o) == 0);
+              assert(wb_o == 8u && hb_o == 4u && memcmp(dx, dx_o, 32u) == 0 && memcmp(dy, dy_o, 32u) == 0 && memcmp(rf, rf_o, 32u) == 0);
+              for (size_t i = 16u; i < 32u; i++) { dx[i] = -5; dy[i] = 4; rf[i] = 2u; }
+              mn = xeno_media_pack_mv_frame(dx, dy, rf, 8u, 4u, dst, sizeof(dst));
+              assert(mn > 20u && dst[16] == 1u);
+              assert(xeno_media_unpack_mv_frame(dst, mn, dx_o, dy_o, rf_o, 32u, &wb_o, &hb_o) == 0);
+              assert(memcmp(dx, dx_o, 32u) == 0 && memcmp(dy, dy_o, 32u) == 0 && memcmp(rf, rf_o, 32u) == 0);
+              for (size_t i = 0u; i < 32u; i++) { dx[i] = (int8_t)((int)i - 16); dy[i] = (int8_t)((int)(i * 3u) % 127); rf[i] = (uint8_t)i; }
+              mn = xeno_media_pack_mv_frame(dx, dy, rf, 8u, 4u, dst, sizeof(dst));
+              assert(mn == 17u + 96u && dst[16] == 2u);
+              assert(xeno_media_unpack_mv_frame(dst, mn, dx_o, dy_o, rf_o, 32u, &wb_o, &hb_o) == 0);
+              assert(memcmp(dx, dx_o, 32u) == 0 && memcmp(dy, dy_o, 32u) == 0 && memcmp(rf, rf_o, 32u) == 0);
+              uint8_t plane[9] = {0,50,100,150,200,250,10,20,30}, p_out[9];
+              assert(xeno_media_h264_bipred_conv3x3(plane, 3, 3, 40, 24, 6, 0, plane) == -1);
+              assert(xeno_media_h264_bipred_conv3x3(plane, 3, 3, -2147483647, 24, 6, -2147483647, p_out) == 0);
+              uint8_t html[32] = "<script>x</script><p>ok</p>";
+              int32_t blk = 0;
+              size_t hn = xl_html_shield_strip(html, 27u, html, &blk);
+              assert(hn == 9u && blk == 1 && memcmp(html, "<p>ok</p>", 9u) == 0);
+              /* Form-feed delimiter & quoted '>' inside </script x="> */
+              const char *ff_html = "<script\fx=1>bad</script x=\"><p>ok</p>";
+              uint8_t ff_out[64];
+              size_t ffn = xl_html_shield_strip((const uint8_t *)ff_html, strlen(ff_html), ff_out, &blk);
+              assert(ffn == 9u && memcmp(ff_out, "<p>ok</p>", 9u) == 0);
+              /* >64-deep HTML shield overflow test */
+              char deep[2048];
+              size_t dp = 0u;
+              memcpy(deep + dp, "<noscript>", 10u); dp += 10u;
+              for (int i = 0; i < 63; i++) { memcpy(deep + dp, "<nav>", 5u); dp += 5u; }
+              memcpy(deep + dp, "<aside></noscript><p>H</p></aside>", 34u); dp += 34u;
+              for (int i = 0; i < 63; i++) { memcpy(deep + dp, "</nav>", 6u); dp += 6u; }
+              memcpy(deep + dp, "</noscript><p>V</p>", 19u); dp += 19u;
+              uint8_t deep_out[2048];
+              size_t dn = xl_html_shield_strip((const uint8_t *)deep, dp, deep_out, &blk);
+              assert(dn == 8u && memcmp(deep_out, "<p>V</p>", 8u) == 0);
+              const char *u1 = "https://doubleclick.net./ad";
+              const char *u2 = "https://evil.com\\@doubleclick.net";
+              const char *u3 = "  https://ads-twitter.com/t  ";
+              assert(xl_url_is_blocked((const uint8_t *)u1, strlen(u1)) == 1);
+              assert(xl_url_is_blocked((const uint8_t *)u2, strlen(u2)) == 0);
+              assert(xl_url_is_blocked((const uint8_t *)u3, strlen(u3)) == 1);
+              float lt[1] = {1.0f}, ht[1] = {-1.0f}, kb[1] = {10.0f};
+              assert(xl_xvm_pick_victim(lt, ht, kb, 1u, 5.0f) == 0u);
+              assert(xl_layout_and_cull(NULL, NULL, NULL, NULL, NULL, 1u, 0.0f, -1.0f) == 0u);
+              return 0;
+          }
+          EOF
+          cc -O1 -g -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -fsanitize=address,undefined -Ikernels \
+            /tmp/xeno_asan_smoke.c kernels/xl_browser_runtime.c kernels/xl_html_shield.c kernels/xeno_media_codec.c \
+            -o /tmp/xeno_asan_smoke
+          /tmp/xeno_asan_smoke
+      - name: Lint and type-check (ruff + mypy)
+        run: |
+          pip install -q ruff mypy
+          python -m ruff check .
+          python -m mypy --ignore-missing-imports --no-error-summary *.py modules/*.py tools/analyze_session_logs.py
       - name: Run pytest (with native xl-c99 + xeno-media tANS-11)
         run: |
-          pip install -q pytest
+          pip install -q pytest pillow
+          python -m pytest -v
+
+  test-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Build native C99 XL, HTML-Shield & XENO-Media dylibs (macOS)
+        run: |
+          cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xl_browser_runtime.c -o kernels/libxl_browser.dylib
+          cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xl_html_shield.c -o kernels/libxl_html_shield.dylib
+          cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xeno_media_codec.c -o kernels/libxeno_media.dylib
+      - name: Run pytest (macOS native C99)
+        run: |
+          pip install -q pytest pillow
           python -m pytest -v
 
   test-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - name: Build native C99 XL, HTML-Shield & XENO-Media DLLs (Windows)
+      - name: Build native C99 XL, HTML-Shield, XENO-Media DLLs & Win32 launcher (Windows)
         shell: pwsh
         run: |
-          gcc -O3 -Wall -Wextra -Werror -shared kernels/xl_browser_runtime.c -o kernels/xl_browser.dll
-          gcc -O3 -Wall -Wextra -Werror -shared kernels/xl_html_shield.c -o kernels/xl_html_shield.dll
-          gcc -O3 -Wall -Wextra -Werror -shared kernels/xeno_media_codec.c -o kernels/xeno_media.dll
+          New-Item -ItemType Directory -Force -Path build | Out-Null
+          gcc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared kernels/xl_browser_runtime.c -o kernels/xl_browser.dll
+          gcc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared kernels/xl_html_shield.c -o kernels/xl_html_shield.dll
+          gcc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared kernels/xeno_media_codec.c -o kernels/xeno_media.dll
+          gcc -O2 -Wall -Wextra -Werror -mwindows -municode native_host/xeno_launcher.c -o build/xeno-browser-lite.exe
       - name: Run pytest (Windows native C99)
         run: |
-          pip install -q pytest
+          pip install -q pytest pillow
           python -m pytest -v

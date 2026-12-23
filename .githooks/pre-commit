@@ -1,80 +1,153 @@
-#!/usr/bin/env python3
-"""Zero-dependency local Shift-Left pre-commit hook (Python 3 stdlib only).
+#!/bin/sh
+# Zero-dependency local Shift-Left pre-commit hook (portable POSIX sh + Python 3 stdlib).
+# Install once per clone:
+#   git config core.hooksPath .githooks
+set -eu
 
-Install once per clone:
-    git config core.hooksPath .githooks
+REPO="$(git rev-parse --show-toplevel)"
 
-Delegates to the sibling bahira/.github central engine when present, otherwise
-runs the fast blocking subset (secrets, stray binaries, clean-room, HTML CDN,
-and Python syntax) inline.
-"""
+exec_py() {
+    if command -v python3 >/dev/null 2>&1 && python3 -c "import sys; sys.exit(0 if sys.version_info[0]>=3 else 1)" >/dev/null 2>&1; then
+        exec python3 "$@"
+    elif command -v python >/dev/null 2>&1 && python -c "import sys; sys.exit(0 if sys.version_info[0]>=3 else 1)" >/dev/null 2>&1; then
+        exec python "$@"
+    elif command -v py >/dev/null 2>&1 && py -3 -c "import sys; sys.exit(0 if sys.version_info[0]>=3 else 1)" >/dev/null 2>&1; then
+        exec py -3 "$@"
+    else
+        echo "Shift-Left pre-commit ERROR: Python 3 not found on PATH." >&2
+        exit 1
+    fi
+}
+
+exec_py - "$REPO" <<'PYEOF'
 from __future__ import annotations
 
-import os
+import json
 import py_compile
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parent.parent
+REPO = Path(sys.argv[1]).resolve()
 
-# Delegate to central engine if checked out beside this repository.
+# Delegate to sibling central engine when checked out beside this repository.
 for cand in (
     REPO.parent / "dot-github" / "shift_left" / "shift_left.py",
     REPO.parent / ".github" / "shift_left" / "shift_left.py",
 ):
     if cand.is_file():
-        raise SystemExit(subprocess.call([sys.executable, str(cand), "--mode", "pre-commit", "--repo", str(REPO)]))
+        raise SystemExit(
+            subprocess.call([sys.executable, str(cand), "--mode", "pre-commit", "--repo", str(REPO)])
+        )
 
-# Self-contained fallback (identical core rules).
 SECRETS = [
     ("private_key", re.compile("-----BEGIN " + r"(?:RSA|EC|OPENSSH|PGP) PRIVATE KEY-----")),
     ("github_pat", re.compile(r"\bgh" + r"p_[A-Za-z0-9]{36}\b")),
     ("aws_key", re.compile(r"\bAK" + r"IA[0-9A-Z]{16}\b")),
 ]
 CLEANROOM = "MIT" + "NC-1.0"
-CLEANROOM_OK = re.compile(r"(zero|no|without|avoid|never|clean[- ]room|not\s+copied|disclaimer|guard|ban)", re.I)
+CLEANROOM_OK = re.compile(
+    r"\b(?:zero|no|without|avoid|never|clean[- ]room|not\s+copied|disclaimer|guard|ban)\b", re.I
+)
 STRAY_EXTS = (".so", ".dll", ".dylib", ".o", ".obj", ".a", ".exe", ".pyc", ".out")
 
-import json
 cfg_path = REPO / ".shift-left.json"
-cfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
-allow_bin = set(cfg.get("allow_binaries", []))
+cfg = {}
+if cfg_path.is_file():
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if not isinstance(cfg, dict):
+            raise ValueError("root JSON value must be an object")
+    except Exception as exc:
+        print(f"Shift-Left pre-commit ERROR: malformed .shift-left.json: {exc}", file=sys.stderr)
+        raise SystemExit(1)
 
-staged = subprocess.run(
-    ["git", "diff", "--cached", "--name-only", "--diff-filter=ACMR"],
-    cwd=REPO, capture_output=True, text=True,
-).stdout.splitlines()
+raw_allow = cfg.get("allow_binaries", [])
+if not isinstance(raw_allow, list) or not all(isinstance(x, str) for x in raw_allow):
+    print("Shift-Left pre-commit ERROR: .shift-left.json allow_binaries must be a list of strings", file=sys.stderr)
+    raise SystemExit(1)
+allow_bin = set(raw_allow)
+c_checks = {
+    entry["file"].replace("\\", "/"): list(entry.get("flags", []))
+    for entry in cfg.get("c_syntax_checks", [])
+    if isinstance(entry, dict) and isinstance(entry.get("file"), str)
+}
+cc = shutil.which("gcc") or shutil.which("cc")
 
-errors = []
-for rel in (s.strip() for s in staged if s.strip()):
-    p = REPO / rel
-    if not p.is_file():
+diff_proc = subprocess.run(
+    ["git", "diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR"],
+    cwd=REPO,
+    capture_output=True,
+    check=False,
+)
+if diff_proc.returncode != 0:
+    print(f"Shift-Left pre-commit ERROR: git diff failed: {diff_proc.stderr.decode('utf-8', 'replace')}", file=sys.stderr)
+    raise SystemExit(1)
+
+staged = [p.decode("utf-8", errors="surrogateescape") for p in diff_proc.stdout.split(b"\x00") if p]
+
+errors: list[str] = []
+for rel in staged:
+    rel_posix = rel.replace("\\", "/")
+    if rel_posix not in allow_bin and rel_posix.lower().endswith(STRAY_EXTS):
+        errors.append(f"{rel_posix}: stray build/binary artifact")
+
+    blob_proc = subprocess.run(
+        ["git", "show", f":{rel_posix}"],
+        cwd=REPO,
+        capture_output=True,
+        check=False,
+    )
+    if blob_proc.returncode != 0:
+        errors.append(f"{rel_posix}: could not read staged blob")
         continue
-    if rel not in allow_bin and rel.lower().endswith(STRAY_EXTS):
-        errors.append(f"{rel}: stray build/binary artifact")
-    if rel.endswith(".py"):
+    raw = blob_proc.stdout
+
+    if rel_posix.endswith(".py"):
         try:
-            with tempfile.NamedTemporaryFile(suffix=".pyc", delete=False) as tf:
-                cf = tf.name
+            with tempfile.NamedTemporaryFile(suffix=".py", delete=False) as tf:
+                src_tmp = tf.name
+                tf.write(raw)
+            with tempfile.NamedTemporaryFile(suffix=".pyc", delete=False) as cf_obj:
+                cf = cf_obj.name
             try:
-                py_compile.compile(str(p), cfile=cf, doraise=True)
+                py_compile.compile(src_tmp, cfile=cf, doraise=True)
             finally:
+                Path(src_tmp).unlink(missing_ok=True)
                 Path(cf).unlink(missing_ok=True)
         except Exception as exc:
-            errors.append(f"{rel}: Python syntax error: {exc}")
-    if p.stat().st_size < 2 * 1024 * 1024:
-        raw = p.read_bytes()
-        if b"\x00" not in raw[:4096]:
-            txt = raw.decode("utf-8", errors="ignore")
-            for lbl, rx in SECRETS:
-                if rx.search(txt):
-                    errors.append(f"{rel}: potential secret ({lbl})")
-            for ln_no, line in enumerate(txt.splitlines(), 1):
-                if CLEANROOM in line and not CLEANROOM_OK.search(line):
-                    errors.append(f"{rel}:{ln_no}: disallowed {CLEANROOM} reference")
+            errors.append(f"{rel_posix}: Python syntax error: {exc}")
+
+    if cc and rel_posix in c_checks:
+        with tempfile.TemporaryDirectory() as inc_dir:
+            hdr_proc = subprocess.run(
+                ["git", "show", ":kernels/xeno_kernels.h"],
+                cwd=REPO,
+                capture_output=True,
+                check=False,
+            )
+            if hdr_proc.returncode == 0:
+                (Path(inc_dir) / "xeno_kernels.h").write_bytes(hdr_proc.stdout)
+            c_path = Path(inc_dir) / Path(rel_posix).name
+            c_path.write_bytes(raw)
+            flags = c_checks[rel_posix]
+            cmd = [cc, "-fsyntax-only", f"-I{inc_dir}", f"-I{REPO / 'kernels'}", *flags, str(c_path)]
+            chk = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True, check=False)
+            if chk.returncode != 0:
+                msg = (chk.stderr or chk.stdout).strip().replace(str(c_path), rel_posix)
+                errors.append(f"{rel_posix}: C syntax check failed:\n{msg}")
+
+    if len(raw) < 2 * 1024 * 1024 and b"\x00" not in raw[:4096]:
+        txt = raw.decode("utf-8", errors="ignore")
+        for lbl, rx in SECRETS:
+            if rx.search(txt):
+                errors.append(f"{rel_posix}: potential secret ({lbl})")
+        for ln_no, line in enumerate(txt.splitlines(), 1):
+            if CLEANROOM in line and not CLEANROOM_OK.search(line):
+                errors.append(f"{rel_posix}:{ln_no}: disallowed {CLEANROOM} reference")
 
 if errors:
     print("Shift-Left pre-commit BLOCKED:")
@@ -82,3 +155,4 @@ if errors:
         print("  ERROR:", e)
     raise SystemExit(1)
 print(f"Shift-Left pre-commit PASS ({len(staged)} staged file(s))")
+PYEOF

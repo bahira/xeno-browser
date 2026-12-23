@@ -198,3 +198,107 @@ def test_thread_safety_smoke(tmp_path):
     assert errors == []
     assert len(store.list_history(limit=1000)) == 200
     assert len(dd.DailyDriverStore(str(profile)).list_history(limit=1000)) == 200
+
+
+def test_new_defaults_and_setting_validation(tmp_path):
+    profile = tmp_path / "profile"
+    store = dd.DailyDriverStore(str(profile))
+
+    assert dd.DEFAULT_SETTINGS["ui_sounds"] is True
+    assert dd.DEFAULT_SETTINGS["general_autofill"] is True
+    assert dd.DEFAULT_SETTINGS["startup"] == "restore"
+    assert dd.DEFAULT_SETTINGS["zoom_default"] == 1.0
+
+    store.set_setting("startup", "ask")
+    assert store.get_setting("startup") == "ask"
+    store.set_setting("startup", "invalid-mode")
+    assert store.get_setting("startup") == "restore"
+
+    store.set_setting("zoom_default", -2.0)
+    assert store.get_setting("zoom_default") == 1.0
+    store.set_setting("zoom_default", 0.05)
+    assert store.get_setting("zoom_default") == 0.25
+    store.set_setting("zoom_default", 9.9)
+    assert store.get_setting("zoom_default") == 5.0
+    store.set_setting("zoom_default", float("nan"))
+    assert store.get_setting("zoom_default") == 1.0
+    store.set_setting("zoom_default", "not-a-number")
+    assert store.get_setting("zoom_default") == 1.0
+
+    store.set_setting("search_engine", "https://bad.example/no-placeholder")
+    assert store.get_setting("search_engine") == dd.DEFAULT_SETTINGS["search_engine"]
+    store.set_setting("home_page", "javascript:alert(1)")
+    assert store.get_setting("home_page") == dd.DEFAULT_SETTINGS["home_page"]
+
+    store.set_setting("ui_sounds", 0)
+    assert store.get_setting("ui_sounds") is False
+    store.set_setting("general_autofill", 0)
+    assert store.get_setting("general_autofill") is False
+
+
+def test_list_and_remove_permissions_downloads_and_history(tmp_path):
+    profile = tmp_path / "profile"
+    store = dd.DailyDriverStore(str(profile))
+
+    store.set_permission("https://b.example:8443/path", "microphone", "block")
+    store.set_permission("https://a.example:443/path", "notifications", "allow")
+    store.set_permission("https://a.example/", "camera", "allow")
+
+    listed = store.list_permissions()
+    assert listed == [
+        {"origin": "https://a.example", "kind": "camera", "decision": "allow"},
+        {"origin": "https://a.example", "kind": "notifications", "decision": "allow"},
+        {"origin": "https://b.example:8443", "kind": "microphone", "decision": "block"},
+    ]
+    assert store.remove_permission("https://b.example:8443", "microphone") is True
+    assert store.remove_permission("https://b.example:8443", "microphone") is False
+    assert dd.DailyDriverStore(str(profile)).permission_for("https://b.example:8443", "microphone") is None
+
+    p1 = str(tmp_path / "one.bin")
+    p2 = str(tmp_path / "two.bin")
+    store.record_download("https://x.example/one.bin", p1, "completed", 10, 10)
+    store.record_download("https://x.example/two.bin", p2, "in_progress", 100, 50)
+    assert store.remove_download(p1) is True
+    assert store.remove_download(p1) is False
+    assert [d["path"] for d in dd.DailyDriverStore(str(profile)).list_downloads()] == [p2]
+
+    store.record_visit("https://h1.example", "H1")
+    store.record_visit("https://h2.example", "H2")
+    store._history[0]["ts"] -= 120
+    store.record_visit("https://h2.example", "H2 later")
+    latest_ts = store.list_history()[0]["ts"]
+    assert store.remove_history_entry("https://h2.example", ts=latest_ts) == 1
+    assert len([e for e in store.list_history() if e["url"] == "https://h2.example"]) == 1
+    assert store.remove_history_entry("https://h1.example") == 1
+    assert store.remove_history_entry("https://missing.example") == 0
+
+
+def test_normalize_origin_ports_and_corrupt_json_handling(tmp_path):
+    assert dd.normalize_origin("https://Example.COM:443/a/b?c=1") == "https://example.com"
+    assert dd.normalize_origin("http://Example.COM:80/a") == "http://example.com"
+    assert dd.normalize_origin("http://localhost:8780/foo") == "http://localhost:8780"
+    assert dd.normalize_origin("https://intranet:8443/path") == "https://intranet:8443"
+    assert dd.normalize_origin("") == ""
+
+    profile = tmp_path / "corrupt"
+    storage = profile / "daily_driver"
+    storage.mkdir(parents=True)
+    for name in ("settings.json", "history.json", "permissions.json", "downloads.json"):
+        (storage / name).write_text("{not valid json", encoding="utf-8")
+
+    store = dd.DailyDriverStore(str(profile))
+    assert store.all_settings() == dd.DEFAULT_SETTINGS
+    assert store.list_history() == []
+    assert store.list_permissions() == []
+    assert store.list_downloads() == []
+
+    # Wrong top-level JSON types also fall back safely.
+    (storage / "settings.json").write_text('["bad"]', encoding="utf-8")
+    (storage / "history.json").write_text('{"bad": 1}', encoding="utf-8")
+    (storage / "permissions.json").write_text('"bad"', encoding="utf-8")
+    (storage / "downloads.json").write_text("123", encoding="utf-8")
+    store2 = dd.DailyDriverStore(str(profile))
+    assert store2.all_settings() == dd.DEFAULT_SETTINGS
+    assert store2.list_history() == []
+    assert store2.list_permissions() == []
+    assert store2.list_downloads() == []

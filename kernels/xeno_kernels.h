@@ -1,0 +1,135 @@
+#ifndef XENO_KERNELS_H
+#define XENO_KERNELS_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef _WIN32
+#define XENO_KERNEL_API __declspec(dllexport)
+#else
+#define XENO_KERNEL_API __attribute__((visibility("default")))
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* kernels/xl_browser_runtime.c */
+XENO_KERNEL_API size_t xl_layout_and_cull(
+    const float *heights,
+    const float *margins,
+    float *y_top,
+    float *y_bot,
+    uint8_t *visible,
+    size_t n_blocks,
+    float scroll_y,
+    float view_h
+);
+
+XENO_KERNEL_API size_t xl_xvm_pick_victim(
+    const float *last_tick,
+    const float *hits,
+    const float *raw_kb,
+    size_t n_slots,
+    float now_tick
+);
+
+/* kernels/xl_html_shield.c */
+XENO_KERNEL_API size_t xl_html_shield_strip_bounded(
+    const uint8_t *html,
+    size_t n,
+    uint8_t *out,
+    size_t out_cap,
+    int32_t *blocked_out
+);
+
+XENO_KERNEL_API size_t xl_html_shield_strip(
+    const uint8_t *html,
+    size_t n,
+    uint8_t *out,
+    int32_t *blocked_out
+);
+
+XENO_KERNEL_API int xl_url_is_blocked(const uint8_t *url, size_t n);
+
+/* kernels/xeno_media_codec.c */
+XENO_KERNEL_API size_t xeno_media_image_bound(uint32_t w, uint32_t h, uint32_t bpp);
+
+XENO_KERNEL_API size_t xeno_media_pack_image(
+    const uint8_t *pixels,
+    uint32_t w,
+    uint32_t h,
+    uint32_t bpp,
+    uint8_t *dst,
+    size_t dst_cap
+);
+
+XENO_KERNEL_API int xeno_media_unpack_image(
+    const uint8_t *src,
+    size_t src_len,
+    uint8_t *out,
+    size_t out_cap,
+    uint32_t *w_out,
+    uint32_t *h_out,
+    uint32_t *bpp_out
+);
+
+XENO_KERNEL_API size_t xeno_media_audio_bound(size_t n_samples);
+
+XENO_KERNEL_API size_t xeno_media_pack_audio_pcm16(
+    const void *pcm,
+    size_t n_samples,
+    uint32_t sample_rate,
+    uint32_t channels,
+    uint8_t *dst,
+    size_t dst_cap
+);
+
+XENO_KERNEL_API int xeno_media_unpack_audio_pcm16(
+    const uint8_t *src,
+    size_t src_len,
+    void *out,
+    size_t out_samples_cap,
+    uint32_t *sr_out,
+    uint32_t *ch_out
+);
+
+XENO_KERNEL_API size_t xeno_media_mv_bound(uint32_t w_blk, uint32_t h_blk);
+
+XENO_KERNEL_API size_t xeno_media_pack_mv_frame(
+    const int8_t *mv_dx,
+    const int8_t *mv_dy,
+    const uint8_t *ref_idx,
+    uint32_t w_blk,
+    uint32_t h_blk,
+    uint8_t *dst,
+    size_t dst_cap
+);
+
+XENO_KERNEL_API int xeno_media_unpack_mv_frame(
+    const uint8_t *src,
+    size_t src_len,
+    int8_t *mv_dx_out,
+    int8_t *mv_dy_out,
+    uint8_t *ref_idx_out,
+    size_t blk_cap,
+    uint32_t *w_blk_out,
+    uint32_t *h_blk_out
+);
+
+XENO_KERNEL_API int xeno_media_h264_bipred_conv3x3(
+    const uint8_t *in_plane,
+    int32_t width,
+    int32_t height,
+    int32_t w0,
+    int32_t w1,
+    int32_t shift_r,
+    int32_t offset,
+    uint8_t *out_plane
+);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* XENO_KERNELS_H */

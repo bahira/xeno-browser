@@ -3,10 +3,13 @@
 /FunctionType 4 shader renderer backed by XVMPageArena.
 
 - Blocks dangerous PDF actions/names (decoding PDF #XX hex-escaped names!):
-  /JS, /JavaScript, /OpenAction, /AA, /Launch, /RichMedia, /EmbeddedFiles.
+  /JS, /JavaScript, /OpenAction, /AA, /Launch, /RichMedia, /EmbeddedFiles,
+  /XFA, /SubmitForm, /ImportData, /GoToR, /GoToE, /Sound, /Movie, /Rendition,
+  and flags opaque /ObjStm streams as unverified/unsafe.
 - Counts /Subtype /Image occurrences.
-- Extracts /FunctionType 4 PostScript Calculator streams, enforces strict
-  operator whitelist, operand stack <= 100, and instruction budget.
+- Extracts /FunctionType 4 PostScript Calculator streams with bounded linear
+  scanning, enforces strict operator whitelist, operand stack <= 100, finite
+  arithmetic, and instruction budget.
 - Renders /ShadingType 1 previews to RGB/PPM bytes and caches in XVMPageArena.
 """
 from __future__ import annotations
@@ -15,7 +18,7 @@ import hashlib
 import math
 import re
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterator, List, Tuple
 
 from xvm_arena import XVMPageArena
 
@@ -27,6 +30,15 @@ FORBIDDEN_PDF_NAMES = (
     "/Launch",
     "/RichMedia",
     "/EmbeddedFiles",
+    "/XFA",
+    "/SubmitForm",
+    "/ImportData",
+    "/GoToR",
+    "/GoToE",
+    "/Sound",
+    "/Movie",
+    "/Rendition",
+    "/ObjStm",
 )
 
 ALLOWED_TYPE4_OPS = frozenset({
@@ -34,15 +46,64 @@ ALLOWED_TYPE4_OPS = frozenset({
     "abs", "cvi",
 })
 
+MAX_PDF_SCAN_OBJECTS = 2048
+MAX_PDF_OBJ_BYTES = 512 * 1024
+MAX_RENDER_DIM = 1024
+
 _NAME_TOKEN_RE = re.compile(rb"/[A-Za-z0-9#_.+\-]+")
 _HEX_ESC_RE = re.compile(rb"#([0-9A-Fa-f]{2})")
-_OBJ_RE = re.compile(rb"(\d+)\s+\d+\s+obj\b(.*?)endobj", re.S)
-_STREAM_RE = re.compile(rb"<<(.*?)>>\s*stream\r?\n(.*?)\r?\nendstream", re.S)
+_OBJ_START_RE = re.compile(rb"\b\d+\s+\d+\s+obj\b")
 
 
 def _decode_pdf_name(raw_name: bytes) -> str:
     decoded = _HEX_ESC_RE.sub(lambda m: bytes([int(m.group(1), 16)]), raw_name)
     return decoded.decode("latin-1")
+
+
+def _iter_pdf_objects(pdf_bytes: bytes, max_objects: int = MAX_PDF_SCAN_OBJECTS) -> Iterator[bytes]:
+    pos = 0
+    seen = 0
+    total = len(pdf_bytes)
+    while seen < max_objects and pos < total:
+        m = _OBJ_START_RE.search(pdf_bytes, pos)
+        if not m:
+            break
+        body_start = m.end()
+        end_idx = pdf_bytes.find(b"endobj", body_start, min(total, body_start + MAX_PDF_OBJ_BYTES))
+        if end_idx == -1:
+            pos = body_start
+            continue
+        yield pdf_bytes[body_start:end_idx]
+        seen += 1
+        pos = end_idx + 6
+
+
+def _extract_stream_from_obj(body: bytes) -> Tuple[bytes, bytes] | None:
+    dict_start = body.find(b"<<")
+    if dict_start == -1:
+        return None
+    dict_end = body.find(b">>", dict_start + 2)
+    if dict_end == -1:
+        return None
+    stream_kw = body.find(b"stream", dict_end + 2)
+    if stream_kw == -1:
+        return None
+    p = stream_kw + 6
+    if p < len(body) and body[p : p + 2] == b"\r\n":
+        p += 2
+    elif p < len(body) and body[p : p + 1] in (b"\n", b"\r"):
+        p += 1
+    else:
+        return None
+    end_stream = body.find(b"endstream", p)
+    if end_stream == -1:
+        return None
+    payload = body[p:end_stream]
+    if payload.endswith(b"\r\n"):
+        payload = payload[:-2]
+    elif payload.endswith((b"\n", b"\r")):
+        payload = payload[:-1]
+    return body[dict_start + 2 : dict_end], payload
 
 
 @dataclass
@@ -75,25 +136,28 @@ def audit_pdf_bytes(pdf_bytes: bytes) -> PDFAuditResult:
 
     type4_streams: List[str] = []
     domains: List[Tuple[float, float, float, float]] = []
-    for _obj_m in _OBJ_RE.finditer(pdf_bytes):
-        body = _obj_m.group(2)
-        sm = _STREAM_RE.search(body)
-        if not sm:
+    for body in _iter_pdf_objects(pdf_bytes):
+        parsed = _extract_stream_from_obj(body)
+        if parsed is None:
             continue
-        hdr_raw, payload = sm.group(1), sm.group(2)
-        hdr_names = [_decode_pdf_name(m.group(0)) for m in _NAME_TOKEN_RE.finditer(hdr_raw)]
-        if re.search(rb"/FunctionType\s+4\b", hdr_raw) or ("/FunctionType" in hdr_names and b"4" in hdr_raw):
-            if re.search(rb"/FunctionType\s+4\b", hdr_raw):
-                dom_m = re.search(
-                    rb"/Domain\s*\[\s*([^\]]+)\]", hdr_raw
-                )
-                dom = (0.0, 1.0, 0.0, 1.0)
-                if dom_m:
-                    vals = [float(x) for x in dom_m.group(1).split()]
-                    if len(vals) == 4:
-                        dom = (vals[0], vals[1], vals[2], vals[3])
-                type4_streams.append(payload.decode("ascii", errors="strict").strip())
-                domains.append(dom)
+        hdr_raw, payload = parsed
+        if not re.search(rb"/FunctionType\s+4\b", hdr_raw):
+            continue
+        dom_m = re.search(rb"/Domain\s*\[\s*([^\]]+)\]", hdr_raw)
+        dom = (0.0, 1.0, 0.0, 1.0)
+        if dom_m:
+            try:
+                vals = [float(x) for x in dom_m.group(1).split()]
+                if len(vals) == 4 and all(math.isfinite(v) for v in vals):
+                    dom = (vals[0], vals[1], vals[2], vals[3])
+            except ValueError as exc:
+                raise ValueError(f"Invalid /Domain numeric array: {exc}") from exc
+        try:
+            ps_txt = payload.decode("ascii", errors="strict").strip()
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"Non-ASCII /FunctionType 4 stream rejected: {exc}") from exc
+        type4_streams.append(ps_txt)
+        domains.append(dom)
 
     return PDFAuditResult(
         safe=(len(blocked) == 0),
@@ -105,23 +169,27 @@ def audit_pdf_bytes(pdf_bytes: bytes) -> PDFAuditResult:
     )
 
 
-def eval_type4_sandboxed(
-    ps_code: str,
-    x: float,
-    y: float,
-    *,
-    max_stack: int = 100,
-    max_ops: int = 4096,
-) -> Tuple[float, float, float]:
-    """Execute a sandboxed ISO 32000-1 /FunctionType 4 stream returning clamped RGB."""
+def _tokenize_type4(ps_code: str, max_ops: int = 4096) -> List[str]:
     s = ps_code.strip()
     if not (s.startswith("{") and s.endswith("}")):
         raise ValueError("Type 4 function must be enclosed in '{ ... }'")
     tokens = s[1:-1].split()
     if len(tokens) > max_ops:
         raise ValueError(f"Type 4 instruction budget exceeded: {len(tokens)} > {max_ops}")
+    return tokens
 
-    stack: List[float] = [float(x), float(y)]
+
+def _eval_type4_tokens(
+    tokens: List[str],
+    x: float,
+    y: float,
+    *,
+    max_stack: int = 100,
+) -> Tuple[float, float, float]:
+    fx, fy = float(x), float(y)
+    if not (math.isfinite(fx) and math.isfinite(fy)):
+        raise ValueError("Non-finite input coordinate")
+    stack: List[float] = [fx, fy]
     for tok in tokens:
         if tok in ("add", "sub", "mul", "min", "max"):
             if len(stack) < 2:
@@ -129,26 +197,37 @@ def eval_type4_sandboxed(
             b = stack.pop()
             a = stack.pop()
             if tok == "add":
-                stack.append(a + b)
+                res = a + b
             elif tok == "sub":
-                stack.append(a - b)
+                res = a - b
             elif tok == "mul":
-                stack.append(a * b)
+                res = a * b
             elif tok == "min":
-                stack.append(a if a < b else b)
+                res = a if a < b else b
             else:
-                stack.append(a if a > b else b)
+                res = a if a > b else b
+            if not math.isfinite(res):
+                raise ValueError(f"Non-finite result on {tok}")
+            stack.append(res)
         elif tok == "neg":
             if not stack:
                 raise ValueError("Stack underflow on neg")
-            stack[-1] = -stack[-1]
+            res = -stack[-1]
+            if not math.isfinite(res):
+                raise ValueError("Non-finite result on neg")
+            stack[-1] = res
         elif tok == "abs":
             if not stack:
                 raise ValueError("Stack underflow on abs")
-            stack[-1] = abs(stack[-1])
+            res = abs(stack[-1])
+            if not math.isfinite(res):
+                raise ValueError("Non-finite result on abs")
+            stack[-1] = res
         elif tok == "cvi":
             if not stack:
                 raise ValueError("Stack underflow on cvi")
+            if not math.isfinite(stack[-1]):
+                raise ValueError("Non-finite operand on cvi")
             stack[-1] = float(int(stack[-1]))
         elif tok == "exch":
             if len(stack) < 2:
@@ -165,15 +244,22 @@ def eval_type4_sandboxed(
         elif tok == "index":
             if not stack:
                 raise ValueError("Stack underflow on index")
-            n = int(stack.pop())
+            top = stack.pop()
+            if not math.isfinite(top):
+                raise ValueError("Non-finite operand on index")
+            n = int(top)
             if n < 0 or n >= len(stack):
                 raise ValueError(f"index {n} out of range")
             stack.append(stack[-1 - n])
         elif tok == "roll":
             if len(stack) < 2:
                 raise ValueError("Stack underflow on roll")
-            j = int(stack.pop())
-            n = int(stack.pop())
+            tj = stack.pop()
+            tn = stack.pop()
+            if not (math.isfinite(tj) and math.isfinite(tn)):
+                raise ValueError("Non-finite operand on roll")
+            j = int(tj)
+            n = int(tn)
             if n < 0 or n > len(stack):
                 raise ValueError(f"roll n={n} out of range")
             if n > 0:
@@ -196,11 +282,26 @@ def eval_type4_sandboxed(
 
     if len(stack) != 3:
         raise ValueError(f"Expected 3 RGB outputs, got {len(stack)}")
+    if not all(math.isfinite(c) for c in stack):
+        raise ValueError("Non-finite RGB output")
     return (
         max(0.0, min(1.0, stack[0])),
         max(0.0, min(1.0, stack[1])),
         max(0.0, min(1.0, stack[2])),
     )
+
+
+def eval_type4_sandboxed(
+    ps_code: str,
+    x: float,
+    y: float,
+    *,
+    max_stack: int = 100,
+    max_ops: int = 4096,
+) -> Tuple[float, float, float]:
+    """Execute a sandboxed ISO 32000-1 /FunctionType 4 stream returning clamped RGB."""
+    tokens = _tokenize_type4(ps_code, max_ops=max_ops)
+    return _eval_type4_tokens(tokens, x, y, max_stack=max_stack)
 
 
 def render_type4_ppm_and_cache(
@@ -212,13 +313,15 @@ def render_type4_ppm_and_cache(
     max_ops: int = 4096,
 ) -> Dict[str, object]:
     """Audit PDF, render its first /FunctionType 4 shader to P6 PPM, and cache in XVMPageArena."""
+    if not (1 <= width <= MAX_RENDER_DIM and 1 <= height <= MAX_RENDER_DIM):
+        raise ValueError(f"Render dimensions must be between 1 and {MAX_RENDER_DIM}")
     audit = audit_pdf_bytes(pdf_bytes)
     if not audit.safe:
         raise PermissionError(f"XENO-PDF-SHIELD blocked active PDF content: {audit.blocked_names}")
     if not audit.type4_streams:
         raise ValueError("PDF contains no /FunctionType 4 shading stream")
 
-    ps_code = audit.type4_streams[0]
+    tokens = _tokenize_type4(audit.type4_streams[0], max_ops=max_ops)
     x0, x1, y0, y1 = audit.domains[0]
     rgb = bytearray(width * height * 3)
     idx = 0
@@ -226,7 +329,7 @@ def render_type4_ppm_and_cache(
         yv = y0 + (y1 - y0) * (iy / max(1, height - 1))
         for ix in range(width):
             xv = x0 + (x1 - x0) * (ix / max(1, width - 1))
-            r, g, b = eval_type4_sandboxed(ps_code, xv, yv, max_stack=100, max_ops=max_ops)
+            r, g, b = _eval_type4_tokens(tokens, xv, yv, max_stack=100)
             rgb[idx] = int(round(r * 255.0))
             rgb[idx + 1] = int(round(g * 255.0))
             rgb[idx + 2] = int(round(b * 255.0))

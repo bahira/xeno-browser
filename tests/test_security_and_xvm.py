@@ -12,7 +12,6 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import xl_html_shield
-import xvm_arena
 from xvm_arena import XVMPageArena, xl_layout_and_cull
 from xvm_mmap_vault import XVMMmapVault
 

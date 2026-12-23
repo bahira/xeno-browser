@@ -8,6 +8,7 @@ if ROOT not in sys.path:
 import pytest
 from prefs_store import PrefsStore
 from xeno_browser import BROWSER_HTML
+from xeno_updater import CURRENT_VERSION
 from xeno_v5_utils import DownloadManager, decrypt_sync_bundle, encrypt_sync_bundle, extract_pdf_text
 
 
@@ -16,7 +17,8 @@ def test_download_manager_saves_with_sha256(tmp_path):
     item = dm.save_bytes("https://example.com/paper.pdf", b"%PDF-1.4 sample payload")
     assert item["status"] == "completed"
     assert os.path.isfile(item["path"])
-    assert len(item["sha256"]) == 16
+    assert len(item["sha256"]) == 64
+    assert item["sha256"] == item["sha256_full"]
     assert len(dm.list_items()) == 1
 
 
@@ -55,5 +57,5 @@ def test_pdf_text_extractor_and_offline_pinning(tmp_path):
 
 
 def test_v50_ui_contains_split_view_downloads_pins_and_sync():
-    for tok in ("splitPane", "splitBtn", "pinBtn", "dlBtn", "modeSync", "XSYNC1", "XENO-BROWSER v6.0"):
+    for tok in ("splitPane", "splitBtn", "pinBtn", "dlBtn", "modeSync", "XSYNC1", f"XENO-BROWSER {CURRENT_VERSION}"):
         assert tok in BROWSER_HTML

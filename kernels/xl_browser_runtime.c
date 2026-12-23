@@ -1,20 +1,23 @@
 /* xl_browser_runtime.c — C99 compiled runtime matching kernels/layout_cull.xl
- * and kernels/xvm_evict.xl bit-for-bit.
+ * and kernels/xvm_evict.xl.
+ *
+ * Precision note:
+ *   Uses IEEE 754 float (float32) to match the .xl kernel ABI and keep cache
+ *   footprint compact; callers requiring sub-pixel accuracy beyond ~16M px or
+ *   high-precision tick timestamps should use float64 in the host layer.
  *
  * Build:
- *   Linux/macOS: cc -O3 -shared -fPIC kernels/xl_browser_runtime.c -o kernels/libxl_browser.so
- *   Windows:     gcc -O3 -shared kernels/xl_browser_runtime.c -o kernels/xl_browser.dll
+ *   Linux:   cc  -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xl_browser_runtime.c -o kernels/libxl_browser.so
+ *   macOS:   cc  -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xl_browser_runtime.c -o kernels/libxl_browser.dylib
+ *   Windows: gcc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared kernels/xl_browser_runtime.c -o kernels/xl_browser.dll
  */
+#include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 
-#ifdef _WIN32
-#define XL_API __declspec(dllexport)
-#else
-#define XL_API __attribute__((visibility("default")))
-#endif
+#include "xeno_kernels.h"
 
-XL_API size_t xl_layout_and_cull(
+XENO_KERNEL_API size_t xl_layout_and_cull(
     const float *heights,
     const float *margins,
     float *y_top,
@@ -24,17 +27,21 @@ XL_API size_t xl_layout_and_cull(
     float scroll_y,
     float view_h
 ) {
-    float cursor = 0.0f;
+    if (n_blocks == 0u || !heights || !margins || !y_top || !y_bot || !visible) {
+        return 0u;
+    }
+    const int viewport_valid = (view_h >= 0.0f) && (scroll_y == scroll_y);
     const float v_top = scroll_y;
     const float v_bot = scroll_y + view_h;
-    size_t n_vis = 0;
-    for (size_t i = 0; i < n_blocks; i++) {
+    float cursor = 0.0f;
+    size_t n_vis = 0u;
+    for (size_t i = 0u; i < n_blocks; i++) {
         float top = cursor;
         float bot = top + heights[i];
         y_top[i] = top;
         y_bot[i] = bot;
         cursor = bot + margins[i];
-        if (bot >= v_top && top <= v_bot) {
+        if (viewport_valid && bot >= v_top && top <= v_bot) {
             visible[i] = 1u;
             n_vis++;
         } else {
@@ -44,18 +51,26 @@ XL_API size_t xl_layout_and_cull(
     return n_vis;
 }
 
-XL_API size_t xl_xvm_pick_victim(
+XENO_KERNEL_API size_t xl_xvm_pick_victim(
     const float *last_tick,
     const float *hits,
     const float *raw_kb,
     size_t n_slots,
     float now_tick
 ) {
-    size_t best_idx = 0;
-    float best_score = -1.0f;
-    for (size_t i = 0; i < n_slots; i++) {
+    if (n_slots == 0u || !last_tick || !hits || !raw_kb || !(now_tick == now_tick)) {
+        return 0u;
+    }
+    size_t best_idx = 0u;
+    float best_score = -INFINITY;
+    for (size_t i = 0u; i < n_slots; i++) {
         float age = (now_tick - last_tick[i]) + 1.0f;
-        float score = (age * raw_kb[i]) / (hits[i] + 1.0f);
+        float h = (hits[i] >= 0.0f) ? hits[i] : 0.0f;
+        float kb = raw_kb[i];
+        if (!(age == age) || !(kb == kb)) {
+            continue;
+        }
+        float score = (age * kb) / (h + 1.0f);
         if (score > best_score) {
             best_score = score;
             best_idx = i;

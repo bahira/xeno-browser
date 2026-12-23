@@ -1,0 +1,67 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xeno-browser"
+version = "6.7.0"
+description = "XENO-Browser — lightweight C99 XL + XVM mmap + XENO-MEDIA + WebView2 desktop browser"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+dependencies = []
+
+[project.optional-dependencies]
+desktop = [
+    "pywebview>=6.2.1",
+    "pillow>=12.0.0",
+    "pythonnet>=3.1.0; sys_platform == 'win32'",
+]
+dev = [
+    "pytest>=9.0",
+    "pyinstaller>=6.17",
+    "ruff>=0.15",
+    "mypy>=2.0",
+]
+
+[tool.setuptools]
+py-modules = [
+    "prefs_store",
+    "session_recorder",
+    "xeno_adblock",
+    "xeno_browser",
+    "xeno_daily_driver",
+    "xeno_gsub_shield",
+    "xeno_icons",
+    "xeno_media",
+    "xeno_modules",
+    "xeno_native_host",
+    "xeno_network_profile",
+    "xeno_pdf_shield",
+    "xeno_updater",
+    "xeno_v5_utils",
+    "xl_html_shield",
+    "xvm_arena",
+    "xvm_mmap_vault",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+filterwarnings = [
+    'ignore:The configuration option "asyncio_default_fixture_loop_scope" is unset\.:pytest.PytestDeprecationWarning',
+]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W"]
+ignore = ["E402", "E501"]
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true
+check_untyped_defs = true
+warn_unused_ignores = true

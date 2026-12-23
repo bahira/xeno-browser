@@ -6,7 +6,8 @@
         "-std=c99",
         "-Wall",
         "-Wextra",
-        "-Werror"
+        "-Werror",
+        "-Wmissing-prototypes"
       ]
     },
     {
@@ -15,7 +16,8 @@
         "-std=c99",
         "-Wall",
         "-Wextra",
-        "-Werror"
+        "-Werror",
+        "-Wmissing-prototypes"
       ]
     },
     {
@@ -24,7 +26,8 @@
         "-std=c99",
         "-Wall",
         "-Wextra",
-        "-Werror"
+        "-Werror",
+        "-Wmissing-prototypes"
       ]
     }
   ]

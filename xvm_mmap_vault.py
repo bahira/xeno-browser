@@ -13,7 +13,7 @@ Inspired by XENO-2765 XPv4 out-of-core mmap architecture:
 from __future__ import annotations
 
 import hashlib
-import json
+import logging
 import math
 import mmap
 import os
@@ -21,7 +21,9 @@ import re
 import struct
 import threading
 import zlib
-from typing import Any, Dict, List, Optional, Tuple
+from typing import IO, Any, Dict, List, Optional, Tuple
+
+logger = logging.getLogger(__name__)
 
 RECORD_MAGIC = b"XVM1"
 HEADER_STRUCT = struct.Struct("<4sIII32s")  # magic(4), url_len(4), blob_len(4), raw_bytes(4), sha256(32) = 48 bytes
@@ -72,7 +74,7 @@ class XVMMmapVault:
         self._index: Dict[str, Tuple[int, int, int, bytes]] = {}
         # Tier-2 in-RAM semantic headers: url -> (title, vec64)
         self._sem_index: Dict[str, Tuple[str, Tuple[float, ...]]] = {}
-        self._file = None
+        self._file: Optional[IO[bytes]] = None
         self._mm: Optional[mmap.mmap] = None
         self._mapped_size = 0
         self._mmap_hits = 0
@@ -117,11 +119,13 @@ class XVMMmapVault:
             while pos + hdr_sz <= end:
                 magic, url_len, blob_len, raw_bytes, sha_b = HEADER_STRUCT.unpack_from(self._mm, pos)
                 if magic != RECORD_MAGIC:
+                    logger.warning("Corrupt XVM vault record magic at offset %d in %s", pos, self.vault_path)
                     break
                 url_start = pos + hdr_sz
                 blob_start = url_start + url_len
                 next_pos = blob_start + blob_len
                 if next_pos > end:
+                    logger.warning("Truncated XVM vault record at offset %d in %s", pos, self.vault_path)
                     break
                 url = self._mm[url_start:blob_start].decode("utf-8", errors="replace")
                 self._index[url] = (blob_start, blob_len, raw_bytes, sha_b)
@@ -129,10 +133,20 @@ class XVMMmapVault:
                     self._sem_index[url] = (url, embed_text_64(url))
                 pos = next_pos
 
-    def index_semantic(self, url: str, title: str, text_preview: str) -> None:
-        vec = embed_text_64(f"{title} {url} {text_preview[:1800]}")
+    def contains(self, url: str) -> bool:
         with self._lock:
-            self._sem_index[url] = (title[:140] or url, vec)
+            return url in self._index
+
+    def index_semantic(
+        self,
+        url: str,
+        title: str,
+        text_preview: str,
+        vec: Optional[Tuple[float, ...]] = None,
+    ) -> None:
+        emb = vec if vec is not None else embed_text_64(f"{title} {url} {text_preview[:1800]}")
+        with self._lock:
+            self._sem_index[url] = (title[:140] or url, emb)
 
     def search(self, query: str, top_k: int = 8) -> List[Dict[str, Any]]:
         q = (query or "").strip()
@@ -167,6 +181,8 @@ class XVMMmapVault:
     def put_raw(self, url: str, compressed_blob: bytes, raw_bytes: int, sha256_hex: str) -> None:
         url_b = url.encode("utf-8")
         sha_b = bytes.fromhex(sha256_hex)
+        if len(sha_b) != 32:
+            raise ValueError(f"Expected 32-byte SHA-256 digest, got {len(sha_b)} bytes")
         hdr = HEADER_STRUCT.pack(RECORD_MAGIC, len(url_b), len(compressed_blob), raw_bytes, sha_b)
         with self._lock:
             # Close read-only mmap on Windows before appending cleanly, then remap lazily
@@ -177,6 +193,7 @@ class XVMMmapVault:
                 fh.write(url_b)
                 fh.write(compressed_blob)
                 fh.flush()
+                os.fsync(fh.fileno())
             blob_start = pos + HEADER_STRUCT.size + len(url_b)
             self._index[url] = (blob_start, len(compressed_blob), raw_bytes, sha_b)
 
@@ -208,12 +225,15 @@ class XVMMmapVault:
                     return None
                 if tail:
                     raw += tail
-            except zlib.error:
+            except zlib.error as exc:
+                logger.warning("Corrupt zlib payload for %s in %s: %s", url, self.vault_path, exc)
                 return None
             if len(raw) != raw_bytes:
+                logger.warning("Size mismatch for %s in %s: got %d expected %d", url, self.vault_path, len(raw), raw_bytes)
                 return None
             actual = hashlib.sha256(raw).digest()
             if actual != sha_b:
+                logger.warning("SHA-256 mismatch for %s in %s", url, self.vault_path)
                 return None
             self._mmap_hits += 1
             self._sha256_verifies += 1

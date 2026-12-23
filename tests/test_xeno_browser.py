@@ -118,7 +118,7 @@ def test_browser_server_prefetch_and_end_to_end_local():
         pf_req = urllib.request.Request(
             f"{base}/api/prefetch",
             data=json.dumps({"url": target_url}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", "X-Xeno-Token": srv.api_token},
             method="POST",
         )
         with urllib.request.urlopen(pf_req) as r:
@@ -133,7 +133,7 @@ def test_browser_server_prefetch_and_end_to_end_local():
         nav_req = urllib.request.Request(
             f"{base}/api/navigate",
             data=json.dumps({"url": target_url}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", "X-Xeno-Token": srv.api_token},
             method="POST",
         )
         with urllib.request.urlopen(nav_req) as r:
@@ -142,9 +142,11 @@ def test_browser_server_prefetch_and_end_to_end_local():
             assert d["fetch_ms"] == 0.0
             assert d["title"] == "Fixture"
     finally:
-        srv.shutdown(); srv.server_close()
+        srv.shutdown()
+        srv.server_close()
         engine.close()
-        fix.shutdown(); fix.server_close()
+        fix.shutdown()
+        fix.server_close()
 
 
 def test_session_classifier_auth_forms_and_no_false_positives():
@@ -179,6 +181,21 @@ def test_table_cell_delimiter_and_jingle_endpoint():
     assert any("Name" in t and "|" in t and "Status" in t for t in texts)
     assert any("XENO" in t and "|" in t and "PASS" in t for t in texts)
 
+    engine = XenoBrowserEngine(xvm_budget_bytes=64 * 1024)
+    srv = BrowserServer(("127.0.0.1", 0), engine)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        with urllib.request.urlopen(f"{base}/assets/xeno_jingle.wav") as r:
+            assert r.status == 200
+            assert r.headers.get("Content-Type") == "audio/wav"
+            data = r.read()
+            assert data[:4] == b"RIFF" and len(data) > 44
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        engine.close()
+
 
 def test_reader_to_audio_podcast_ui_served():
     engine = XenoBrowserEngine(xvm_budget_bytes=64 * 1024)
@@ -195,7 +212,8 @@ def test_reader_to_audio_podcast_ui_served():
             assert 'id="ttsBar"' in html
             assert 'id="ttsProgress"' in html
     finally:
-        srv.shutdown(); srv.server_close()
+        srv.shutdown()
+        srv.server_close()
         engine.close()
 
 

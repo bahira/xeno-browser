@@ -13,6 +13,8 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import json
+import logging
+import math
 import os
 import sys
 import threading
@@ -21,9 +23,14 @@ import zlib
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
+logger = logging.getLogger(__name__)
+
 
 def _resource_root() -> str:
     return getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+
+
+_WIN_SAFE_DLL_MODE = 0x00001100  # LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
 
 
 def _load_xl_lib() -> Optional[ctypes.CDLL]:
@@ -32,7 +39,7 @@ def _load_xl_lib() -> Optional[ctypes.CDLL]:
         p = os.path.join(kdir, name)
         if os.path.isfile(p):
             try:
-                lib = ctypes.CDLL(p)
+                lib = ctypes.CDLL(p, winmode=_WIN_SAFE_DLL_MODE) if sys.platform == "win32" else ctypes.CDLL(p)
                 lib.xl_layout_and_cull.argtypes = [
                     ctypes.POINTER(ctypes.c_float),
                     ctypes.POINTER(ctypes.c_float),
@@ -94,18 +101,22 @@ def xl_layout_and_cull(
 
     cursor = 0.0
     v_top = float(scroll_y)
-    v_bot = float(scroll_y + view_h)
+    v_h = float(view_h)
+    valid_vp = math.isfinite(v_top) and math.isfinite(v_h) and v_h >= 0.0
+    v_bot = v_top + v_h if valid_vp else float("nan")
     y_top: List[float] = []
     y_bot: List[float] = []
     vis: List[int] = []
     n_vis = 0
     for i in range(n):
+        hi = float(heights[i])
+        mi = float(margins[i])
         top = cursor
-        bot = top + float(heights[i])
+        bot = top + hi
         y_top.append(top)
         y_bot.append(bot)
-        cursor = bot + float(margins[i])
-        if bot >= v_top and top <= v_bot:
+        cursor = bot + mi
+        if valid_vp and math.isfinite(top) and math.isfinite(bot) and bot >= v_top and top <= v_bot:
             vis.append(1)
             n_vis += 1
         else:
@@ -126,10 +137,16 @@ def xl_pick_victim(
         return int(XL_LIB.xl_xvm_pick_victim(lt, ht, rk, n, float(now_tick)))
 
     best_idx = 0
-    best_score = -1.0
+    best_score = float("-inf")
+    now_f = float(now_tick)
     for i in range(n):
-        age = (now_tick - last_ticks[i]) + 1.0
-        score = (age * raw_kbs[i]) / (hits[i] + 1.0)
+        lt_i = float(last_ticks[i])
+        ht_i = float(hits[i])
+        rk_i = float(raw_kbs[i])
+        if not (math.isfinite(now_f) and math.isfinite(lt_i) and math.isfinite(ht_i) and math.isfinite(rk_i)):
+            continue
+        age = max(0.0, now_f - lt_i) + 1.0
+        score = (age * max(0.0, rk_i)) / (max(0.0, ht_i) + 1.0)
         if score > best_score:
             best_score = score
             best_idx = i
@@ -161,6 +178,7 @@ class XVMPageArena:
         vault_path: Optional[str] = None,
         max_backing_bytes: Optional[int] = None,
     ) -> None:
+        self.engine_name: str = "xl-c99" if XL_LIB else "xl-py-parity"
         self.budget_bytes = max(4096, int(budget_bytes))
         self.max_backing_bytes = (
             max(1, int(max_backing_bytes)) if max_backing_bytes is not None else None
@@ -237,6 +255,15 @@ class XVMPageArena:
             self._sem_ram.pop(victim, None)
             self._backing_evictions += 1
 
+    def contains(self, url: str) -> bool:
+        """Check whether `url` exists in RAM backing or mmap vault without decompressing or mutating LRU."""
+        with self._lock:
+            if url in self._backing:
+                return True
+            if self._vault is not None:
+                return self._vault.contains(url)
+            return False
+
     def put(self, url: str, page_obj: Dict[str, Any]) -> Dict[str, Any]:
         raw = json.dumps(page_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         digest = hashlib.sha256(raw).hexdigest()
@@ -245,14 +272,13 @@ class XVMPageArena:
         preview = " ".join(str(b.get("text", ""))[:180] for b in (page_obj.get("blocks") or [])[:12])
         from xvm_mmap_vault import embed_text_64
         vec64 = embed_text_64(f"{title} {url} {preview}")
-        if self._vault is not None:
-            try:
-                self._vault.put_raw(url, comp, len(raw), digest)
-                self._vault.index_semantic(url, title, preview)
-            except Exception as exc:
-                import logging
-                logging.getLogger(__name__).debug("XVM vault write failed for %s: %s", url, exc)
         with self._lock:
+            if self._vault is not None:
+                try:
+                    self._vault.put_raw(url, comp, len(raw), digest)
+                    self._vault.index_semantic(url, title, preview, vec=vec64)
+                except Exception as exc:
+                    logger.warning("XVM vault write failed for %s: %s", url, exc)
             self._tick += 1
             entry = XVMPageEntry(
                 url=url,

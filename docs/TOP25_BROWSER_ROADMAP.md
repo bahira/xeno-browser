@@ -1,4 +1,4 @@
-# XENO-Browser — Top 25 Must-Haves Roadmap (`v4.2` → `v5.0`)
+# XENO-Browser — Top 25 Must-Haves Roadmap (`v4.2` → `v5.0`, historical Tiers 1–4; Tier 5 refreshed `2026-12-23`)
 
 > Prioritized engineering checklist for flawless OS integration, dark-mode polish, daily-driver UX, and XL+XVM native performance.
 
@@ -31,8 +31,8 @@
 20. ✅ **XVM `mmap` Persistent Disk Vault + `XPv4` 64-D Semantic `Ctrl+K` Search** (`64 µs` SHA-256 restore, `30 MB` RSS = `69.3×` lighter than Chrome).
 21. ✅ **Thread-Safe Per-Origin HTTP/1.1 Keep-Alive + Gzip Pool** (`5.56×` faster Cold Fetch on GitHub).
 
-## Tier 5 — Next Horizon *(state audited 2026-12-22, see `docs/STATUS_2026-12-22.md`)*
-22. ◐ **Native C99 / Rust Host Shell** — PARTIAL: native Win32/WebView2 host shipped in v6.0 (`native_host/`, unified multi-tab), but the distributed binary is still a PyInstaller wrapper (~17.5 MB, not `< 3 MB`).
-23. ⬜ **Windows Authenticode Code Signing** — CONFIRMED never done (2026-12-22): `codesign_identity=None` in the local spec, no signing step in `.github/workflows/release-binaries.yml`, no cert in repo. Requires a paid certificate; decision pending.
+## Tier 5 — Next Horizon *(refreshed 2026-12-23, see `docs/STATUS_2026-12-22.md`)*
+22. ◐ **Native C99 / Rust Host Shell** — PARTIAL: native Win32/WebView2 host shipped in v6.0 (`xeno_native_host.py`, unified multi-tab), but the distributed binary is still a PyInstaller wrapper (`v6.7.0` CI Windows exe was `14.4 MB`; local Pillow+`pypdf`-bundled `xeno-browser.spec` build on `2026-12-23` is `~33 MB`, not `< 3 MB`).
+23. ◐ **Windows Authenticode Code Signing** — Conditional `signtool` step added in `.github/workflows/release-binaries.yml:195-208` (step-scoped `WINDOWS_CERT_PFX_BASE64` / `WINDOWS_CERT_PASSWORD`), still awaiting a paid certificate secret.
 24. ✅ **True Embedded Multi-Tab WebView2 Child Surfaces** — shipped in v6.0 (unified native multi-tab host, shared cookies, 26/26 PASS).
 25. ✅ **Split-View Dual Pane** — shipped in v6.2 (native Split-View + floating Always-on-Top PiP, 29/29 PASS).
