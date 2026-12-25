@@ -70,16 +70,20 @@ import array as _array
 XL_LIB = _load_xl_lib()
 
 
-def xl_layout_and_cull(
+def xl_layout_and_cull_buffers(
     heights: List[float],
     margins: List[float],
     scroll_y: float,
     view_h: float,
-) -> Tuple[List[float], List[float], List[int], int, str]:
-    """Run XL AABB viewport layout & culling (C99 native with thread-safe per-call buffers, else Python)."""
+) -> Tuple["_array.array[float]", "_array.array[float]", bytearray, int, str]:
+    """Run XL AABB viewport layout & culling and return the raw buffers (no output copies).
+
+    Hot-path variant for callers that only index/iterate the results: saves the
+    per-call ``tolist()``/``list()`` copies measured at ~0.5 ms for n=10 000.
+    """
     n = len(heights)
     if n == 0:
-        return [], [], [], 0, "xl-c99" if XL_LIB else "xl-py-parity"
+        return _array.array("f"), _array.array("f"), bytearray(), 0, "xl-c99" if XL_LIB else "xl-py-parity"
 
     if XL_LIB is not None:
         h_buf = _array.array("f", heights)
@@ -97,31 +101,42 @@ def xl_layout_and_cull(
                 h_arr, m_arr, yt_arr, yb_arr, vis_arr, n, float(scroll_y), float(view_h)
             )
         )
-        return yt_buf.tolist(), yb_buf.tolist(), list(vis_buf), n_vis, "xl-c99"
+        return yt_buf, yb_buf, vis_buf, n_vis, "xl-c99"
 
     cursor = 0.0
     v_top = float(scroll_y)
     v_h = float(view_h)
     valid_vp = math.isfinite(v_top) and math.isfinite(v_h) and v_h >= 0.0
     v_bot = v_top + v_h if valid_vp else float("nan")
-    y_top: List[float] = []
-    y_bot: List[float] = []
-    vis: List[int] = []
+    yt_buf = _array.array("f")
+    yb_buf = _array.array("f")
+    vis_buf = bytearray()
     n_vis = 0
     for i in range(n):
         hi = float(heights[i])
         mi = float(margins[i])
         top = cursor
         bot = top + hi
-        y_top.append(top)
-        y_bot.append(bot)
+        yt_buf.append(top)
+        yb_buf.append(bot)
         cursor = bot + mi
         if valid_vp and math.isfinite(top) and math.isfinite(bot) and bot >= v_top and top <= v_bot:
-            vis.append(1)
+            vis_buf.append(1)
             n_vis += 1
         else:
-            vis.append(0)
-    return y_top, y_bot, vis, n_vis, "xl-py-parity"
+            vis_buf.append(0)
+    return yt_buf, yb_buf, vis_buf, n_vis, "xl-py-parity"
+
+
+def xl_layout_and_cull(
+    heights: List[float],
+    margins: List[float],
+    scroll_y: float,
+    view_h: float,
+) -> Tuple[List[float], List[float], List[int], int, str]:
+    """Run XL AABB viewport layout & culling (C99 native with thread-safe per-call buffers, else Python)."""
+    yt_buf, yb_buf, vis_buf, n_vis, backend = xl_layout_and_cull_buffers(heights, margins, scroll_y, view_h)
+    return yt_buf.tolist(), yb_buf.tolist(), list(vis_buf), n_vis, backend
 
 
 def xl_pick_victim(

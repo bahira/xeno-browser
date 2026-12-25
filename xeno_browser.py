@@ -67,7 +67,7 @@ from xeno_modules import ModuleManager
 from xeno_updater import CURRENT_VERSION, apply_self_update, check_latest_release
 from xeno_v5_utils import DownloadManager, decrypt_sync_bundle, encrypt_sync_bundle, extract_pdf_text
 from xl_html_shield import is_native_available as is_xl_shield_available, strip_html_bloat
-from xvm_arena import XVMPageArena, xl_layout_and_cull
+from xvm_arena import XVMPageArena, xl_layout_and_cull_buffers
 
 DEFAULT_PORT = 8780
 DEFAULT_HOST = "127.0.0.1"
@@ -1109,7 +1109,7 @@ class XenoBrowserEngine:
         heights = [float(b.get("height", 24.0)) for b in blocks]
         margins = [float(b.get("margin", 10.0)) for b in blocks]
         t_xl0 = time.perf_counter()
-        y_top, y_bot, vis, n_vis, xl_backend = xl_layout_and_cull(heights, margins, scroll_y, view_h)
+        y_top, y_bot, vis, n_vis, xl_backend = xl_layout_and_cull_buffers(heights, margins, scroll_y, view_h)
         xl_us = round((time.perf_counter() - t_xl0) * 1e6, 1)
 
         enriched = [

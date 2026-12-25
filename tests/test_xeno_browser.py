@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 from xeno_adblock import classify_media_url, is_blocked_url
 from xeno_browser import BrowserServer, XenoBrowserEngine, normalize_input_url, parse_html_document
-from xvm_arena import XVMPageArena, xl_layout_and_cull
+from xvm_arena import XVMPageArena, xl_layout_and_cull, xl_layout_and_cull_buffers
 
 
 def test_adblock_and_media_classifier():
@@ -68,6 +68,18 @@ def test_xl_aabb_viewport_culling_exact():
         assert vis[i] == expected
     assert n_vis == sum(vis) and n_vis < 10
     assert backend in ("xl-c99", "xl-py-parity")
+
+
+def test_xl_buffers_variant_matches_list_api_without_copies():
+    heights = [26.0 + (i % 5) * 6.0 for i in range(500)]
+    margins = [10.0] * 500
+    yt_l, yb_l, vis_l, n_l, eng_l = xl_layout_and_cull(heights, margins, 1500.0, 860.0)
+    yt_b, yb_b, vis_b, n_b, eng_b = xl_layout_and_cull_buffers(heights, margins, 1500.0, 860.0)
+    assert (eng_b, n_b) == (eng_l, n_l)
+    assert yt_b.tolist() == yt_l and yb_b.tolist() == yb_l and list(vis_b) == vis_l
+    assert isinstance(vis_b, bytearray)  # no list() copy on the hot path
+    # Empty document edge case
+    assert xl_layout_and_cull_buffers([], [], 0.0, 100.0)[3] == 0
 
 
 def test_xvm_arena_strict_budget_and_bit_exact_restore():
