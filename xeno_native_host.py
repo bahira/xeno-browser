@@ -42,6 +42,8 @@ except Exception:
 
 
 AUTO_SLEEP_CHOICES: Tuple[int, ...] = (5, 10, 15, 30, 0)  # 0 = Off
+WORKSPACE_ICONS: Dict[str, str] = {"perso": "ws_perso", "travail": "ws_travail", "dev": "ws_dev"}
+WORKSPACE_SHORT_NAMES: Dict[str, str] = {"perso": " Perso", "travail": " Travail", "dev": " Dev"}
 
 WORKSPACE_DEFS: List[Dict[str, Any]] = [
     {
@@ -155,6 +157,57 @@ def build_offline_error_html(url: str, error_status: str = "") -> str:
         f"<p>Reason: {safe_status}. Check your connection or proxy settings, then retry.</p>{retry}"
         "</body></html>"
     )
+
+
+def should_auto_reload_process_failed(
+    kind: str,
+    reason: str,
+    is_closing: bool,
+    is_disposed: bool,
+    recent_reload_ts: List[float],
+    now_ts: float,
+    *,
+    max_reloads: int = 3,
+    window_s: float = 30.0,
+) -> Tuple[bool, List[float]]:
+    """Decide whether a WebView2 ProcessFailed event should trigger Reload().
+
+    Skips reloads during teardown/disposal, for Terminated exits, and for
+    GpuProcessExited (WebView2 recovers GPU itself). Rate-limits recoveries to
+    at most ``max_reloads`` within ``window_s`` seconds.
+    """
+    kept = [t for t in recent_reload_ts if (now_ts - t) <= window_s]
+    if is_closing or is_disposed:
+        return False, kept
+    kind_l = str(kind or "").lower()
+    reason_l = str(reason or "").lower()
+    if kind_l == "gpuprocessexited" or reason_l == "terminated":
+        return False, kept
+    if len(kept) >= max_reloads:
+        return False, kept
+    kept.append(now_ts)
+    return True, kept
+
+
+def should_show_offline_error_page(
+    ok: bool,
+    url: str,
+    err_status: str,
+    last_err_url: str,
+    *,
+    is_closing: bool = False,
+) -> bool:
+    """Guard NavigateToString(offline error page) against teardown and recursion loops."""
+    if ok or is_closing:
+        return False
+    u_str = str(url or "")
+    if not u_str.startswith(("http://", "https://")):
+        return False
+    if str(err_status or "") == "OperationCanceled":
+        return False
+    if last_err_url and last_err_url == u_str:
+        return False
+    return True
 
 
 CLEAR_FIND_IN_PAGE_JS = (
@@ -653,14 +706,86 @@ def filter_session_tabs(
     return kept, new_active
 
 
-def format_tab_badge(private: bool = False, muted: bool = False) -> str:
-    """Compose sidebar tab indicator badges so private and muted never hide each other."""
+def format_tab_badge(private: bool = False, muted: bool = False, pinned: bool = False) -> str:
+    """Compose tab indicator badges so pinned, private, and muted never hide each other."""
     parts: List[str] = []
+    if pinned:
+        parts.append("📌")
     if private:
         parts.append("🕶")
     if muted:
         parts.append("🔇")
     return (" " + " ".join(parts) + " ") if parts else " "
+
+
+def compute_top_panel_height(
+    top_tabs_visible: bool,
+    bm_visible: bool,
+    *,
+    tab_h: int = 36,
+    nav_h: int = 44,
+    bm_h: int = 38,
+    load_h: int = 2,
+) -> int:
+    """Compute exact height for the stacked top chrome panel."""
+    return (int(tab_h) if top_tabs_visible else 0) + int(nav_h) + (int(bm_h) if bm_visible else 0) + int(load_h)
+
+
+def compute_top_tab_widths(
+    available_width: int,
+    tabs: List[Dict[str, Any]],
+    *,
+    min_w: int = 92,
+    max_w: int = 216,
+    pin_w: int = 58,
+    gap: int = 3,
+) -> Dict[str, Any]:
+    """Compute horizontal tab button widths (pinned stay compact; normal shrink cleanly)."""
+    if not tabs:
+        return {"widths": [], "total_width": 0, "overflow": False}
+    avail = max(0, int(available_width))
+    n_tabs = len(tabs)
+    gaps_total = max(0, n_tabs - 1) * int(gap)
+    pinned_flags = [bool(t.get("pinned")) for t in tabs]
+    n_pinned = sum(1 for p in pinned_flags if p)
+    n_normal = n_tabs - n_pinned
+    rem = avail - n_pinned * int(pin_w) - gaps_total
+    if n_normal > 0:
+        raw_w = rem // n_normal
+        norm_w = max(int(min_w), min(int(max_w), raw_w))
+    else:
+        norm_w = 0
+    widths = [int(pin_w) if is_p else norm_w for is_p in pinned_flags]
+    total_w = sum(widths) + gaps_total
+    return {"widths": widths, "total_width": total_w, "overflow": total_w > avail}
+
+
+def toggle_pin_and_reorder(tabs: List[Dict[str, Any]], idx: int, active_idx: int) -> int:
+    """Toggle pinned state of ``tabs[idx]``, stably move pinned tabs to front, remap active_idx."""
+    if not (0 <= idx < len(tabs)):
+        return max(0, min(len(tabs) - 1, active_idx)) if tabs else 0
+    active_tab = tabs[active_idx] if 0 <= active_idx < len(tabs) else None
+    tabs[idx]["pinned"] = not bool(tabs[idx].get("pinned"))
+    pinned_list = [t for t in tabs if t.get("pinned")]
+    normal_list = [t for t in tabs if not t.get("pinned")]
+    tabs[:] = pinned_list + normal_list
+    if active_tab is None:
+        return 0
+    return next((k for k, t in enumerate(tabs) if t is active_tab), 0)
+
+
+def indices_to_close_right(tabs: List[Dict[str, Any]], idx: int) -> List[int]:
+    """Return descending tab indices strictly to the right of ``idx``, skipping pinned tabs."""
+    if not (0 <= idx < len(tabs)):
+        return []
+    return [i for i in range(len(tabs) - 1, idx, -1) if not tabs[i].get("pinned")]
+
+
+def indices_to_close_others(tabs: List[Dict[str, Any]], idx: int) -> List[int]:
+    """Return descending tab indices other than ``idx``, skipping pinned tabs."""
+    if not (0 <= idx < len(tabs)):
+        return []
+    return [i for i in range(len(tabs) - 1, -1, -1) if i != idx and not tabs[i].get("pinned")]
 
 
 _DIGIT_KEY_MAP: Dict[str, str] = {f"D{i}": f"tab_{i}" for i in range(1, 10)}
@@ -706,6 +831,8 @@ def match_shortcut(ctrl: bool, shift: bool, alt: bool, key_name: str) -> Optiona
             return "prev_tab"
         if k == "Delete":
             return "clear_data"
+        if k == "U":
+            return "toggle_top_tabs"
         if k in ("Oemplus", "Add"):
             return "zoom_in"
         return None
@@ -770,6 +897,7 @@ def load_host_prefs(base_profile_dir: str) -> Dict[str, Any]:
     defaults = {
         "auto_sleep_minutes": 10,
         "sidebar_visible": True,
+        "top_tabs_visible": True,
         "active_workspace": "perso",
         "zoom_by_site": {},
         "window_bounds": {},
@@ -786,6 +914,8 @@ def load_host_prefs(base_profile_dir: str) -> Dict[str, Any]:
             out["auto_sleep_minutes"] = data["auto_sleep_minutes"]
         if isinstance(data.get("sidebar_visible"), bool):
             out["sidebar_visible"] = data["sidebar_visible"]
+        if isinstance(data.get("top_tabs_visible"), bool):
+            out["top_tabs_visible"] = data["top_tabs_visible"]
         if isinstance(data.get("active_workspace"), str):
             out["active_workspace"] = sanitize_workspace_id(data["active_workspace"])
         if isinstance(data.get("zoom_by_site"), dict):
@@ -977,6 +1107,7 @@ PALETTE_COMMANDS: List[Dict[str, str]] = [
     {"kind": "cmd", "id": "sleep_tab", "label": "💤 Sleep Active Tab to XVM mmap", "keywords": "sleep hibernate ram xvm"},
     {"kind": "cmd", "id": "toggle_shield", "label": "🛡 Toggle Live WebView2 Network Adblock Shield", "keywords": "adblock shield tracker ads"},
     {"kind": "cmd", "id": "toggle_sidebar", "label": "☰ Toggle Arc Vertical Sidebar (Ctrl+B)", "keywords": "sidebar arc panel"},
+    {"kind": "cmd", "id": "toggle_top_tabs", "label": "🗂 Toggle Top Tab Bar (Ctrl+Shift+U)", "keywords": "top tabs horizontal chrome strip bar"},
     {"kind": "cmd", "id": "extract_dom", "label": "⚡ Extract Live Logged-In DOM to XL+XVM Reader", "keywords": "extract reader dom xl xvm"},
     {"kind": "cmd", "id": "ws_perso", "label": "🏠 Switch Workspace → Perso", "keywords": "workspace perso profile"},
     {"kind": "cmd", "id": "ws_travail", "label": "💼 Switch Workspace → Travail", "keywords": "workspace travail work profile"},
@@ -1212,6 +1343,7 @@ def _run_unified_win32_host_sta(
             Timer,
             ToolStripMenuItem,
             ToolStripSeparator,
+            ToolTip,
         )
         from Microsoft.Web.WebView2.Core import (
             CoreWebView2ContextMenuItemKind,
@@ -1467,11 +1599,49 @@ def _run_unified_win32_host_sta(
             b.TextAlign = align
         return b
 
-    # --- Top Bar (Nav + Bookmarks + 2px Progress) ---
+    # --- Top Bar (Top Tabs + Nav + Bookmarks + 2px Progress) ---
+    top_tabs_visible = [bool(host_prefs.get("top_tabs_visible", True))]
+    bm_visible = [True]
+    top_tab_scroll = [0]
+
+    tab_tooltip = ToolTip()
+    tab_tooltip.AutoPopDelay = 5000
+    tab_tooltip.InitialDelay = 400
+    tab_tooltip.ReshowDelay = 150
+    tab_tooltip.ShowAlways = True
+
     top_panel = Panel()
     top_panel.Dock = DockStyle.Top
-    top_panel.Height = px(84)
+    top_panel.Height = px(compute_top_panel_height(top_tabs_visible[0], bm_visible[0]))
     top_panel.BackColor = c_bar
+
+    top_tab_bar = Panel()
+    top_tab_bar.Dock = DockStyle.Top
+    top_tab_bar.Height = px(36)
+    top_tab_bar.BackColor = c_bg
+    top_tab_bar.Padding = Padding(px(6), px(4), px(6), px(0))
+    top_tab_bar.Visible = top_tabs_visible[0]
+
+    btn_top_ws = make_btn(
+        WORKSPACE_SHORT_NAMES.get("perso", " Perso"),
+        96,
+        fg=c_brass,
+        bg=c_side,
+        height=28,
+        font=f_small,
+        icon=_vec_bmp(WORKSPACE_ICONS.get("perso", "ws_perso"), COLOR_BRASS, 14),
+    )
+    top_tabs_host = Panel()
+    top_tabs_host.BackColor = c_bg
+    top_tabs_host.Height = px(30)
+    btn_top_scroll_l = make_btn("‹", 24, fg=c_muted, bg=c_side, height=28, font=f_small)
+    btn_top_scroll_l.Visible = False
+    btn_top_scroll_r = make_btn("›", 24, fg=c_muted, bg=c_side, height=28, font=f_small)
+    btn_top_scroll_r.Visible = False
+    btn_top_new_tab = make_btn("", 30, fg=c_brass, bg=c_side, height=28, icon=_vec_bmp("plus", COLOR_BRASS, 13))
+
+    for _tc in (btn_top_ws, top_tabs_host, btn_top_scroll_l, btn_top_scroll_r, btn_top_new_tab):
+        top_tab_bar.Controls.Add(_tc)
 
     nav_bar = Panel()
     nav_bar.Dock = DockStyle.Top
@@ -1538,6 +1708,8 @@ def _run_unified_win32_host_sta(
     top_panel.Controls.Add(load_bar)
     top_panel.Controls.Add(bm_strip)
     top_panel.Controls.Add(nav_bar)
+    # LAST added DockStyle.Top sits at the very top of top_panel (Chrome-style tab strip above nav_bar).
+    top_panel.Controls.Add(top_tab_bar)
 
     # --- Collapsible Arc-Style Vertical Sidebar ---
     sidebar_panel = Panel()
@@ -1735,9 +1907,10 @@ def _run_unified_win32_host_sta(
         current_ws[0] = "perso"
 
     is_fullscreen = [False]
+    host_closing = [False]
+    ws_icon_cache: Dict[str, Any] = {}
     manual_fs = [False]
     element_fs = [False]
-    bm_visible = [True]
     split_open = [False]
     shield_enabled = [True]
     shield_blocked = [0]
@@ -1895,6 +2068,10 @@ def _run_unified_win32_host_sta(
             pass
         if not split_container.Panel2Collapsed:
             split_url_box.Width = max(px(140), split_container.Panel2.Width - px(104))
+        try:
+            _layout_top_tabs()
+        except Exception:
+            pass
 
     zoom_map: Dict[str, float] = host_prefs.setdefault("zoom_by_site", {})
 
@@ -2285,12 +2462,262 @@ def _run_unified_win32_host_sta(
                 ws_id=ws_id,
             )
 
+    def _sync_top_panel_height() -> None:
+        top_panel.Height = compute_top_panel_height(
+            top_tabs_visible[0],
+            bm_visible[0],
+            tab_h=px(36),
+            nav_h=px(44),
+            bm_h=px(38),
+            load_h=max(2, px(2)),
+        )
+
+    def _layout_top_tabs() -> None:
+        if not top_tab_bar.Visible:
+            return
+        tlist = _cur_tabs()
+        pad = top_tab_bar.Padding
+        total_bar_w = int(top_tab_bar.ClientSize.Width)
+        ws_w = int(btn_top_ws.Width)
+        new_w = int(btn_top_new_tab.Width)
+        scr_w = int(btn_top_scroll_l.Width)
+        gap_px = px(3)
+
+        btn_top_ws.Location = Point(pad.Left, pad.Top)
+        tabs_x = pad.Left + ws_w + px(6)
+        avail_no_scroll = max(px(80), total_bar_w - pad.Right - tabs_x - px(4) - new_w)
+        plan = compute_top_tab_widths(
+            avail_no_scroll,
+            tlist,
+            min_w=px(92),
+            max_w=px(216),
+            pin_w=px(58),
+            gap=gap_px,
+        )
+        overflow = bool(plan["overflow"])
+        if overflow:
+            avail_w = max(px(80), total_bar_w - pad.Right - tabs_x - 2 * (scr_w + px(2)) - px(4) - new_w)
+            plan = compute_top_tab_widths(
+                avail_w,
+                tlist,
+                min_w=px(92),
+                max_w=px(216),
+                pin_w=px(58),
+                gap=gap_px,
+            )
+        else:
+            avail_w = avail_no_scroll
+
+        widths: List[int] = list(plan["widths"])
+        total_tabs_w = int(plan["total_width"])
+        max_scroll = max(0, total_tabs_w - avail_w)
+        top_tab_scroll[0] = max(0, min(max_scroll, top_tab_scroll[0]))
+
+        # Keep active tab scrolled into view when overflowing.
+        aidx = _cur_idx()
+        if overflow and 0 <= aidx < len(widths):
+            tab_start = sum(widths[:aidx]) + aidx * gap_px
+            tab_end = tab_start + widths[aidx]
+            if tab_start < top_tab_scroll[0]:
+                top_tab_scroll[0] = tab_start
+            elif tab_end > top_tab_scroll[0] + avail_w:
+                top_tab_scroll[0] = max(0, min(max_scroll, tab_end - avail_w))
+
+        host_w = avail_w if overflow else total_tabs_w
+        top_tabs_host.Location = Point(tabs_x, pad.Top)
+        top_tabs_host.Size = Size(max(0, host_w), px(30))
+
+        x_cur = -top_tab_scroll[0]
+        top_btns = [top_tabs_host.Controls[k] for k in range(top_tabs_host.Controls.Count)]
+        for tb_top, w_t in zip(top_btns, widths):
+            tb_top.Location = Point(x_cur, 0)
+            tb_top.Size = Size(w_t, px(28))
+            x_cur += w_t + gap_px
+
+        btn_top_scroll_l.Visible = overflow
+        btn_top_scroll_r.Visible = overflow
+        if overflow:
+            btn_top_scroll_l.Location = Point(tabs_x + host_w + px(2), pad.Top)
+            btn_top_scroll_r.Location = Point(tabs_x + host_w + px(2) + scr_w + px(2), pad.Top)
+            new_x = tabs_x + host_w + 2 * (scr_w + px(2)) + px(4)
+        else:
+            new_x = tabs_x + host_w + px(4)
+        new_x = min(new_x, max(tabs_x, total_bar_w - pad.Right - new_w))
+        btn_top_new_tab.Location = Point(new_x, pad.Top)
+
+    def _wire_tab_button(
+        tb: Any,
+        idx: int,
+        t: Dict[str, Any],
+        ws_id: str,
+        *,
+        is_pinned: bool,
+        close_zone_px: int,
+    ) -> None:
+        tab_tooltip.SetToolTip(tb, f"{t.get('title') or 'Tab'}\n{t.get('url') or ''}"[:240])
+
+        def _on_click(sender: Any, _ev: Any, i: int = idx, pin_flag: bool = is_pinned) -> None:
+            if not pin_flag and len(_cur_tabs()) > 1 and sender.PointToClient(Form.MousePosition).X > sender.Width - close_zone_px:
+                close_tab(i)
+            else:
+                switch_tab(i)
+
+        tb.Click += _on_click
+
+        drag_state: Dict[str, Any] = {"pt": None}
+
+        def _on_mouse_down(sender: Any, ev: Any, i: int = idx, pin_flag: bool = is_pinned) -> None:
+            if ev.Button == MouseButtons.Middle:
+                if not pin_flag:
+                    close_tab(i)
+            elif ev.Button == MouseButtons.Left:
+                # Ignore drag initiation inside the × close button region on unpinned tabs.
+                if not pin_flag and len(_cur_tabs()) > 1 and ev.X > sender.Width - close_zone_px:
+                    drag_state["pt"] = None
+                    return
+                drag_state["pt"] = ev.Location
+
+        def _on_mouse_move(sender: Any, ev: Any, i: int = idx, wid_d: str = ws_id) -> None:
+            pt = drag_state["pt"]
+            if pt is None or ev.Button != MouseButtons.Left:
+                return
+            if abs(ev.X - pt.X) > 6 or abs(ev.Y - pt.Y) > 6:
+                drag_state["pt"] = None
+                try:
+                    sender.DoDragDrop(f"xeno-tab:{wid_d}:{i}", DragDropEffects.Move)
+                except Exception:
+                    pass
+
+        def _on_drag_enter(_sender: Any, ev: Any) -> None:
+            try:
+                raw_d = str(ev.Data.GetData("System.String") or "")
+            except Exception:
+                raw_d = ""
+            ev.Effect = DragDropEffects.Move if raw_d.startswith(f"xeno-tab:{current_ws[0]}:") else getattr(DragDropEffects, "None")
+
+        def _on_drag_drop(_sender: Any, ev: Any, dst: int = idx) -> None:
+            try:
+                raw_d = str(ev.Data.GetData("System.String") or "")
+            except Exception:
+                return
+            prefix = f"xeno-tab:{current_ws[0]}:"
+            if not raw_d.startswith(prefix):
+                return
+            try:
+                src = int(raw_d[len(prefix):])
+            except ValueError:
+                return
+            tl = _cur_tabs()
+            if src == dst or not (0 <= src < len(tl) and 0 <= dst < len(tl)):
+                return
+            active_tab = tl[_cur_idx()]
+            moved = tl.pop(src)
+            tl.insert(dst, moved)
+            new_idx = next((k for k, x in enumerate(tl) if x is active_tab), 0)
+            _set_cur_idx(new_idx)
+            _ui_dispatch_async(form, lambda ni=new_idx: switch_tab(ni))
+
+        tb.MouseDown += _on_mouse_down
+        tb.MouseMove += _on_mouse_move
+        tb.MouseUp += lambda _s, _e, ds=drag_state: ds.update({"pt": None})
+        tb.AllowDrop = True
+        tb.DragEnter += _on_drag_enter
+        tb.DragDrop += _on_drag_drop
+
+        def _reload_tab_i(i: int) -> None:
+            tl = _cur_tabs()
+            if 0 <= i < len(tl) and tl[i]["wv"] is not None:
+                tl[i]["wv"].Reload()
+
+        def _dup_tab_i(i: int) -> None:
+            tl = _cur_tabs()
+            if 0 <= i < len(tl):
+                add_tab(tl[i]["url"], switch=True, private=bool(tl[i].get("private")))
+
+        def _pin_tab_i(i: int) -> None:
+            tl = _cur_tabs()
+            if 0 <= i < len(tl):
+                new_active = toggle_pin_and_reorder(tl, i, _cur_idx())
+                _set_cur_idx(new_active)
+                refresh_sidebar_tabs()
+
+        def _pip_tab_i(i: int) -> None:
+            tl = _cur_tabs()
+            if 0 <= i < len(tl):
+                switch_tab(i)
+                open_floating_pip()
+
+        def _split_tab_i(i: int) -> None:
+            tl = _cur_tabs()
+            if 0 <= i < len(tl):
+                priv_t = bool(tl[i].get("private"))
+                split_url_box.Text = tl[i]["url"]
+                if not split_open[0]:
+                    split_open[0] = True
+                    split_container.Panel2Collapsed = False
+                    btn_split.BackColor = c_active
+                    try:
+                        split_container.SplitterDistance = max(px(320), split_container.Width // 2)
+                    except Exception:
+                        pass
+                    _resize_url_box()
+                _ensure_split_webview(tl[i]["url"], private=priv_t)
+
+        def _mute_tab_i(i: int) -> None:
+            tl = _cur_tabs()
+            if not (0 <= i < len(tl)):
+                return
+            tab = tl[i]
+            want = not bool(tab.get("muted"))
+            tab["muted"] = want
+            wv2 = tab.get("wv")
+            try:
+                if wv2 is not None and wv2.CoreWebView2 is not None:
+                    wv2.CoreWebView2.IsMuted = want
+            except Exception:
+                pass
+            refresh_sidebar_tabs()
+
+        def _close_right_i(i: int) -> None:
+            tl = _cur_tabs()
+            for j in indices_to_close_right(tl, i):
+                if len(_cur_tabs()) <= 1:
+                    break
+                close_tab(j)
+
+        def _close_others_i(i: int) -> None:
+            tl = _cur_tabs()
+            for j in indices_to_close_others(tl, i):
+                if len(_cur_tabs()) <= 1:
+                    break
+                close_tab(j)
+
+        tb.ContextMenuStrip = make_dark_menu([
+            ("Recharger l'onglet", (lambda i: lambda: _reload_tab_i(i))(idx)),
+            ("Dupliquer l'onglet", (lambda i: lambda: _dup_tab_i(i))(idx)),
+            ("Ouvrir dans Split-View", (lambda i: lambda: _split_tab_i(i))(idx)),
+            ("Détacher en PiP flottant", (lambda i: lambda: _pip_tab_i(i))(idx)),
+            ("Désépingler" if t.get("pinned") else "Épingler (protéger d'Auto-Sleep)", (lambda i: lambda: _pin_tab_i(i))(idx)),
+            ("Rétablir le son" if t.get("muted") else "Couper le son", (lambda i: lambda: _mute_tab_i(i))(idx)),
+            ("Mettre en veille (XVM mmap)", (lambda i: lambda: sleep_tab(i, current_ws[0]))(idx)),
+            ("Copier l'URL", (lambda u_t: lambda: _copy_text(u_t))(t["url"])),
+            None,
+            ("Fermer les onglets à droite", (lambda i: lambda: _close_right_i(i))(idx)),
+            ("Fermer les autres onglets", (lambda i: lambda: _close_others_i(i))(idx)),
+            ("Fermer l'onglet", (lambda i: lambda: close_tab(i))(idx)),
+        ])
+
     def refresh_sidebar_tabs() -> None:
         ws_id = current_ws[0]
         accent = _ws_accent_color(ws_id)
         ws_def = get_workspace_def(ws_id)
         ws_header.Text = f"{ws_def['id'].upper()}  ·  {len(_cur_tabs())} ONGLETS"
         ws_header.ForeColor = accent
+        btn_top_ws.Text = WORKSPACE_SHORT_NAMES.get(ws_id, f" {ws_def['label']}")
+        btn_top_ws.ForeColor = accent
+        if ws_id not in ws_icon_cache:
+            ws_icon_cache[ws_id] = _vec_bmp(WORKSPACE_ICONS.get(ws_id, "xeno_logo"), ws_def["accent_rgb"], 14)
+        btn_top_ws.Image = ws_icon_cache[ws_id]
 
         for wid, wbtn in ws_buttons.items():
             is_sel = (wid == ws_id)
@@ -2299,21 +2726,32 @@ def _run_unified_win32_host_sta(
 
         for _wl in workspace_tabs.values():
             for _t0 in _wl:
-                _t0.pop("_btn", None)
+                _t0.pop("_btns", None)
         _clear_and_dispose(sidebar_tabs_panel)
+        _clear_and_dispose(top_tabs_host)
         tlist = _cur_tabs()
         aidx = _cur_idx()
+        close_zone_px = px(26)
         for idx, t in enumerate(tlist):
             is_cur = (idx == aidx)
-            badge = format_tab_badge(private=bool(t.get("private")), muted=bool(t.get("muted")))
-            lbl = badge + (t["title"] or t["url"] or "Tab")[:20]
-            if len(tlist) > 1:
+            is_pinned = bool(t.get("pinned"))
+            badge = format_tab_badge(
+                private=bool(t.get("private")),
+                muted=bool(t.get("muted")),
+                pinned=is_pinned,
+            )
+            title_txt = str(t["title"] or t["url"] or "Tab")
+            lbl = badge + title_txt[:20]
+            if len(tlist) > 1 and not is_pinned:
                 lbl += "  ×"
             tab_icon = (
                 _vec_bmp("sleep", COLOR_MUTED, 15)
                 if t.get("sleeping")
                 else _get_cached_fav_bmp(t["url"], t.get("favicon_uri", ""), private=bool(t.get("private")), ws_id=ws_id)
             )
+            btns_for_tab: List[Any] = []
+
+            # 1) Sidebar Arc vertical tab button
             tb = make_btn(
                 lbl,
                 234,
@@ -2327,158 +2765,56 @@ def _run_unified_win32_host_sta(
             if is_cur:
                 tb.FlatAppearance.BorderColor = Color.FromArgb(148, 118, 62)
                 tb.FlatAppearance.MouseOverBackColor = Color.FromArgb(48, 40, 24)
-            t["_btn"] = tb
-
-            def _make_click(i: int):
-                def _on_click(sender: Any, _ev: Any) -> None:
-                    if len(_cur_tabs()) > 1 and sender.PointToClient(Form.MousePosition).X > sender.Width - px(26):
-                        close_tab(i)
-                    else:
-                        switch_tab(i)
-                return _on_click
-
-            tb.Click += _make_click(idx)
-
-            drag_state: Dict[str, Any] = {"pt": None}
-
-            def _on_mouse_down(sender: Any, ev: Any, i: int = idx) -> None:
-                if ev.Button == MouseButtons.Middle:
-                    close_tab(i)
-                elif ev.Button == MouseButtons.Left:
-                    # Ignore drag initiation inside the × close button region.
-                    if len(_cur_tabs()) > 1 and ev.X > sender.Width - px(26):
-                        drag_state["pt"] = None
-                        return
-                    drag_state["pt"] = ev.Location
-
-            def _on_mouse_move(sender: Any, ev: Any, i: int = idx, wid_d: str = ws_id) -> None:
-                pt = drag_state["pt"]
-                if pt is None or ev.Button != MouseButtons.Left:
-                    return
-                if abs(ev.X - pt.X) > 6 or abs(ev.Y - pt.Y) > 6:
-                    drag_state["pt"] = None
-                    try:
-                        sender.DoDragDrop(f"xeno-tab:{wid_d}:{i}", DragDropEffects.Move)
-                    except Exception:
-                        pass
-
-            def _on_drag_enter(_sender: Any, ev: Any) -> None:
-                try:
-                    raw_d = str(ev.Data.GetData("System.String") or "")
-                except Exception:
-                    raw_d = ""
-                ev.Effect = DragDropEffects.Move if raw_d.startswith(f"xeno-tab:{current_ws[0]}:") else getattr(DragDropEffects, "None")
-
-            def _on_drag_drop(_sender: Any, ev: Any, dst: int = idx) -> None:
-                try:
-                    raw_d = str(ev.Data.GetData("System.String") or "")
-                except Exception:
-                    return
-                prefix = f"xeno-tab:{current_ws[0]}:"
-                if not raw_d.startswith(prefix):
-                    return
-                try:
-                    src = int(raw_d[len(prefix):])
-                except ValueError:
-                    return
-                tl = _cur_tabs()
-                if src == dst or not (0 <= src < len(tl) and 0 <= dst < len(tl)):
-                    return
-                active_tab = tl[_cur_idx()]
-                moved = tl.pop(src)
-                tl.insert(dst, moved)
-                new_idx = next((k for k, x in enumerate(tl) if x is active_tab), 0)
-                _set_cur_idx(new_idx)
-                _ui_dispatch_async(form, lambda ni=new_idx: switch_tab(ni))
-
-            tb.MouseDown += _on_mouse_down
-            tb.MouseMove += _on_mouse_move
-            tb.MouseUp += lambda _s, _e, ds=drag_state: ds.update({"pt": None})
-            tb.AllowDrop = True
-            tb.DragEnter += _on_drag_enter
-            tb.DragDrop += _on_drag_drop
-
-            def _reload_tab_i(i: int) -> None:
-                tl = _cur_tabs()
-                if 0 <= i < len(tl) and tl[i]["wv"] is not None:
-                    tl[i]["wv"].Reload()
-
-            def _dup_tab_i(i: int) -> None:
-                tl = _cur_tabs()
-                if 0 <= i < len(tl):
-                    add_tab(tl[i]["url"], switch=True, private=bool(tl[i].get("private")))
-
-            def _pin_tab_i(i: int) -> None:
-                tl = _cur_tabs()
-                if 0 <= i < len(tl):
-                    tl[i]["pinned"] = not bool(tl[i].get("pinned"))
-                    refresh_sidebar_tabs()
-
-            def _split_tab_i(i: int) -> None:
-                tl = _cur_tabs()
-                if 0 <= i < len(tl):
-                    priv_t = bool(tl[i].get("private"))
-                    split_url_box.Text = tl[i]["url"]
-                    if not split_open[0]:
-                        split_open[0] = True
-                        split_container.Panel2Collapsed = False
-                        btn_split.BackColor = c_active
-                        try:
-                            split_container.SplitterDistance = max(px(320), split_container.Width // 2)
-                        except Exception:
-                            pass
-                        _resize_url_box()
-                    _ensure_split_webview(tl[i]["url"], private=priv_t)
-
-            def _mute_tab_i(i: int) -> None:
-                tl = _cur_tabs()
-                if not (0 <= i < len(tl)):
-                    return
-                tab = tl[i]
-                want = not bool(tab.get("muted"))
-                tab["muted"] = want
-                wv2 = tab.get("wv")
-                try:
-                    if wv2 is not None and wv2.CoreWebView2 is not None:
-                        wv2.CoreWebView2.IsMuted = want
-                except Exception:
-                    pass
-                refresh_sidebar_tabs()
-
-            def _close_others_i(i: int) -> None:
-                tl = _cur_tabs()
-                if not (0 <= i < len(tl)):
-                    return
-                keep = tl[i]
-                guard = 0
-                while len(tl) > 1 and guard < 64:
-                    guard += 1
-                    j = next((k for k, t2 in enumerate(tl) if t2 is not keep), None)
-                    if j is None:
-                        break
-                    close_tab(j)
-
-            tb.ContextMenuStrip = make_dark_menu([
-                ("Recharger l'onglet", (lambda i: lambda: _reload_tab_i(i))(idx)),
-                ("Dupliquer l'onglet", (lambda i: lambda: _dup_tab_i(i))(idx)),
-                ("Ouvrir dans Split-View", (lambda i: lambda: _split_tab_i(i))(idx)),
-                ("Désépingler" if t.get("pinned") else "Épingler (protéger d'Auto-Sleep)", (lambda i: lambda: _pin_tab_i(i))(idx)),
-                ("Rétablir le son" if t.get("muted") else "Couper le son", (lambda i: lambda: _mute_tab_i(i))(idx)),
-                ("Mettre en veille (XVM mmap)", (lambda i: lambda: sleep_tab(i, current_ws[0]))(idx)),
-                ("Copier l'URL", (lambda u_t: lambda: _copy_text(u_t))(t["url"])),
-                None,
-                ("Fermer les autres onglets", (lambda i: lambda: _close_others_i(i))(idx)),
-                ("Fermer l'onglet", (lambda i: lambda: close_tab(i))(idx)),
-            ])
+            _wire_tab_button(tb, idx, t, ws_id, is_pinned=is_pinned, close_zone_px=close_zone_px)
             sidebar_tabs_panel.Controls.Add(tb)
+            btns_for_tab.append(tb)
+
+            # 2) Chrome-style top horizontal tab button
+            if is_pinned:
+                top_lbl = "📌"
+                top_align = ContentAlignment.MiddleCenter
+            else:
+                top_lbl = badge + title_txt[:22]
+                if len(tlist) > 1:
+                    top_lbl += "  ×"
+                top_align = ContentAlignment.MiddleLeft
+            tb_top = make_btn(
+                top_lbl,
+                58 if is_pinned else 160,
+                fg=accent if is_cur else c_muted,
+                bg=c_active if is_cur else Color.FromArgb(16, 20, 28),
+                height=28,
+                font=f_ui if is_cur else f_small,
+                align=top_align,
+                icon=tab_icon,
+            )
+            tb_top.Margin = Padding(0, 0, 0, 0)
+            if is_cur:
+                tb_top.FlatAppearance.BorderColor = Color.FromArgb(148, 118, 62)
+                tb_top.FlatAppearance.MouseOverBackColor = Color.FromArgb(48, 40, 24)
+            else:
+                tb_top.FlatAppearance.BorderColor = Color.FromArgb(30, 34, 46)
+            _wire_tab_button(tb_top, idx, t, ws_id, is_pinned=is_pinned, close_zone_px=close_zone_px)
+            top_tabs_host.Controls.Add(tb_top)
+            btns_for_tab.append(tb_top)
+
+            t["_btns"] = btns_for_tab
             if not t.get("sleeping") and not t.get("private"):
+                def _make_fav_applier(blist: List[Any]) -> Any:
+                    def _apply_fav(bmp: Any) -> None:
+                        for b in blist:
+                            if b is not None and not b.IsDisposed:
+                                b.Image = bmp
+                    return _apply_fav
+
                 _fetch_favicon_async(
                     t["url"],
                     favicon_uri=t.get("favicon_uri", ""),
-                    on_loaded=(lambda btn: (lambda bmp: setattr(btn, "Image", bmp) if not btn.IsDisposed else None))(tb),
+                    on_loaded=_make_fav_applier(btns_for_tab),
                     private=bool(t.get("private")),
                     ws_id=ws_id,
                 )
+        _layout_top_tabs()
         _update_autosleep_label()
 
     def _begin_env_creation(ws_id: str) -> None:
@@ -2647,16 +2983,43 @@ def _run_unified_win32_host_sta(
             except Exception:
                 pass
 
+        proc_reload_ts: List[float] = []
+
         def _on_failed(_s: Any, e: Any) -> None:
+            kind_s = ""
+            reason_s = ""
+            exit_s = ""
             try:
+                kind_s = str(getattr(e, "ProcessFailedKind", "") or "")
+                reason_s = str(getattr(e, "Reason", "") or "")
+                exit_s = str(getattr(e, "ExitCode", "") or "")
                 print(
-                    f"[xeno-host] PROCESS FAILED ({ws_id}): kind={e.ProcessFailedKind} reason={e.Reason} exit={e.ExitCode}",
+                    f"[xeno-host] PROCESS FAILED ({ws_id}): kind={kind_s} reason={reason_s} exit={exit_s}",
                     flush=True,
                 )
             except Exception:
                 pass
 
+            nonlocal proc_reload_ts
+            is_disp = False
+            try:
+                is_disp = bool(eff_form.IsDisposed or (wv is not None and wv.IsDisposed))
+            except Exception:
+                is_disp = True
+            should_reload, proc_reload_ts = should_auto_reload_process_failed(
+                kind_s,
+                reason_s,
+                host_closing[0],
+                is_disp,
+                proc_reload_ts,
+                time.time(),
+            )
+            if not should_reload:
+                return
+
             def _recover() -> None:
+                if host_closing[0]:
+                    return
                 try:
                     if wv is not None and not wv.IsDisposed:
                         wv.Reload()
@@ -2905,9 +3268,18 @@ def _run_unified_win32_host_sta(
                                 _apply_site_zoom(wv, u_now, tab)
                                 persist_ok = _ws_persist_allowed(ws_id)
                                 print(f"[xeno-host] NAV {'OK' if ok else 'ERR'} ({ws_id}): {u_now}", flush=True)
-                                if not ok and u_now.startswith(("http://", "https://")):
+                                if ok and u_now.startswith(("http://", "https://")):
+                                    tab["_err_page_for"] = ""
+                                elif not ok:
                                     err_status = str(getattr(e, "WebErrorStatus", "") or "")
-                                    if err_status != "OperationCanceled":
+                                    if should_show_offline_error_page(
+                                        ok,
+                                        u_now,
+                                        err_status,
+                                        str(tab.get("_err_page_for") or ""),
+                                        is_closing=host_closing[0],
+                                    ):
+                                        tab["_err_page_for"] = u_now
                                         try:
                                             core.NavigateToString(build_offline_error_html(u_now, err_status))
                                         except Exception as err_exc:
@@ -3002,9 +3374,9 @@ def _run_unified_win32_host_sta(
                                     def _apply_tab_icon(bmp: Any) -> None:
                                         if current_ws[0] != ws_id:
                                             return
-                                        btn = tab.get("_btn")
-                                        if btn is not None and not btn.IsDisposed:
-                                            btn.Image = bmp
+                                        for btn in (tab.get("_btns") or []):
+                                            if btn is not None and not btn.IsDisposed:
+                                                btn.Image = bmp
 
                                     _fetch_favicon_async(
                                         tab["url"],
@@ -3299,6 +3671,7 @@ def _run_unified_win32_host_sta(
             wake_tab(cur, current_ws[0])
             return
         cur["url"] = u
+        cur["_err_page_for"] = ""
         url_box.Text = u
         _update_lock(u)
         _update_star_btn(u)
@@ -3618,6 +3991,15 @@ def _run_unified_win32_host_sta(
             pass
         _resize_url_box()
 
+    def toggle_top_tabs(_s: Any = None, _e: Any = None) -> None:
+        top_tabs_visible[0] = not top_tabs_visible[0]
+        top_tab_bar.Visible = top_tabs_visible[0]
+        host_prefs["top_tabs_visible"] = bool(top_tabs_visible[0])
+        save_host_prefs(profile_dir, host_prefs)
+        _sync_top_panel_height()
+        _layout_top_tabs()
+        _resize_url_box()
+
     def _set_fullscreen(on: bool) -> None:
         on = bool(on)
         if bool(is_fullscreen[0]) == on:
@@ -3633,7 +4015,9 @@ def _run_unified_win32_host_sta(
             form.WindowState = FormWindowState.Normal
             form.FormBorderStyle = FormBorderStyle.Sizable
             top_panel.Visible = True
+            top_tab_bar.Visible = top_tabs_visible[0]
             sidebar_panel.Visible = bool(host_prefs.get("sidebar_visible", True))
+            _sync_top_panel_height()
             _resize_url_box()
 
     def toggle_fullscreen() -> None:
@@ -3643,7 +4027,7 @@ def _run_unified_win32_host_sta(
     def toggle_bookmarks_bar() -> None:
         bm_visible[0] = not bm_visible[0]
         bm_strip.Visible = bm_visible[0]
-        top_panel.Height = px(84) if bm_visible[0] else px(46)
+        _sync_top_panel_height()
 
     def cycle_autosleep(_s: Any = None, _e: Any = None) -> None:
         host_prefs["auto_sleep_minutes"] = next_auto_sleep_minutes(int(host_prefs.get("auto_sleep_minutes", 10)))
@@ -3774,6 +4158,8 @@ def _run_unified_win32_host_sta(
                     toggle_shield()
                 elif cid == "toggle_sidebar":
                     toggle_sidebar()
+                elif cid == "toggle_top_tabs":
+                    toggle_top_tabs()
                 elif cid == "extract_dom":
                     extract_live_dom_to_xeno()
                 elif cid == "find_page":
@@ -4157,7 +4543,7 @@ def _run_unified_win32_host_sta(
         d.ShowDialog(form)
 
     def open_settings_dialog(_s: Any = None, _e: Any = None) -> None:
-        d = _dialog_form("XENO Settings", 760, 700)
+        d = _dialog_form("XENO Settings", 760, 730)
         panel = Panel()
         panel.Dock = DockStyle.Fill
         panel.AutoScroll = True
@@ -4250,7 +4636,15 @@ def _run_unified_win32_host_sta(
         except Exception:
             chk_snd.Checked = True
         panel.Controls.Add(chk_snd)
-        y += 36
+        y += 28
+
+        chk_top_tabs = CheckBox()
+        chk_top_tabs.Text = "Top tab bar (Ctrl+Shift+U)"
+        chk_top_tabs.SetBounds(px(210), px(y), px(260), px(24))
+        chk_top_tabs.ForeColor = c_text
+        chk_top_tabs.Checked = bool(top_tabs_visible[0])
+        panel.Controls.Add(chk_top_tabs)
+        y += 32
 
         def _clear(kind: str) -> None:
             if daily is None:
@@ -4602,6 +4996,15 @@ def _run_unified_win32_host_sta(
                         MessageBox.Show(str(exc), "XENO Network Privacy", MessageBoxButtons.OK, MessageBoxIcon.Warning)
                         return
             _apply_live_settings()
+            want_top = bool(chk_top_tabs.Checked)
+            if want_top != bool(top_tabs_visible[0]):
+                top_tabs_visible[0] = want_top
+                top_tab_bar.Visible = want_top
+                host_prefs["top_tabs_visible"] = want_top
+                save_host_prefs(profile_dir, host_prefs)
+                _sync_top_panel_height()
+                _layout_top_tabs()
+                _resize_url_box()
             d.Close()
 
         btn_save = make_btn("Save", 90, fg=c_brass, height=30)
@@ -4862,18 +5265,16 @@ def _run_unified_win32_host_sta(
         add_tab(_home_url(), switch=True, private=True)
 
     # Build Workspace Switcher Buttons with crisp vector icons
-    _ws_icon_map = {"perso": "ws_perso", "travail": "ws_travail", "dev": "ws_dev"}
-    _ws_short_name = {"perso": " Perso", "travail": " Travail", "dev": " Dev"}
     for wdef in WORKSPACE_DEFS:
         wid = wdef["id"]
         wb = make_btn(
-            _ws_short_name.get(wid, wid),
+            WORKSPACE_SHORT_NAMES.get(wid, wid),
             76,
             fg=_ws_accent_color(wid),
             bg=c_btn,
             height=32,
             font=f_small,
-            icon=_vec_bmp(_ws_icon_map.get(wid, "xeno_logo"), wdef["accent_rgb"], 14),
+            icon=_vec_bmp(WORKSPACE_ICONS.get(wid, "xeno_logo"), wdef["accent_rgb"], 14),
         )
         wb.Click += (lambda target_ws: (lambda _s, _e: switch_workspace(target_ws)))(wid)
         ws_buttons[wid] = wb
@@ -4882,6 +5283,33 @@ def _run_unified_win32_host_sta(
     # Wire Events
     lock_pic.Click += open_permissions_dialog
     btn_sidebar.Click += toggle_sidebar
+    btn_top_new_tab.Click += lambda _s, _e: add_tab(_home_url(), switch=True)
+    def _scroll_top_tabs_left(_s: Any, _e: Any) -> None:
+        top_tab_scroll[0] = max(0, top_tab_scroll[0] - px(160))
+        _layout_top_tabs()
+
+    def _scroll_top_tabs_right(_s: Any, _e: Any) -> None:
+        top_tab_scroll[0] = top_tab_scroll[0] + px(160)
+        _layout_top_tabs()
+
+    btn_top_scroll_l.Click += _scroll_top_tabs_left
+    btn_top_scroll_r.Click += _scroll_top_tabs_right
+    top_tabs_host.DoubleClick += lambda _s, _e: add_tab(_home_url(), switch=True)
+    top_tab_bar.DoubleClick += lambda _s, _e: add_tab(_home_url(), switch=True)
+    btn_top_ws.Click += lambda _s, _e: make_dark_menu([
+        (f"{w['label']} workspace", (lambda target_ws: lambda: switch_workspace(target_ws))(w["id"]))
+        for w in WORKSPACE_DEFS
+    ]).Show(btn_top_ws, Point(0, btn_top_ws.Height))
+
+    tab_tooltip.SetToolTip(btn_sidebar, "Toggle Sidebar (Ctrl+B)")
+    tab_tooltip.SetToolTip(btn_back, "Back (Alt+Left)")
+    tab_tooltip.SetToolTip(btn_fwd, "Forward (Alt+Right)")
+    tab_tooltip.SetToolTip(btn_reload, "Reload (Ctrl+R / F5)")
+    tab_tooltip.SetToolTip(btn_star, "Bookmark (Ctrl+D)")
+    tab_tooltip.SetToolTip(btn_sleep, "Sleep active tab to XVM mmap")
+    tab_tooltip.SetToolTip(btn_jingle, "Play XENO jingle")
+    tab_tooltip.SetToolTip(btn_top_new_tab, "New tab (Ctrl+T)")
+    tab_tooltip.SetToolTip(btn_top_ws, "Switch workspace")
     btn_new_tab_side.Click += lambda _s, _e: add_tab(_home_url(), switch=True)
     btn_autosleep.Click += cycle_autosleep
     btn_star.Click += bookmark_active_tab
@@ -4964,6 +5392,7 @@ def _run_unified_win32_host_sta(
         if not tl:
             return
         tab = tl[_cur_idx()]
+        tab["_err_page_for"] = ""
         if tab.get("sleeping") or tab.get("wv") is None:
             wake_tab(tab, current_ws[0])
         else:
@@ -5196,6 +5625,8 @@ def _run_unified_win32_host_sta(
             open_command_palette()
         elif action == "toggle_sidebar":
             toggle_sidebar()
+        elif action == "toggle_top_tabs":
+            toggle_top_tabs()
         elif action == "toggle_split":
             toggle_split_view()
         elif action == "new_tab":
@@ -5315,6 +5746,7 @@ def _run_unified_win32_host_sta(
             save_session_tabs(ws_sess, kept_urls, remapped_idx, local_prefix=local_pref, clean_exit=clean_exit)
 
     def _on_closing(_s: Any, _e: Any) -> None:
+        host_closing[0] = True
         try:
             auto_sleep_timer.Stop()
             auto_sleep_timer.Dispose()
@@ -5326,6 +5758,10 @@ def _run_unified_win32_host_sta(
                 _tmr_fixed.Dispose()
             except Exception:
                 pass
+        try:
+            tab_tooltip.Dispose()
+        except Exception:
+            pass
         for tmr in list(layout_timers):
             try:
                 tmr.Stop()

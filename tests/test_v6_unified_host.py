@@ -128,7 +128,7 @@ def test_v62_workspaces_isolation_bookmarks_and_host_prefs(tmp_path):
     # Host prefs persistence (sidebar + auto-sleep + active workspace)
     save_host_prefs(base, {"auto_sleep_minutes": 15, "sidebar_visible": False, "active_workspace": "dev"})
     loaded = load_host_prefs(base)
-    assert loaded == {"auto_sleep_minutes": 15, "sidebar_visible": False, "active_workspace": "dev", "zoom_by_site": {}, "window_bounds": {}}
+    assert loaded == {"auto_sleep_minutes": 15, "sidebar_visible": False, "top_tabs_visible": True, "active_workspace": "dev", "zoom_by_site": {}, "window_bounds": {}}
 
 
 def test_v63_native_webview2_network_adblock_shield():
@@ -828,4 +828,113 @@ def test_round3_find_bar_js_and_shortcut():
     closing_src = ast.get_source_segment(source, closing_fn) or ""
     assert "_refresh_timer" in closing_src and "find_timer" in closing_src
     assert ".Stop()" in closing_src and ".Dispose()" in closing_src
+
+
+def test_round4_top_tabs_layout_pin_reorder_and_close_helpers(tmp_path):
+    from xeno_native_host import (
+        compute_top_panel_height,
+        compute_top_tab_widths,
+        format_tab_badge,
+        indices_to_close_others,
+        indices_to_close_right,
+        load_host_prefs,
+        match_shortcut,
+        save_host_prefs,
+        toggle_pin_and_reorder,
+    )
+
+    # Top panel height combinations
+    assert compute_top_panel_height(True, True) == 120
+    assert compute_top_panel_height(True, False) == 82
+    assert compute_top_panel_height(False, True) == 84
+    assert compute_top_panel_height(False, False) == 46
+
+    # Tab width calculation: normal shrink, pinned stay compact, overflow detected
+    tabs_small = [{"pinned": True}, {"pinned": False}, {"pinned": False}]
+    plan_fit = compute_top_tab_widths(600, tabs_small, min_w=92, max_w=216, pin_w=58, gap=3)
+    assert plan_fit["widths"][0] == 58
+    assert plan_fit["widths"][1] == 216
+    assert plan_fit["overflow"] is False
+
+    tabs_many = [{"pinned": True}] + [{"pinned": False} for _ in range(10)]
+    plan_ovf = compute_top_tab_widths(500, tabs_many, min_w=92, max_w=216, pin_w=58, gap=3)
+    assert plan_ovf["widths"][0] == 58
+    assert all(w == 92 for w in plan_ovf["widths"][1:])
+    assert plan_ovf["overflow"] is True
+
+    # Badge composition includes pinned + private + muted
+    badge = format_tab_badge(private=True, muted=True, pinned=True)
+    assert "📌" in badge and "🕶" in badge and "🔇" in badge
+
+    # Pin & stable reorder remaps active_idx cleanly
+    t0, t1, t2, t3 = ({"id": 0, "pinned": False}, {"id": 1, "pinned": False}, {"id": 2, "pinned": False}, {"id": 3, "pinned": False})
+    tl = [t0, t1, t2, t3]
+    new_act = toggle_pin_and_reorder(tl, idx=2, active_idx=1)
+    assert [x["id"] for x in tl] == [2, 0, 1, 3]
+    assert tl[new_act] is t1
+    # Unpinning moves tab after remaining pinned tabs
+    new_act2 = toggle_pin_and_reorder(tl, idx=0, active_idx=new_act)
+    assert tl[0]["pinned"] is False
+    assert tl[new_act2] is t1
+
+    # Close right & close others skip pinned tabs and return descending order
+    t_mix = [{"pinned": True}, {"pinned": False}, {"pinned": True}, {"pinned": False}, {"pinned": False}]
+    assert indices_to_close_right(t_mix, 1) == [4, 3]
+    assert indices_to_close_others(t_mix, 3) == [4, 1]
+
+    # Ctrl+Shift+U shortcut (and AZERTY AltGr protection)
+    assert match_shortcut(True, True, False, "U") == "toggle_top_tabs"
+    assert match_shortcut(True, True, True, "U") is None
+
+    # host_prefs validates top_tabs_visible bool
+    save_host_prefs(str(tmp_path), {"top_tabs_visible": False})
+    assert load_host_prefs(str(tmp_path))["top_tabs_visible"] is False
+    with open(tmp_path / "host_prefs.json", "w", encoding="utf-8") as fh:
+        fh.write('{"top_tabs_visible": "invalid"}')
+    assert load_host_prefs(str(tmp_path))["top_tabs_visible"] is True
+
+    # Ensure tab_tooltip is disposed in _on_closing
+    host_path = os.path.join(ROOT, "xeno_native_host.py")
+    with open(host_path, "r", encoding="utf-8") as fh:
+        source = fh.read()
+    tree = ast.parse(source, filename=host_path)
+    closing_fn = next(
+        n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_on_closing"
+    )
+    closing_src = ast.get_source_segment(source, closing_fn) or ""
+    assert "tab_tooltip.Dispose()" in closing_src
+    assert "host_closing[0] = True" in closing_src
+
+
+def test_round4_teardown_reload_and_error_page_guards():
+    from xeno_native_host import should_auto_reload_process_failed, should_show_offline_error_page
+
+    # Skips Terminated exits, GpuProcessExited, closing, and disposed states
+    ok, ts = should_auto_reload_process_failed("RenderProcessExited", "Terminated", False, False, [], 100.0)
+    assert ok is False and ts == []
+    ok, ts = should_auto_reload_process_failed("GpuProcessExited", "Crashed", False, False, [], 100.0)
+    assert ok is False and ts == []
+    ok, ts = should_auto_reload_process_failed("RenderProcessExited", "Crashed", True, False, [], 100.0)
+    assert ok is False and ts == []
+    ok, ts = should_auto_reload_process_failed("RenderProcessExited", "Crashed", False, True, [], 100.0)
+    assert ok is False and ts == []
+
+    # Rate-limits crash recoveries to 3 per 30s window
+    ts_hist = []
+    for t_now in (10.0, 15.0, 20.0):
+        ok, ts_hist = should_auto_reload_process_failed("RenderProcessExited", "Crashed", False, False, ts_hist, t_now)
+        assert ok is True
+    ok, ts_hist = should_auto_reload_process_failed("RenderProcessExited", "Crashed", False, False, ts_hist, 25.0)
+    assert ok is False and len(ts_hist) == 3
+    ok, ts_hist = should_auto_reload_process_failed("RenderProcessExited", "Crashed", False, False, ts_hist, 45.0)
+    assert ok is True
+
+    # Offline error page guard prevents teardown and NavigateToString recursion loops
+    assert should_show_offline_error_page(False, "https://example.com/", "HostNameNotResolved", "") is True
+    assert should_show_offline_error_page(True, "https://example.com/", "", "") is False
+    assert should_show_offline_error_page(False, "https://example.com/", "OperationCanceled", "") is False
+    assert should_show_offline_error_page(False, "https://example.com/", "ConnectionReset", "https://example.com/") is False
+    assert should_show_offline_error_page(False, "https://example.com/", "ConnectionReset", "", is_closing=True) is False
+    assert should_show_offline_error_page(False, "about:blank", "Unknown", "") is False
+
 
