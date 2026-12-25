@@ -160,6 +160,8 @@ Tools exposed: `xeno_health`, `xeno_navigate`, `xeno_prefetch`, `xeno_search` (s
 
 Protocol profile: legacy MCP era (`initialize` handshake), accepting `2025-11-25` and `2025-06-18`; modern (2026-07-28) clients fall back automatically. Details and citations: `docs/goal/M2-mcp-protocol.md`. The API surface it wraps is inventoried in `docs/goal/M1-api-surface.md`.
 
+An `opencode.json` project config is included for OpenCode itself (server `xeno-browser`, `protocol: "legacy"`, token read from `XENO_API_TOKEN`): set the token, start the browser with `--port 8780`, and the MCP tools appear in the next OpenCode session.
+
 > Security: keep the API bound to loopback. The token is a capability: anyone who has it can drive the browser. Never expose the port on a network interface without `--allow-remote` and a review of `xeno_network_profile.py`.
 
 ---

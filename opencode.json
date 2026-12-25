@@ -1,0 +1,16 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "xeno-browser": {
+        "type": "local",
+        "command": ["python", "mcp_server.py", "--base-url", "http://127.0.0.1:8780"],
+        "cwd": ".",
+        "protocol": "legacy",
+        "environment": {
+          "XENO_API_TOKEN": "{env:XENO_API_TOKEN}"
+        }
+      }
+    }
+  }
+}
