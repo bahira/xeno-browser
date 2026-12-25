@@ -22,7 +22,7 @@
 #include "xeno_kernels.h"
 
 #define XD_MAX_DEPTH 256u
-#define XD_MAX_NODES 100000u
+#define XD_MAX_NODES 500000u
 
 typedef struct {
     uint8_t *p;

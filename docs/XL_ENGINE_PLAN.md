@@ -30,3 +30,19 @@
 - Le coût réel est dans P1–P3 (CSS + layout + paint), pas dans P0.
 - La fidélité HTML (auto-fermeture, entités, quirks) est un puits : le parseur P0 est volontairement un sous-ensemble documenté.
 - JS embedding (P5) ajoute une dépendance externe : décision à prendre le moment venu.
+
+## Mesures (2026-12-25, Windows 10 x64, Python 3.10, MinGW gcc 15.2)
+
+`benchmarks/bench_xl_dom.py` (baseline Python = `html.parser` qui ne fait que tokenizer, donc moins de travail que le chemin natif : majorant optimiste pour Python) :
+
+| Échantillon | Taille | Nœuds éléments | xl_dom | Python tokenizer | Ratio |
+|---|---:|---:|---:|---:|---:|
+| `index.html` | 27.6 KiB | 216 | 36.7 MB/s | 1.9 MB/s | **19.8×** |
+| `README.md` (texte pur) | 20.9 KiB | 3 | 47.1 MB/s | 121.6 MB/s | 0.4× |
+| HTML synthétique | 1.0 MiB | 64 000 | 12.1 MB/s | 0.5 MB/s | **23.9×** |
+
+Lecture honnête : xl_dom gagne ~20× sur du vrai HTML, mais perd sur du texte pur sans balises (le scan entité par entité + le dump coûtent plus que le tokenizer Python, qui ne fait presque rien). Débit ~12–37 MB/s, loin de la limite mémoire : P0 privilégie la correction bornée, une passe vectorisée est possible plus tard si P6 la demande.
+
+`tools/xl_engine_preview.py` (viewport 1200×1600, `index.html`) : 209 blocs, 61 visibles, dom ~1.4 ms, layout ~0.2 ms, paint ~4.8 ms, XMG2 67.9 ms (22.5 KB), PNG 69.3 ms.
+Le paint scalaire avec blending alpha est le prochain point chaud mesuré de P3.
+

@@ -57,6 +57,19 @@ XENO_KERNEL_API size_t xl_dom_dump(const uint8_t *html, size_t n, uint8_t *out, 
 
 XENO_KERNEL_API size_t xl_dom_node_count(const uint8_t *html, size_t n);
 
+/* kernels/xl_paint.c */
+XENO_KERNEL_API int xl_paint_boxes(
+    uint8_t *fb,
+    uint32_t fb_w,
+    uint32_t fb_h,
+    const float *x,
+    const float *y,
+    const float *w,
+    const float *h,
+    const uint32_t *rgba,
+    size_t n_boxes
+);
+
 /* kernels/xeno_media_codec.c */
 XENO_KERNEL_API size_t xeno_media_image_bound(uint32_t w, uint32_t h, uint32_t bpp);
 
