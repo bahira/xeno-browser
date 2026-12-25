@@ -51,3 +51,38 @@ def test_xaud_bit_exact_roundtrip_on_real_tenor_choir_jingle():
     restored_wav = xeno_media.unpack_xaud_to_wav_bytes(xaud)
     # PCM payload inside restored WAV must be bit-for-bit identical to original WAV PCM
     assert restored_wav[44:] == orig_wav[44:]
+
+
+@pytest.mark.skipif(not xeno_media.is_native_available(), reason="Native xeno_media library not built")
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"",
+        b"A",
+        b"\x00" * 4096,
+        bytes(range(256)) * 8,
+        "XENO-Browser : codec générique UTF-8 — accents é à ü ✓".encode("utf-8") * 50,
+        b'{"id": "mod", "enabled": true, "tags": ["xvm", "tans", "c99"]}\n' * 100,
+    ],
+    ids=["empty", "one-byte", "sole-symbol", "all-byte-values", "utf8-text", "json"],
+)
+def test_xbin_generic_byte_stream_roundtrip(raw):
+    blob = xeno_media.pack_bytes(raw)
+    assert blob[:4] == b"XBIN"
+    assert xeno_media.unpack_bytes(blob) == raw  # bit-exact for ANY format
+
+
+@pytest.mark.skipif(not xeno_media.is_native_available(), reason="Native xeno_media library not built")
+def test_xbin_real_html_page_roundtrip_and_crc_tamper_detection():
+    with open(os.path.join(ROOT, "index.html"), "rb") as fh:
+        raw = fh.read()
+    blob = xeno_media.pack_bytes(raw)
+    assert xeno_media.unpack_bytes(blob) == raw
+
+    tampered = bytearray(blob)
+    tampered[8] ^= 0x01  # flip a stored CRC32 bit -> must fail integrity check
+    with pytest.raises(RuntimeError):
+        xeno_media.unpack_bytes(bytes(tampered))
+
+    with pytest.raises(ValueError):
+        xeno_media.unpack_bytes(b"NOPE" + blob[4:])

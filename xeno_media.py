@@ -6,6 +6,7 @@ Provides 100% lossless bit-exact (memcmp == 0 + CRC32) compression and ultra-fas
 CPU decoding for:
   - XIMG / XMG2: RGBA / RGB / Grayscale images, sprites, thumbnails, framebuffers
   - XAUD: 16-bit PCM audio streams (e.g. XENO-Browser's 5s Tenor Choir Jingle)
+  - XBIN: generic lossless byte stream for ANY format (HTML, CSS, JS, JSON, UTF-8 text, binary)
   - XMVP: Zero-residual 8x8 motion-vector delta frames
   - H.264 §8.4.2.3.2 integer bipred 3x3 convolution
 """
@@ -24,6 +25,7 @@ MAX_IMAGE_DIM = 16384
 MAX_IMAGE_BYTES = 128 * 1024 * 1024
 MAX_AUDIO_SAMPLES = 64_000_000
 MAX_MV_BLOCKS = 16_000_000
+MAX_BIN_BYTES = 128 * 1024 * 1024
 MAX_WAV_BYTES = MAX_AUDIO_SAMPLES * 2 + 1024 * 1024
 _WIN_SAFE_DLL_MODE = 0x00001100  # LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
 
@@ -78,6 +80,18 @@ def _load_media_lib() -> Optional[ctypes.CDLL]:
                         ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
                     ]
                     lib.xeno_media_unpack_audio_pcm16.restype = ctypes.c_int
+
+                    if hasattr(lib, "xeno_media_pack_bytes"):
+                        lib.xeno_media_bytes_bound.argtypes = [ctypes.c_size_t]
+                        lib.xeno_media_bytes_bound.restype = ctypes.c_size_t
+                        lib.xeno_media_pack_bytes.argtypes = [
+                            ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t,
+                        ]
+                        lib.xeno_media_pack_bytes.restype = ctypes.c_size_t
+                        lib.xeno_media_unpack_bytes.argtypes = [
+                            ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t,
+                        ]
+                        lib.xeno_media_unpack_bytes.restype = ctypes.c_int
 
                     for sym in ("xeno_media_mv_bound", "xeno_media_pack_mv_frame",
                                 "xeno_media_unpack_mv_frame", "xeno_media_h264_bipred_conv3x3"):
@@ -218,6 +232,39 @@ def unpack_audio_pcm16(blob: bytes) -> Tuple[bytes, int, int]:
     if rc != 0:
         raise RuntimeError(f"xeno_media_unpack_audio_pcm16 failed with rc={rc} (CRC32/format error)")
     return out.raw[: n_samples * 2], int(sr_o.value), int(ch_o.value)
+
+
+def pack_bytes(data: bytes) -> bytes:
+    """Losslessly pack ANY byte stream (HTML, CSS, JS, JSON, UTF-8 text, binary) as XBIN."""
+    if MEDIA_LIB is None or not hasattr(MEDIA_LIB, "xeno_media_pack_bytes"):
+        raise RuntimeError("Native xeno_media XBIN symbols not compiled/loaded")
+    n = len(data)
+    if n > MAX_BIN_BYTES:
+        raise ValueError(f"Payload exceeds {MAX_BIN_BYTES} byte limit: {n}")
+    bound = int(MEDIA_LIB.xeno_media_bytes_bound(n))
+    if bound <= 0:
+        raise ValueError("Payload size rejected by xeno_media_bytes_bound")
+    dst = ctypes.create_string_buffer(bound)
+    written = int(MEDIA_LIB.xeno_media_pack_bytes(data, n, dst, bound))
+    if written == 0:
+        raise RuntimeError("xeno_media_pack_bytes failed")
+    return dst.raw[:written]
+
+
+def unpack_bytes(blob: bytes) -> bytes:
+    """Restore an XBIN container bit-exactly (CRC32 verified)."""
+    if MEDIA_LIB is None or not hasattr(MEDIA_LIB, "xeno_media_unpack_bytes"):
+        raise RuntimeError("Native xeno_media XBIN symbols not compiled/loaded")
+    if len(blob) < 13 or blob[:4] != b"XBIN":
+        raise ValueError("Invalid XBIN header")
+    n = struct.unpack_from("<I", blob, 4)[0]
+    if n > MAX_BIN_BYTES:
+        raise ValueError(f"XBIN payload exceeds {MAX_BIN_BYTES} byte limit: {n}")
+    out = ctypes.create_string_buffer(n if n else 1)
+    rc = int(MEDIA_LIB.xeno_media_unpack_bytes(blob, len(blob), out, n))
+    if rc != 0:
+        raise RuntimeError(f"xeno_media_unpack_bytes failed with rc={rc} (CRC32/format error)")
+    return out.raw[:n]
 
 
 def pack_wav_bytes(wav_bytes: bytes) -> bytes:

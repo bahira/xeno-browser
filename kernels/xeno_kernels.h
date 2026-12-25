@@ -94,6 +94,12 @@ XENO_KERNEL_API int xeno_media_unpack_audio_pcm16(
     uint32_t *ch_out
 );
 
+XENO_KERNEL_API size_t xeno_media_bytes_bound(size_t n);
+
+XENO_KERNEL_API size_t xeno_media_pack_bytes(const uint8_t *in, size_t n, uint8_t *dst, size_t dst_cap);
+
+XENO_KERNEL_API int xeno_media_unpack_bytes(const uint8_t *src, size_t src_len, uint8_t *out, size_t out_cap);
+
 XENO_KERNEL_API size_t xeno_media_mv_bound(uint32_t w_blk, uint32_t h_blk);
 
 XENO_KERNEL_API size_t xeno_media_pack_mv_frame(

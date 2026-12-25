@@ -12,6 +12,7 @@
  *   2. "XAUD"          — Lossless 16-bit PCM Audio codec
  *                        Reversible Order-1 Delta + ZigZag byte-plane split + 5-lane tANS-11
  *   3. "XMVP"          — Lossless Zero-Residual 8x8 Motion-Vector Delta Frame codec
+ *   4. "XBIN"          — Generic lossless byte-stream codec (any format) + 5-lane tANS-11
  *
  * Build:
  *   Linux:   cc  -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xeno_media_codec.c -o kernels/libxeno_media.so
@@ -38,6 +39,7 @@
 #define XM_MAX_IMAGE_BYTES  (128u * 1024u * 1024u)
 #define XM_MAX_AUDIO_SAMPLES 64000000u
 #define XM_MAX_MV_BLOCKS    16000000u
+#define XM_MAX_BIN_BYTES    (128u * 1024u * 1024u)
 
 static inline int xm_bitlen32(uint32_t v) {
     if (v == 0u) return 0;
@@ -747,6 +749,47 @@ XENO_KERNEL_API int xeno_media_unpack_audio_pcm16(
     if (actual_crc != stored_crc) return -7;
     if (sr_out) *sr_out = sr;
     if (ch_out) *ch_out = ch;
+    return 0;
+}
+
+/* =========================================================================
+ * 3. XBIN — Generic Lossless Byte-Stream Codec (any format: HTML, CSS, JS,
+ *    JSON, UTF-8 text, arbitrary binary) via the same 5-lane tANS-11 engine.
+ * Header (12 bytes):
+ *   [0..3]   "XBIN"
+ *   [4..7]   raw length n (u32 LE)
+ *   [8..11]  crc32 of raw bytes (u32 LE)
+ *   [12..]   tANS-11 plane (raw fallback included, so always bit-exact)
+ * ========================================================================= */
+#define XM_BIN_HDR 12u
+
+XENO_KERNEL_API size_t xeno_media_bytes_bound(size_t n) {
+    if (n > XM_MAX_BIN_BYTES || n > SIZE_MAX - 64u) return 0u;
+    return n + 64u;
+}
+
+XENO_KERNEL_API size_t xeno_media_pack_bytes(const uint8_t *in, size_t n, uint8_t *dst, size_t dst_cap) {
+    if (!dst || (!in && n != 0u) || n > XM_MAX_BIN_BYTES || n > (size_t)UINT32_MAX) return 0u;
+    if (dst_cap < XM_BIN_HDR + 1u) return 0u;
+    uint32_t crc = (n != 0u) ? xm_crc32(in, n) : 0u;
+    size_t plen = xm_tans11_pack_plane(in, n, dst + XM_BIN_HDR, dst_cap - XM_BIN_HDR);
+    if (plen == 0u) return 0u;
+    dst[0] = 'X'; dst[1] = 'B'; dst[2] = 'I'; dst[3] = 'N';
+    xm_put_u32(dst + 4, (uint32_t)n);
+    xm_put_u32(dst + 8, crc);
+    return XM_BIN_HDR + plen;
+}
+
+XENO_KERNEL_API int xeno_media_unpack_bytes(const uint8_t *src, size_t src_len, uint8_t *out, size_t out_cap) {
+    if (!src || src_len < XM_BIN_HDR + 1u) return -1;
+    if (src[0] != 'X' || src[1] != 'B' || src[2] != 'I' || src[3] != 'N') return -2;
+    size_t n = (size_t)xm_get_u32(src + 4);
+    uint32_t stored_crc = xm_get_u32(src + 8);
+    if (n > XM_MAX_BIN_BYTES) return -3;
+    if (n > out_cap || (!out && n != 0u)) return -4;
+    int rc = xm_tans11_unpack_plane(src + XM_BIN_HDR, src_len - XM_BIN_HDR, out, n, NULL);
+    if (rc != 0) return -10 + rc;
+    if (n != 0u && xm_crc32(out, n) != stored_crc) return -7;
     return 0;
 }
 
