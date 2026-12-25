@@ -37,11 +37,11 @@
 
 | Échantillon | Taille | Nœuds éléments | xl_dom | Python tokenizer | Ratio |
 |---|---:|---:|---:|---:|---:|
-| `index.html` | 27.6 KiB | 216 | 36.7 MB/s | 1.9 MB/s | **19.8×** |
-| `README.md` (texte pur) | 20.9 KiB | 3 | 47.1 MB/s | 121.6 MB/s | 0.4× |
-| HTML synthétique | 1.0 MiB | 64 000 | 12.1 MB/s | 0.5 MB/s | **23.9×** |
+| `index.html` | 27.6 KiB | 216 | 67.7 MB/s | 5.6 MB/s | **12.1×** |
+| `README.md` (texte pur) | 20.9 KiB | 3 | 100.6 MB/s | 157.1 MB/s | 0.6× |
+| HTML synthétique | 1.0 MiB | 64 000 | 20.0 MB/s | 0.5 MB/s | **38.8×** |
 
-Lecture honnête : xl_dom gagne ~20× sur du vrai HTML, mais perd sur du texte pur sans balises (le scan entité par entité + le dump coûtent plus que le tokenizer Python, qui ne fait presque rien). Débit ~12–37 MB/s, loin de la limite mémoire : P0 privilégie la correction bornée, une passe vectorisée est possible plus tard si P6 la demande.
+La machine est partagée : les valeurs absolues varient d'un run à l'autre (jusqu'à ~2×) et deux runs ont donné `19.8×`/`23.9×` puis `12.1×`/`38.8×`. La lecture stable est qualitative : xl_dom gagne de loin sur du vrai HTML structuré, perd sur du texte pur sans balises (le scan entité par entité + le dump coûtent plus que le tokenizer Python qui ne fait presque rien). Une passe vectorisée est possible plus tard si P6 la demande.
 
 `tools/xl_engine_preview.py` (viewport 1200×1600, `index.html`) : 209 blocs, 61 visibles, dom ~1.4 ms, layout ~0.2 ms, paint ~4.8 ms, XMG2 67.9 ms (22.5 KB), PNG 69.3 ms.
 Le paint scalaire avec blending alpha est le prochain point chaud mesuré de P3.

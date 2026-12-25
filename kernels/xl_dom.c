@@ -5,7 +5,8 @@
  *   - elements, attributes (quoted/unquoted), comments/doctype/PI skipped
  *   - void elements, simple auto-close (p, li, td/th/tr, option)
  *   - raw-text elements (script/style/textarea/title): content kept verbatim
- *   - entity decoding: amp lt gt quot apos nbsp + numeric (UTF-8 encoded)
+ *   - entity decoding: full HTML4 named set (252, generated) + numeric (UTF-8)
+ *   - duplicate attributes keep the first occurrence
  *   - unclosed tags are closed at EOF; stray end tags are ignored
  *   - bounded: XD_MAX_DEPTH nesting, XD_MAX_NODES nodes, overflow => error 0
  *
@@ -20,6 +21,7 @@
 #include <string.h>
 
 #include "xeno_kernels.h"
+#include "html_entities.inc"
 
 #define XD_MAX_DEPTH 256u
 #define XD_MAX_NODES 500000u
@@ -148,15 +150,25 @@ static size_t xd_new_node(xd_parser *ps, size_t parent) {
     return idx;
 }
 
+/* Named character reference lookup against the generated HTML4 table. */
+static const char *xd_entity_val(const uint8_t *name, size_t len) {
+    for (size_t e = 0u; e < XD_N_ENTITIES; e++) {
+        if (strlen(XD_ENTITIES[e].name) == len && memcmp(XD_ENTITIES[e].name, name, len) == 0) {
+            return XD_ENTITIES[e].val;
+        }
+    }
+    return NULL;
+}
+
 /* Decode one entity starting at src[i] == '&'. Returns consumed bytes (0 = not an entity). */
 static size_t xd_entity(const uint8_t *src, size_t n, size_t i, xd_buf *out) {
     size_t start = i + 1u;
-    size_t semi = start;
-    while (semi < n && semi - start < 12u && src[semi] != ';' && src[semi] != '&' && src[semi] != '<') semi++;
-    if (semi >= n || src[semi] != ';' || semi == start) return 0u;
-    size_t elen = semi - start;
-    int ok = 0;
+    if (start >= n) return 0u;
+
     if (src[start] == '#') {
+        size_t semi = start + 1u;
+        while (semi < n && semi - start < 12u && src[semi] != ';') semi++;
+        if (semi >= n || src[semi] != ';') return 0u;
         uint32_t cp = 0u;
         size_t k = start + 1u;
         int hex = 0;
@@ -187,23 +199,35 @@ static size_t xd_entity(const uint8_t *src, size_t n, size_t i, xd_buf *out) {
             utf8[u++] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
             utf8[u++] = (uint8_t)(0x80u | (cp & 0x3Fu));
         }
-        ok = xd_put(out, utf8, u);
-        if (!ok) return 0u;
-    } else {
-        static const struct { const char *name; const char *val; } ents[] = {
-            {"amp", "&"}, {"lt", "<"}, {"gt", ">"}, {"quot", "\""}, {"apos", "'"}, {"nbsp", "\xC2\xA0"},
-        };
-        for (size_t e = 0u; e < sizeof(ents) / sizeof(ents[0]); e++) {
-            size_t l = strlen(ents[e].name);
-            if (l == elen && memcmp(src + start, ents[e].name, l) == 0) {
-                if (!xd_put(out, ents[e].val, strlen(ents[e].val))) return 0u;
-                ok = 1;
-                break;
-            }
-        }
-        if (!ok) return 0u;
+        return xd_put(out, utf8, u) ? semi - i + 1u : 0u;
     }
-    return semi - i + 1u;
+
+    /* Named references: full HTML4 table, plus the semicolon-less legacy rule. */
+    size_t run = start;
+    while (run < n && run - start < 32u) {
+        uint8_t c = src[run];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) break;
+        run++;
+    }
+    if (run == start) return 0u;
+    if (run < n && src[run] == ';') {
+        const char *val = xd_entity_val(src + start, run - start);
+        if (!val) return 0u;
+        return xd_put(out, val, strlen(val)) ? run - i + 1u : 0u;
+    }
+    /* shortcut: longest table prefix without ';', refused before alnum or '='
+       (the spec restricts this to a historical list - see the P0 subset notes) */
+    for (size_t len = run - start; len >= 2u; len--) {
+        const char *val = xd_entity_val(src + start, len);
+        if (!val) continue;
+        uint8_t after = (start + len < n) ? src[start + len] : 0u;
+        if (after != 0u && (((after >= 'a' && after <= 'z') || (after >= 'A' && after <= 'Z') ||
+                             (after >= '0' && after <= '9')) || after == '=')) {
+            return 0u;
+        }
+        return xd_put(out, val, strlen(val)) ? len + 1u : 0u;
+    }
+    return 0u;
 }
 
 static int xd_text_run(xd_parser *ps, size_t begin, size_t end, int decode) {
@@ -307,6 +331,27 @@ static size_t xd_find_close(const xd_parser *ps, size_t pos, const uint8_t *name
     return XD_NONE;
 }
 
+/* Duplicate attribute names are dropped (first occurrence wins, like browsers).
+   Rendered attrs are `name="value"` with the value escaped, so the scan is exact. */
+static int xd_attr_seen(const xd_buf *attrs, size_t off, const uint8_t *name, size_t len) {
+    size_t p = off;
+    while (p < attrs->n) {
+        size_t nm = p;
+        while (p < attrs->n && attrs->p[p] != '=') p++;
+        if (p - nm == len) {
+            size_t k = 0u;
+            while (k < len && xd_lower(name[k]) == attrs->p[nm + k]) k++;
+            if (k == len) return 1;
+        }
+        while (p < attrs->n && attrs->p[p] != '"') p++;
+        if (p < attrs->n) p++;
+        while (p < attrs->n && attrs->p[p] != '"') p++;
+        if (p < attrs->n) p++;
+        if (p < attrs->n && attrs->p[p] == ' ') p++;
+    }
+    return 0;
+}
+
 static int xd_parse(xd_parser *ps) {
     /* synthetic root */
     if (xd_new_node(ps, XD_NONE) == XD_NONE) return 0;
@@ -405,6 +450,7 @@ static int xd_parse(xd_parser *ps) {
                     v_end = i;
                 }
             }
+            if (xd_attr_seen(&ps->attrs, attr_off, ps->src + an_off, an_len)) continue;
             if (ps->attrs.n > attr_off) { if (!xd_putc(&ps->attrs, ' ')) return 0; }
             for (size_t k = 0u; k < an_len; k++) {
                 if (!xd_putc(&ps->attrs, xd_lower(ps->src[an_off + k]))) return 0;

@@ -81,6 +81,26 @@ def test_numeric_entities_utf8():
     assert dump("<p>&#65;&#x42;&#xE9;</p>") == "<p>ABé</p>\n"
 
 
+def test_all_html4_named_entities_match_python():
+    import html.entities
+
+    def esc(s: str) -> str:
+        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+    for name, cp in html.entities.name2codepoint.items():
+        assert dump(f"<p>&{name};</p>") == f"<p>{esc(chr(cp))}</p>\n", name
+
+
+def test_semicolon_less_legacy_entities():
+    assert dump("<p>&amp &copy</p>") == "<p>&amp; ©</p>\n"
+    # documented shortcut: no legacy decode right before alnum/'='
+    assert dump("<p>&ampx</p>") == "<p>&amp;ampx</p>\n"
+
+
+def test_duplicate_attributes_keep_first():
+    assert dump('<p class="a" class="b" ID=x id=y>t</p>') == '<p class="a" id="x">t</p>\n'
+
+
 def test_whitespace_collapsed():
     assert dump("<p>  a\n\t b  </p>") == "<p>a b</p>\n"
 
