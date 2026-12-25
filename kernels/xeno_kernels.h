@@ -52,6 +52,11 @@ XENO_KERNEL_API size_t xl_html_shield_strip(
 
 XENO_KERNEL_API int xl_url_is_blocked(const uint8_t *url, size_t n);
 
+/* kernels/xl_dom.c */
+XENO_KERNEL_API size_t xl_dom_dump(const uint8_t *html, size_t n, uint8_t *out, size_t out_cap);
+
+XENO_KERNEL_API size_t xl_dom_node_count(const uint8_t *html, size_t n);
+
 /* kernels/xeno_media_codec.c */
 XENO_KERNEL_API size_t xeno_media_image_bound(uint32_t w, uint32_t h, uint32_t bpp);
 

@@ -21,6 +21,7 @@ jobs:
           cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xl_browser_runtime.c -o kernels/libxl_browser.so
           cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xl_html_shield.c -o kernels/libxl_html_shield.so
           cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xeno_media_codec.c -o kernels/libxeno_media.so
+          cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xl_dom.c -o kernels/libxl_dom.so
       - name: ASan/UBSan smoke check for C99 kernels
         run: |
           cat <<'EOF' > /tmp/xeno_asan_smoke.c
@@ -136,11 +137,21 @@ jobs:
               float lt[1] = {1.0f}, ht[1] = {-1.0f}, kb[1] = {10.0f};
               assert(xl_xvm_pick_victim(lt, ht, kb, 1u, 5.0f) == 0u);
               assert(xl_layout_and_cull(NULL, NULL, NULL, NULL, NULL, 1u, 0.0f, -1.0f) == 0u);
+              uint8_t dom_out[256];
+              const char *dom_in = "<div><p>a&amp;b<br>c</p></div>";
+              size_t dom_n = xl_dom_dump((const uint8_t *)dom_in, strlen(dom_in), dom_out, sizeof(dom_out));
+              assert(dom_n > 0u && xl_dom_node_count((const uint8_t *)dom_in, strlen(dom_in)) == 3u);
+              assert(xl_dom_dump(NULL, 0u, dom_out, sizeof(dom_out)) == 0u);
+              assert(xl_dom_dump((const uint8_t *)dom_in, strlen(dom_in), dom_out, 4u) == 0u);
+              char dom_deep[8192];
+              size_t dd = 0u;
+              for (int i = 0; i < 1024; i++) { memcpy(dom_deep + dd, "<b>", 3u); dd += 3u; }
+              assert(xl_dom_node_count((const uint8_t *)dom_deep, dd) == 1024u);
               return 0;
           }
           EOF
           cc -O1 -g -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -fsanitize=address,undefined -Ikernels \
-            /tmp/xeno_asan_smoke.c kernels/xl_browser_runtime.c kernels/xl_html_shield.c kernels/xeno_media_codec.c \
+            /tmp/xeno_asan_smoke.c kernels/xl_browser_runtime.c kernels/xl_html_shield.c kernels/xeno_media_codec.c kernels/xl_dom.c \
             -o /tmp/xeno_asan_smoke
           /tmp/xeno_asan_smoke
       - name: Lint and type-check (ruff + mypy)
@@ -165,6 +176,7 @@ jobs:
           cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xl_browser_runtime.c -o kernels/libxl_browser.dylib
           cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xl_html_shield.c -o kernels/libxl_html_shield.dylib
           cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xeno_media_codec.c -o kernels/libxeno_media.dylib
+          cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xl_dom.c -o kernels/libxl_dom.dylib
       - name: Run pytest (macOS native C99)
         run: |
           pip install -q pytest pillow
@@ -184,6 +196,7 @@ jobs:
           gcc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared kernels/xl_browser_runtime.c -o kernels/xl_browser.dll
           gcc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared kernels/xl_html_shield.c -o kernels/xl_html_shield.dll
           gcc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared kernels/xeno_media_codec.c -o kernels/xeno_media.dll
+          gcc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared kernels/xl_dom.c -o kernels/xl_dom.dll
           gcc -O2 -Wall -Wextra -Werror -mwindows -municode native_host/xeno_launcher.c -o build/xeno-browser-lite.exe
       - name: Run pytest (Windows native C99)
         run: |
