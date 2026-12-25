@@ -787,3 +787,45 @@ def test_round2_async_dispatch_dragdrop_lostfocus_and_helpers():
 
     assert found_drag_drop and drag_drop_uses_async
     assert found_lost_focus and lost_focus_uses_async
+
+
+def test_round3_offline_error_page_escapes_and_retry_only_for_http():
+    from xeno_native_host import build_offline_error_html
+
+    page = build_offline_error_html('https://ex.com/?q="<script>alert(1)</script>', "ConnectionRefused<b>")
+    assert "<script>alert(1)</script>" not in page
+    assert "&lt;script&gt;" in page and "ConnectionRefused&lt;b&gt;" in page
+    assert 'class="btn" href="https://ex.com/' in page
+    no_retry = build_offline_error_html("javascript:alert(1)", "X")
+    assert 'class="btn"' not in no_retry
+
+
+def test_round3_find_bar_js_and_shortcut():
+    from xeno_native_host import CLEAR_FIND_IN_PAGE_JS, build_find_in_page_js, match_shortcut
+
+    assert match_shortcut(True, False, False, "F") == "find_page"
+    assert match_shortcut(True, False, True, "F") is None  # AZERTY AltGr protection
+
+    js = build_find_in_page_js('hello "world"</script>\n', direction=1)
+    assert "CSS.highlights" in js
+    assert "const dir = 1;" in js
+    assert "</script>" not in js
+    assert '\\u003c/script>' in js
+    assert 'hello \\"world\\"' in js
+    assert "xeno-find" in CLEAR_FIND_IN_PAGE_JS
+    assert "xeno-find-cur" in CLEAR_FIND_IN_PAGE_JS
+
+    host_path = os.path.join(ROOT, "xeno_native_host.py")
+    with open(host_path, "r", encoding="utf-8") as fh:
+        source = fh.read()
+    tree = ast.parse(source, filename=host_path)
+    closing_fn = None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "_on_closing":
+            closing_fn = node
+            break
+    assert closing_fn is not None
+    closing_src = ast.get_source_segment(source, closing_fn) or ""
+    assert "_refresh_timer" in closing_src and "find_timer" in closing_src
+    assert ".Stop()" in closing_src and ".Dispose()" in closing_src
+

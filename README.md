@@ -8,7 +8,7 @@
 [![Release Binaries](https://github.com/bahira/xeno-browser/actions/workflows/release-binaries.yml/badge.svg)](https://github.com/bahira/xeno-browser/releases)
 [![GitHub Pages](https://img.shields.io/badge/Downloads-GitHub%20Pages-e0b05c)](https://bahira.github.io/xeno-browser/)
 [![Native C99](https://img.shields.io/badge/Runtimes-3x%20C99%20(-O3%20-Werror)-38bdf8)](kernels/)
-[![Tests](https://img.shields.io/badge/pytest-94%2F94%20PASS-10b981)](tests/)
+[![Tests](https://img.shields.io/badge/pytest-96%2F96%20PASS-10b981)](tests/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 **[Download Binaries (`bahira.github.io/xeno-browser`)](https://bahira.github.io/xeno-browser/)** · **[Quickstart](#quickstart)** · **[XENO vs Chrome Benchmark](#xeno-browser-v41-vs-chrome--threejs-webgl)** · **[Architecture](#architecture)** · **[Modular Extensions](#modular-extension-system)** · **[Honest Limits](#honest-limits--webgl--threejs)**
@@ -118,7 +118,7 @@ cc -O3 -Wall -Wextra -Werror -shared -fPIC kernels/xeno_media_codec.c   -o kerne
 # 2. Launch native desktop window (with isolated profile + persistent XVM mmap vault; add --portable to stay local)
 python xeno_browser.py --desktop --profile default
 
-# 3. Run full test suite (94/94 PASS), static checks & benchmarks
+# 3. Run full test suite (96/96 PASS), static checks & benchmarks
 python -m pytest -v
 ruff check .
 mypy .
@@ -131,7 +131,7 @@ python benchmarks/bench_xeno_vs_chrome.py
 
 ## Clean-Room Milestones `M6`–`M8` (2026-12-21, PR #4 `eb34f54`) & `v6.7.0` Hardening (2026-12-23)
 
-**`94/94` pytest PASS** (`94 passed, 1 warning in 26.49s`; the 1 warning is Pillow's expected `DecompressionBombWarning` fired by the 25M-pixel test proving the `16,777,216`-pixel favicon cap). **`ruff check .` → 0 errors**, **`mypy` (all 21 source Python files) → 0 errors**, and all 3 C99 DLLs rebuilt cleanly with `gcc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes` (0 warnings even under `-pedantic -Wconversion -Wshadow`). Live interactive `GSUB-SHIELD` tester at **[bahira.github.io/xeno-browser](https://bahira.github.io/xeno-browser/)**.
+**`96/96` pytest PASS** (`96 passed, 1 warning in 40.41s`; the 1 warning is Pillow's expected `DecompressionBombWarning` fired by the 25M-pixel test proving the `16,777,216`-pixel favicon cap). **`ruff check .` → 0 errors**, **`mypy` (all 21 source Python files, Linux & Windows) → 0 errors**, and all 3 C99 DLLs rebuilt cleanly with `gcc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes` (0 warnings even under `-pedantic -Wconversion -Wshadow`). Live interactive `GSUB-SHIELD` tester at **[bahira.github.io/xeno-browser](https://bahira.github.io/xeno-browser/)**.
 
 ```mermaid
 flowchart LR

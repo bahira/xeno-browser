@@ -18,13 +18,13 @@
 | Clavier | Ctrl+T/W/L/R, Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+1..9, Ctrl++/`-`/0, Alt+←/→, F5, Échap (stop), Ctrl+D, Ctrl+Shift+T/N/B/P, Ctrl+F/P/H/J/K, Ctrl+, , Ctrl+\\ | ✅ | Ajoutés : Ctrl+R, Ctrl+Shift+Tab, Ctrl+1..9, `Ctrl++`/`Ctrl+-`/`Ctrl+0`, Alt+←/→, Échap, Ctrl+D ; F5 réveille un onglet dormant ; correctif `AltGr` AZERTY (`Ctrl+Alt` ignoré) |
 | Clavier | `Ctrl+Shift+Suppr` (données) | ✅ | Ouvre `open_clear_data_dialog` (également accessible via Paramètres) |
 | Barre d'état | URL survolée | ✅ | `hover_bar` en bas de fenêtre avec filtrage des caractères bidi |
-| Téléchargements | Progression / contrôle | ✅ | Dialogue `Ctrl+J` avec rafraîchissement live, `%`, bouton `Cancel` et confirmation pour exécutables (étagère persistante optionnelle) |
-| Permissions | Bulle par site + gestion | ✅ | Handler + store + dialogue Permissions Manager (`open_permissions_dialog`) |
+| Téléchargements | Progression / contrôle | ✅ | Dialogue `Ctrl+J` avec rafraîchissement live, `%`, boutons `Cancel` et `Retry`, et confirmation pour exécutables (étagère persistante optionnelle) |
+| Permissions | Bulle par site + gestion | ✅ | Handler + store + dialogue Permissions Manager (`open_permissions_dialog`) avec presets (`camera`, `microphone`, `geolocation`, `notifications`, `clipboardread`, `autoplay`, `localfonts`, `midi`) |
 | Réseau privé | Paramètres Network Privacy | ✅ | `xeno_network_profile.py` : `Test Proxy`, `Detect WARP`, `HONEST_TOR_WARNING`, `CoreWebView2EnvironmentOptions` par workspace |
 | Profil | Avatar / menu profil | ☐ | Workspaces jouent ce rôle |
 | Fenêtre | Nouvelle fenêtre (Ctrl+N) | ☐ | Mono-fenêtre par conception |
 | Session | Restauration après crash | ✅ | Restauration complète jusqu'à 24 onglets (dormants) + prompt `should_prompt_session_restore` |
-| Find | Barre de recherche avec compteur | ◐ | Find natif WebView2 via Ctrl+F |
+| Find | Barre de recherche avec compteur | ✅ | Barre sombre XENO `Ctrl+F` (`find_bar`, `build_find_in_page_js`, `CSS.highlights`), compteur live `i / N`, `Entrée`/`Shift+Entrée`, `Échap` |
 | Autres | Sync cloud, extensions, services Google | ☐ | Hors périmètre assumé |
 
 ## 2. Ce qui a été corrigé aujourd'hui (header + intégration)
@@ -45,6 +45,7 @@
   - **PiP flottant** : ouverture `TopMost: ON`, `100%`, `Retour onglet`, rendu live de `BETA_TAB`, barre de titre sombre DWM + icône XENO (`HandleCreated` + `DwmSetWindowAttribute` 64-bit safe).
   - **Paramètres + Network Privacy** : barre de titre sombre DWM + icône XENO, champs pré-remplis, bascule `tor` → `socks5h://127.0.0.1:9050` + avertissement `HONEST_TOR_WARNING` complet affiché sans rognage.
   - **Audio** : périphérique `Realtek High Definition Audio(SST)` actif (`OK`), clic `btn_jingle` sans erreur et `System.Media.SoundPlayer` sur `assets/xeno_jingle.wav` (`AUDIO_SOUNDPLAYER_OK=True`).
+  - **Résilience (testé en réel, 2026-12-23)** : les 3 processus renderer WebView2 ont été tués pendant que l'app tournait → `PROCESS FAILED … RenderProcessExited` journalisé, onglet rechargé (`ALPHA_TAB` revenu), application restée vivante ; navigation vers un port fermé → page d'erreur sombre XENO (`build_offline_error_html`, URL échappée, bouton *Retry*) et URL conservée dans la barre/session.
 - **Non vérifié** :
   - Audibilité physique du jingle (haut-parleurs non écoutés dans cette session) ; les sons UI utilisent `System.Media.SystemSounds` (sons Windows).
   - Test manuel complet de tous les menus contextuels, permissions caméra/micro, impression `Ctrl+P`, et navigation `.onion` avec `tor.exe`.

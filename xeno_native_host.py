@@ -128,6 +128,126 @@ def _apply_dwm_dark_to_hwnd(hwnd: int) -> None:
         pass
 
 
+def build_offline_error_html(url: str, error_status: str = "") -> str:
+    """Dark, asset-free error page shown when a navigation fails (offline, DNS, refused...).
+
+    The URL and status are HTML-escaped; the retry link only targets http(s) URLs.
+    """
+    import html as _html
+
+    safe_url = _html.escape(str(url or ""), quote=True)
+    safe_status = _html.escape(
+        str(error_status) if str(error_status or "") not in ("", "Unknown") else "Connection failed",
+        quote=True,
+    )
+    retry = (
+        f'<a class="btn" href="{safe_url}">Retry</a>'
+        if str(url or "").lower().startswith(("http://", "https://"))
+        else ""
+    )
+    return (
+        "<!doctype html><html><head><meta charset='utf-8'><title>Page unavailable</title>"
+        "<style>body{background:#06070a;color:#f3efe6;font-family:Segoe UI,sans-serif;padding:72px}"
+        "h1{color:#f2c97d;font-weight:600}code{color:#38bdf8;word-break:break-all}"
+        ".btn{display:inline-block;margin-top:24px;padding:10px 22px;border:1px solid #f2c97d;"
+        "color:#f2c97d;text-decoration:none;border-radius:4px}p{color:#8b93a7}</style></head><body>"
+        f"<h1>This page could not be loaded</h1><p><code>{safe_url}</code></p>"
+        f"<p>Reason: {safe_status}. Check your connection or proxy settings, then retry.</p>{retry}"
+        "</body></html>"
+    )
+
+
+CLEAR_FIND_IN_PAGE_JS = (
+    "(() => {"
+    " try {"
+    "  if (window.CSS && CSS.highlights) {"
+    "   CSS.highlights.delete('xeno-find');"
+    "   CSS.highlights.delete('xeno-find-cur');"
+    "  }"
+    "  window.__xenoFindState = {q: '', idx: 0};"
+    " } catch (_) {}"
+    " return JSON.stringify({total: 0, current: 0});"
+    "})()"
+)
+
+
+def build_find_in_page_js(query: str, direction: int = 0) -> str:
+    """Build safe JS for XENO dark in-page Find using CSS Custom Highlights API.
+
+    Encodes ``query`` with ``json.dumps`` (escaping ``<``) and never interpolates raw text.
+    Returns JSON ``{total, current}`` where ``current`` is 1-based (0 when no matches).
+    """
+    q_json = json.dumps(str(query or "")).replace("<", "\\u003c")
+    dir_int = -1 if direction < 0 else (1 if direction > 0 else 0)
+    return (
+        "(() => {"
+        f" const q = {q_json};"
+        f" const dir = {dir_int};"
+        " if (!q || !document.body) {"
+        "  try { if (window.CSS && CSS.highlights) { CSS.highlights.delete('xeno-find'); CSS.highlights.delete('xeno-find-cur'); } } catch (_) {}"
+        "  window.__xenoFindState = {q: '', idx: 0};"
+        "  return JSON.stringify({total: 0, current: 0});"
+        " }"
+        " const qLow = q.toLowerCase();"
+        " const qLen = qLow.length;"
+        " if (!window.CSS || !CSS.highlights || typeof Highlight === 'undefined') {"
+        "  const ok = !!(window.find && window.find(q, false, dir < 0, true));"
+        "  return JSON.stringify({total: ok ? 1 : 0, current: ok ? 1 : 0});"
+        " }"
+        " if (!document.getElementById('__xeno_find_style')) {"
+        "  const st = document.createElement('style');"
+        "  st.id = '__xeno_find_style';"
+        "  st.textContent = '::highlight(xeno-find){background:rgba(242,201,125,0.35);color:#fff}::highlight(xeno-find-cur){background:#f2c97d;color:#06070a}';"
+        "  (document.head || document.documentElement).appendChild(st);"
+        " }"
+        " const skip = {SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1};"
+        " const ranges = [];"
+        " const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {"
+        "  acceptNode(node) {"
+        "   const p = node.parentElement;"
+        "   if (!p || skip[p.tagName]) return NodeFilter.FILTER_REJECT;"
+        "   return NodeFilter.FILTER_ACCEPT;"
+        "  }"
+        " });"
+        " let node;"
+        " while ((node = walker.nextNode()) && ranges.length < 2000) {"
+        "  const val = node.nodeValue || '';"
+        "  const low = val.toLowerCase();"
+        "  let pos = 0;"
+        "  while (ranges.length < 2000) {"
+        "   const hit = low.indexOf(qLow, pos);"
+        "   if (hit < 0) break;"
+        "   try {"
+        "    const r = new Range();"
+        "    r.setStart(node, hit);"
+        "    r.setEnd(node, Math.min(val.length, hit + qLen));"
+        "    ranges.push(r);"
+        "   } catch (_) {}"
+        "   pos = hit + Math.max(1, qLen);"
+        "  }"
+        " }"
+        " CSS.highlights.delete('xeno-find');"
+        " CSS.highlights.delete('xeno-find-cur');"
+        " if (!ranges.length) {"
+        "  window.__xenoFindState = {q, idx: 0};"
+        "  return JSON.stringify({total: 0, current: 0});"
+        " }"
+        " const prev = window.__xenoFindState || {q: '', idx: 0};"
+        " let idx = (prev.q === q) ? (prev.idx + dir) : 0;"
+        " idx = ((idx % ranges.length) + ranges.length) % ranges.length;"
+        " window.__xenoFindState = {q, idx};"
+        " const active = ranges[idx];"
+        " CSS.highlights.set('xeno-find', new Highlight(...ranges));"
+        " CSS.highlights.set('xeno-find-cur', new Highlight(active));"
+        " try {"
+        "  const el = active.startContainer.nodeType === 1 ? active.startContainer : active.startContainer.parentElement;"
+        "  if (el && el.scrollIntoView) el.scrollIntoView({block: 'center', behavior: 'nearest'});"
+        " } catch (_) {}"
+        " return JSON.stringify({total: ranges.length, current: idx + 1});"
+        "})()"
+    )
+
+
 def _normalize_nav_url(raw: str, search_template: str = "") -> str:
     s = (raw or "").strip()
     if not s:
@@ -602,6 +722,7 @@ def match_shortcut(ctrl: bool, shift: bool, alt: bool, key_name: str) -> Optiona
         if k in ("OemPipe", "Oem5"):
             return "toggle_split"
         return {
+            "F": "find_page",
             "P": "print",
             "H": "history",
             "J": "downloads",
@@ -1085,7 +1206,6 @@ def _run_unified_win32_host_sta(
             PictureBox,
             PictureBoxSizeMode,
             Screen,
-            SendKeys,
             SplitContainer,
             TextBox,
             TextImageRelation,
@@ -1496,6 +1616,45 @@ def _run_unified_win32_host_sta(
     hover_bar.Visible = False
     primary_host.Controls.Add(hover_bar)
 
+    # Dark XENO In-Page Find Bar (Ctrl+F)
+    find_bar = Panel()
+    find_bar.Dock = DockStyle.Top
+    find_bar.Height = px(36)
+    find_bar.BackColor = Color.FromArgb(20, 24, 36)
+    find_bar.Padding = Padding(px(8), px(5), px(8), px(5))
+    find_bar.Visible = False
+
+    find_box = TextBox()
+    find_box.Width = px(260)
+    find_box.Height = px(24)
+    find_box.Location = Point(px(8), px(6))
+    find_box.BackColor = c_bg
+    find_box.ForeColor = c_text
+    find_box.BorderStyle = BorderStyle.FixedSingle
+    find_box.Font = f_mono
+
+    find_count_lbl = Label()
+    find_count_lbl.Text = "0 / 0"
+    find_count_lbl.Location = Point(px(276), px(7))
+    find_count_lbl.Size = Size(px(76), px(22))
+    find_count_lbl.ForeColor = c_muted
+    find_count_lbl.Font = f_small
+    find_count_lbl.TextAlign = ContentAlignment.MiddleCenter
+
+    btn_find_prev = make_btn("▲", 32, fg=c_text, height=26, font=f_small)
+    btn_find_prev.Location = Point(px(358), px(5))
+    btn_find_next = make_btn("▼", 32, fg=c_text, height=26, font=f_small)
+    btn_find_next.Location = Point(px(394), px(5))
+    btn_find_close = make_btn("×", 28, fg=c_muted, height=26, font=f_small)
+    btn_find_close.Location = Point(px(430), px(5))
+
+    for _fc in (find_box, find_count_lbl, btn_find_prev, btn_find_next, btn_find_close):
+        find_bar.Controls.Add(_fc)
+    primary_host.Controls.Add(find_bar)
+
+    find_timer = Timer()
+    find_timer.Interval = 120
+
     # Non-blocking crash / "ask" session restore bar
     restore_bar = Panel()
     restore_bar.Dock = DockStyle.Top
@@ -1587,6 +1746,24 @@ def _run_unified_win32_host_sta(
     layout_timers: List[Any] = []
     ws_buttons: Dict[str, Any] = {}
     closed_tabs: List[Dict[str, Any]] = []
+    _refresh_timer = Timer()
+    _refresh_timer.Interval = 80
+    _refresh_pending = [False]
+
+    def _flush_sidebar_refresh(_s: Any = None, _e: Any = None) -> None:
+        if form.IsDisposed:
+            return
+        _refresh_timer.Stop()
+        _refresh_pending[0] = False
+        refresh_sidebar_tabs()
+
+    _refresh_timer.Tick += _flush_sidebar_refresh
+
+    def schedule_sidebar_refresh() -> None:
+        # Titles fire constantly on live sites (X, YouTube); coalesce full sidebar rebuilds.
+        if not _refresh_pending[0]:
+            _refresh_pending[0] = True
+            _refresh_timer.Start()
 
     def _cur_tabs() -> List[Dict[str, Any]]:
         return workspace_tabs[current_ws[0]]
@@ -2728,6 +2905,14 @@ def _run_unified_win32_host_sta(
                                 _apply_site_zoom(wv, u_now, tab)
                                 persist_ok = _ws_persist_allowed(ws_id)
                                 print(f"[xeno-host] NAV {'OK' if ok else 'ERR'} ({ws_id}): {u_now}", flush=True)
+                                if not ok and u_now.startswith(("http://", "https://")):
+                                    err_status = str(getattr(e, "WebErrorStatus", "") or "")
+                                    if err_status != "OperationCanceled":
+                                        try:
+                                            core.NavigateToString(build_offline_error_html(u_now, err_status))
+                                        except Exception as err_exc:
+                                            print(f"[xeno-host] error page failed: {err_exc}", flush=True)
+                                        return
                                 if (
                                     ok
                                     and daily is not None
@@ -2781,6 +2966,8 @@ def _run_unified_win32_host_sta(
 
                         def _on_nav(_s: Any, _e: Any) -> None:
                             u = str(core.Source or "")
+                            if u.startswith(("data:text/html", "about:blank")):
+                                return  # keep the failed URL (session/restore) while the error page is shown
                             tab["url"] = u
                             tab["last_active_ts"] = time.time()
                             if current_ws[0] == ws_id and _cur_tabs() and _cur_idx() < len(_cur_tabs()) and _cur_tabs()[_cur_idx()] is tab:
@@ -2793,7 +2980,7 @@ def _run_unified_win32_host_sta(
                             if new_t != tab["title"]:
                                 tab["title"] = new_t
                                 if current_ws[0] == ws_id:
-                                    refresh_sidebar_tabs()
+                                    schedule_sidebar_refresh()
 
                         def _on_new_win(_s: Any, e: Any) -> None:
                             try:
@@ -2987,6 +3174,11 @@ def _run_unified_win32_host_sta(
         _update_lock(cur["url"])
         _update_star_btn(cur["url"])
         refresh_sidebar_tabs()
+        if find_bar.Visible:
+            if find_box.Text.strip():
+                _run_find(0)
+            else:
+                find_count_lbl.Text = "0 / 0"
 
     def close_tab(idx: int) -> None:
         tlist = _cur_tabs()
@@ -3585,14 +3777,7 @@ def _run_unified_win32_host_sta(
                 elif cid == "extract_dom":
                     extract_live_dom_to_xeno()
                 elif cid == "find_page":
-                    try:
-                        tlist = _cur_tabs()
-                        wv = tlist[_cur_idx()].get("wv") if tlist else None
-                        if wv is not None:
-                            wv.Focus()
-                            SendKeys.Send("^f")
-                    except Exception:
-                        pass
+                    open_find_bar()
                 elif cid == "print_page":
                     _print_active()
                 elif cid == "zoom_in":
@@ -3716,13 +3901,24 @@ def _run_unified_win32_host_sta(
             if _cur_tabs() and _cur_idx() < len(_cur_tabs())
             else "https://"
         )
-        tb_kind = TextBox()
-        tb_kind.SetBounds(px(326), px(9), px(150), px(24))
-        tb_kind.BackColor = c_bg
-        tb_kind.ForeColor = c_text
-        tb_kind.Font = f_mono
-        tb_kind.BorderStyle = BorderStyle.FixedSingle
-        tb_kind.Text = "camera"
+        cb_kind = ComboBox()
+        cb_kind.DropDownStyle = ComboBoxStyle.DropDown
+        cb_kind.SetBounds(px(326), px(9), px(150), px(24))
+        cb_kind.BackColor = c_bg
+        cb_kind.ForeColor = c_text
+        cb_kind.Font = f_mono
+        for _pk in (
+            "camera",
+            "microphone",
+            "geolocation",
+            "notifications",
+            "clipboardread",
+            "autoplay",
+            "localfonts",
+            "midi",
+        ):
+            cb_kind.Items.Add(_pk)
+        cb_kind.Text = "camera"
         cb_dec = ComboBox()
         cb_dec.DropDownStyle = ComboBoxStyle.DropDownList
         cb_dec.SetBounds(px(484), px(9), px(96), px(24))
@@ -3734,7 +3930,7 @@ def _run_unified_win32_host_sta(
         b_add = make_btn("Add / Set", 104, fg=c_emerald, height=26, font=f_small)
         b_add.SetBounds(px(590), px(8), px(104), px(26))
         add_bar.Controls.Add(tb_origin)
-        add_bar.Controls.Add(tb_kind)
+        add_bar.Controls.Add(cb_kind)
         add_bar.Controls.Add(cb_dec)
         add_bar.Controls.Add(b_add)
 
@@ -3757,7 +3953,7 @@ def _run_unified_win32_host_sta(
             if daily is None:
                 return
             try:
-                daily.set_permission(tb_origin.Text.strip(), tb_kind.Text.strip(), str(cb_dec.SelectedItem or "allow"))
+                daily.set_permission(tb_origin.Text.strip(), cb_kind.Text.strip(), str(cb_dec.SelectedItem or "allow"))
                 _refresh()
             except Exception as exc:
                 MessageBox.Show(str(exc), "XENO Permissions", MessageBoxButtons.OK, MessageBoxIcon.Warning)
@@ -4593,6 +4789,20 @@ def _run_unified_win32_host_sta(
             except Exception as exc:
                 MessageBox.Show(str(exc), "XENO", MessageBoxButtons.OK, MessageBoxIcon.Warning)
 
+        def _retry(_s2: Any = None, _e2: Any = None) -> None:
+            idx = lb.SelectedIndex
+            if not (0 <= idx < len(items_state)):
+                return
+            u = str(items_state[idx].get("url") or "").strip()
+            if not u.startswith(("http://", "https://")):
+                MessageBox.Show("Only http/https downloads can be retried.", "XENO Downloads", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+                return
+            allowed_o, reason_o = _check_onion_nav(u, current_ws[0])
+            if not allowed_o:
+                MessageBox.Show(reason_o or "Download URL blocked by network profile.", "XENO Network Privacy", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+                return
+            navigate_active(u)
+
         def _clear(_s2: Any = None, _e2: Any = None) -> None:
             if daily is None:
                 return
@@ -4607,26 +4817,30 @@ def _run_unified_win32_host_sta(
             except Exception:
                 pass
 
-        b_open = make_btn("Open", 90, fg=c_brass, height=30)
-        b_open.SetBounds(px(8), px(6), px(90), px(30))
+        b_open = make_btn("Open", 86, fg=c_brass, height=30)
+        b_open.SetBounds(px(8), px(6), px(86), px(30))
         b_open.Click += _open
-        b_folder = make_btn("Folder", 90, fg=c_cyan, height=30)
-        b_folder.SetBounds(px(104), px(6), px(90), px(30))
+        b_folder = make_btn("Folder", 86, fg=c_cyan, height=30)
+        b_folder.SetBounds(px(100), px(6), px(86), px(30))
         b_folder.Click += _folder
-        b_cancel = make_btn("Cancel", 90, fg=c_amber, height=30)
-        b_cancel.SetBounds(px(200), px(6), px(90), px(30))
+        b_retry = make_btn("Retry", 86, fg=c_emerald, height=30)
+        b_retry.SetBounds(px(192), px(6), px(86), px(30))
+        b_retry.Click += _retry
+        b_cancel = make_btn("Cancel", 86, fg=c_amber, height=30)
+        b_cancel.SetBounds(px(284), px(6), px(86), px(30))
         b_cancel.Click += _cancel
-        b_rem = make_btn("Remove", 90, fg=c_amber, height=30)
-        b_rem.SetBounds(px(296), px(6), px(90), px(30))
+        b_rem = make_btn("Remove", 86, fg=c_amber, height=30)
+        b_rem.SetBounds(px(376), px(6), px(86), px(30))
         b_rem.Click += _remove
-        b_clear = make_btn("Clear", 90, fg=c_amber, height=30)
-        b_clear.SetBounds(px(392), px(6), px(90), px(30))
+        b_clear = make_btn("Clear", 86, fg=c_amber, height=30)
+        b_clear.SetBounds(px(468), px(6), px(86), px(30))
         b_clear.Click += _clear
-        b_close = make_btn("Close", 90, fg=c_muted, height=30)
-        b_close.SetBounds(px(488), px(6), px(90), px(30))
+        b_close = make_btn("Close", 86, fg=c_muted, height=30)
+        b_close.SetBounds(px(560), px(6), px(86), px(30))
         b_close.Click += lambda _s2, _e2: d.Close()
         bottom.Controls.Add(b_open)
         bottom.Controls.Add(b_folder)
+        bottom.Controls.Add(b_retry)
         bottom.Controls.Add(b_cancel)
         bottom.Controls.Add(b_rem)
         bottom.Controls.Add(b_clear)
@@ -4878,6 +5092,79 @@ def _run_unified_win32_host_sta(
     url_box.LostFocus += lambda _s, _e: _ui_dispatch_async(form, _hide_suggest_if_unfocused)
     url_suggest.MouseDown += _on_suggest_mousedown
 
+    def _run_find(direction: int = 0) -> None:
+        core = _active_core()
+        if core is None:
+            find_count_lbl.Text = "0 / 0"
+            return
+        q = find_box.Text
+        js = build_find_in_page_js(q, direction) if q else CLEAR_FIND_IN_PAGE_JS
+        try:
+            tk = core.ExecuteScriptAsync(js)
+
+            def _on_find_res(res_tk: Any) -> None:
+                try:
+                    raw_r = json.loads(str(res_tk.Result or '""'))
+                    info = json.loads(raw_r) if isinstance(raw_r, str) and raw_r else {}
+                    tot = int(info.get("total") or 0)
+                    cur = int(info.get("current") or 0)
+                except Exception:
+                    tot, cur = 0, 0
+                _ui_dispatch(form, lambda c=cur, t=tot: setattr(find_count_lbl, "Text", f"{c} / {t}") if not find_count_lbl.IsDisposed else None)
+
+            tk.ContinueWith(System.Action[System.Threading.Tasks.Task[System.String]](_on_find_res))
+        except Exception:
+            find_count_lbl.Text = "0 / 0"
+
+    def open_find_bar() -> None:
+        find_bar.Visible = True
+        try:
+            find_bar.SendToBack()
+        except Exception:
+            pass
+        find_box.Focus()
+        find_box.SelectAll()
+        if find_box.Text:
+            _run_find(0)
+        else:
+            find_count_lbl.Text = "0 / 0"
+
+    def close_find_bar() -> None:
+        find_timer.Stop()
+        find_bar.Visible = False
+        find_count_lbl.Text = "0 / 0"
+        core = _active_core()
+        if core is not None:
+            try:
+                core.ExecuteScriptAsync(CLEAR_FIND_IN_PAGE_JS)
+            except Exception:
+                pass
+
+    def _on_find_tick(_s: Any, _e: Any) -> None:
+        find_timer.Stop()
+        if not form.IsDisposed and find_bar.Visible:
+            _run_find(0)
+
+    def _on_find_text(_s: Any, _e: Any) -> None:
+        find_timer.Stop()
+        find_timer.Start()
+
+    def _on_find_key(_s: Any, e: Any) -> None:
+        if e.KeyCode == Keys.Enter:
+            e.SuppressKeyPress = True
+            find_timer.Stop()
+            _run_find(-1 if e.Shift else 1)
+        elif e.KeyCode == Keys.Escape:
+            e.SuppressKeyPress = True
+            close_find_bar()
+
+    find_timer.Tick += _on_find_tick
+    find_box.TextChanged += _on_find_text
+    find_box.KeyDown += _on_find_key
+    btn_find_prev.Click += lambda _s, _e: _run_find(-1)
+    btn_find_next.Click += lambda _s, _e: _run_find(1)
+    btn_find_close.Click += lambda _s, _e: close_find_bar()
+
     def _dispatch_shortcut_action(action: str) -> bool:
         if action == "toggle_bookmarks":
             toggle_bookmarks_bar()
@@ -4885,6 +5172,8 @@ def _run_unified_win32_host_sta(
             open_floating_pip()
         elif action == "print":
             _print_active()
+        elif action == "find_page":
+            open_find_bar()
         elif action == "private_tab":
             open_private_tab()
         elif action == "reopen_tab":
@@ -4938,6 +5227,9 @@ def _run_unified_win32_host_sta(
         elif action == "fullscreen":
             toggle_fullscreen()
         elif action == "escape":
+            if find_bar.Visible:
+                close_find_bar()
+                return True
             if url_suggest.Visible:
                 _hide_suggest()
                 return True
@@ -4956,6 +5248,10 @@ def _run_unified_win32_host_sta(
         if not action:
             return
         if action == "escape":
+            if find_bar.Visible:
+                e.SuppressKeyPress = True
+                close_find_bar()
+                return
             if url_suggest.Visible:
                 e.SuppressKeyPress = True
                 _hide_suggest()
@@ -5024,6 +5320,12 @@ def _run_unified_win32_host_sta(
             auto_sleep_timer.Dispose()
         except Exception:
             pass
+        for _tmr_fixed in (_refresh_timer, find_timer):
+            try:
+                _tmr_fixed.Stop()
+                _tmr_fixed.Dispose()
+            except Exception:
+                pass
         for tmr in list(layout_timers):
             try:
                 tmr.Stop()
