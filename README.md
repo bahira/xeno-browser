@@ -127,6 +127,41 @@ python benchmarks/bench_xeno_vs_chrome.py
 
 ---
 
+## Agent Usage (MCP)
+
+`mcp_server.py` is a minimal MCP (Model Context Protocol) stdio server, stdlib-only, that exposes this browser to LLM agents. It speaks newline-delimited JSON-RPC 2.0 and forwards tool calls to the local token-authenticated HTTP API (loopback only, `X-Xeno-Token`).
+
+```bash
+# 1. Run the browser headless (server mode, loopback by default) with a known token
+$env:XENO_API_TOKEN = "change-me-16-to-128-chars"   # PowerShell (bash: export ...)
+python xeno_browser.py --port 8780
+
+# 2. Check the MCP server locally (no network)
+python mcp_server.py --self-check
+
+# 3. Point your MCP client at it
+```
+
+MCP client config:
+
+```json
+{
+  "mcpServers": {
+    "xeno-browser": {
+      "command": "python",
+      "args": ["mcp_server.py", "--base-url", "http://127.0.0.1:8780"],
+      "env": {"XENO_API_TOKEN": "change-me-16-to-128-chars"}
+    }
+  }
+}
+```
+
+Tools exposed: `xeno_health`, `xeno_navigate`, `xeno_prefetch`, `xeno_search` (semantic history, max 8 results), `xeno_xvm_stats`, `xeno_sessions`. Tool failures come back as `isError: true` with a readable message; unknown tools are JSON-RPC `-32602`.
+
+Protocol profile: legacy MCP era (`initialize` handshake), accepting `2025-11-25` and `2025-06-18`; modern (2026-07-28) clients fall back automatically. Details and citations: `docs/goal/M2-mcp-protocol.md`. The API surface it wraps is inventoried in `docs/goal/M1-api-surface.md`.
+
+> Security: keep the API bound to loopback. The token is a capability: anyone who has it can drive the browser. Never expose the port on a network interface without `--allow-remote` and a review of `xeno_network_profile.py`.
+
 ---
 
 ## Clean-Room Milestones `M6`–`M8` (2026-12-21, PR #4 `eb34f54`) & `v6.7.0` Hardening (2026-12-23)
