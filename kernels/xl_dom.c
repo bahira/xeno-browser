@@ -8,6 +8,7 @@
  *   - entity decoding: full HTML4 named set (252, generated) + numeric (UTF-8)
  *   - duplicate attributes keep the first occurrence
  *   - unclosed tags are closed at EOF; stray end tags are ignored
+ *   - table foster parenting (content not allowed in table/tr is moved before <table>)
  *   - bounded: XD_MAX_DEPTH nesting, XD_MAX_NODES nodes, overflow => error 0
  *
  * API: xl_dom_dump() serializes a canonical indented tree (deterministic),
@@ -87,7 +88,8 @@ static int xd_put(xd_buf *b, const void *src, size_t n) {
 
 static int xd_putc(xd_buf *b, uint8_t c) { return xd_put(b, &c, 1u); }
 
-/* Serialized-form escaping for attribute values (stored canonical once). */
+/* Serialized-form escaping for attribute values (stored canonical once).
+   Whitespace controls are escaped so one node stays on one dump line. */
 static int xd_put_escaped(xd_buf *b, const uint8_t *s, size_t n) {
     for (size_t i = 0u; i < n; i++) {
         uint8_t c = s[i];
@@ -95,6 +97,9 @@ static int xd_put_escaped(xd_buf *b, const uint8_t *s, size_t n) {
         else if (c == '<') { if (!xd_put(b, "&lt;", 4u)) return 0; }
         else if (c == '>') { if (!xd_put(b, "&gt;", 4u)) return 0; }
         else if (c == '"') { if (!xd_put(b, "&quot;", 6u)) return 0; }
+        else if (c == '\n') { if (!xd_put(b, "&#10;", 5u)) return 0; }
+        else if (c == '\r') { if (!xd_put(b, "&#13;", 5u)) return 0; }
+        else if (c == '\t') { if (!xd_put(b, "&#9;", 4u)) return 0; }
         else if (!xd_putc(b, c)) return 0;
     }
     return 1;
@@ -230,6 +235,10 @@ static size_t xd_entity(const uint8_t *src, size_t n, size_t i, xd_buf *out) {
     return 0u;
 }
 
+/* Forward declarations: foster parenting helpers are defined before xd_parse. */
+static int xd_table_container(const xd_parser *ps, size_t idx);
+static size_t xd_insert_node(xd_parser *ps, size_t parent);
+
 static int xd_text_run(xd_parser *ps, size_t begin, size_t end, int decode) {
     if (begin >= end) return 1;
     size_t off = ps->text.n;
@@ -244,8 +253,14 @@ static int xd_text_run(xd_parser *ps, size_t begin, size_t end, int decode) {
     size_t len = ps->text.n - off;
     if (len == 0u) return 1;
     size_t parent = ps->depth ? ps->stack[ps->depth - 1u] : 0u;
-    /* coalesce with the previous text sibling (HTML text nodes are contiguous) */
-    if (parent != XD_NONE) {
+    int foster = 0;
+    if (parent != 0u && xd_table_container(ps, parent)) {
+        for (size_t k = off; k < ps->text.n; k++) {
+            if (!xd_is_space(ps->text.p[k])) { foster = 1; break; }
+        }
+    }
+    if (!foster) {
+        /* coalesce with the previous text sibling (HTML text nodes are contiguous) */
         size_t last = ps->nodes[parent].last_child;
         if (last != XD_NONE && ps->nodes[last].tag_len == 0u &&
             ps->nodes[last].text_off + ps->nodes[last].text_len == off) {
@@ -253,7 +268,7 @@ static int xd_text_run(xd_parser *ps, size_t begin, size_t end, int decode) {
             return 1;
         }
     }
-    size_t idx = xd_new_node(ps, parent);
+    size_t idx = foster ? xd_insert_node(ps, parent) : xd_new_node(ps, parent);
     if (idx == XD_NONE) return 0;
     ps->nodes[idx].text_off = off;
     ps->nodes[idx].text_len = len;
@@ -350,6 +365,79 @@ static int xd_attr_seen(const xd_buf *attrs, size_t off, const uint8_t *name, si
         if (p < attrs->n && attrs->p[p] == ' ') p++;
     }
     return 0;
+}
+
+/* --- Table foster parenting (simplified HTML "in table" rules) -----------
+   Content that is not allowed directly inside table/thead/tbody/tfoot/tr is
+   inserted *before* the nearest <table>, like browsers do. Cells (td/th) are
+   ordinary containers. Whitespace-only text stays inside the table. */
+
+static int xd_table_container(const xd_parser *ps, size_t idx) {
+    const xd_node *n = &ps->nodes[idx];
+    return xd_name_eq(ps, n->tag_off, n->tag_len, "table") ||
+           xd_name_eq(ps, n->tag_off, n->tag_len, "thead") ||
+           xd_name_eq(ps, n->tag_off, n->tag_len, "tbody") ||
+           xd_name_eq(ps, n->tag_off, n->tag_len, "tfoot") ||
+           xd_name_eq(ps, n->tag_off, n->tag_len, "tr");
+}
+
+static int xd_allowed_in_table(const xd_parser *ps, size_t parent, size_t tag_off, size_t tag_len) {
+    if (xd_name_eq(ps, tag_off, tag_len, "script") || xd_name_eq(ps, tag_off, tag_len, "style")) {
+        return 1;
+    }
+    const xd_node *p = &ps->nodes[parent];
+    if (xd_name_eq(ps, p->tag_off, p->tag_len, "table")) {
+        static const char *allowed[] = {"caption", "colgroup", "col", "thead", "tbody", "tfoot", "tr", "td", "th"};
+        for (size_t i = 0u; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
+            if (xd_name_eq(ps, tag_off, tag_len, allowed[i])) return 1;
+        }
+        return 0;
+    }
+    if (xd_name_eq(ps, p->tag_off, p->tag_len, "tr")) {
+        return xd_name_eq(ps, tag_off, tag_len, "td") || xd_name_eq(ps, tag_off, tag_len, "th");
+    }
+    return xd_name_eq(ps, tag_off, tag_len, "tr");  /* thead/tbody/tfoot */
+}
+
+/* Nearest table on the stack, or XD_NONE. */
+static size_t xd_nearest_table(const xd_parser *ps) {
+    for (size_t d = ps->depth; d > 0u; d--) {
+        const xd_node *n = &ps->nodes[ps->stack[d - 1u]];
+        if (xd_name_eq(ps, n->tag_off, n->tag_len, "table")) return ps->stack[d - 1u];
+    }
+    return XD_NONE;
+}
+
+/* Link an already-created node as the previous sibling of table_idx. */
+static void xd_foster_insert(xd_parser *ps, size_t table_idx, size_t idx) {
+    size_t parent = ps->nodes[table_idx].parent;
+    if (parent == XD_NONE) return;
+    size_t prev = XD_NONE;
+    for (size_t c = ps->nodes[parent].first_child; c != XD_NONE && c != table_idx; c = ps->nodes[c].next_sibling) {
+        prev = c;
+    }
+    xd_node *n = &ps->nodes[idx];
+    n->parent = parent;
+    n->next_sibling = table_idx;
+    if (prev == XD_NONE) {
+        ps->nodes[parent].first_child = idx;
+    } else {
+        ps->nodes[prev].next_sibling = idx;
+    }
+}
+
+/* Create node `idx`-style: normally appended to parent, or fostered before the table. */
+static size_t xd_insert_node(xd_parser *ps, size_t parent) {
+    if (parent != XD_NONE && xd_table_container(ps, parent)) {
+        size_t table = xd_nearest_table(ps);
+        if (table != XD_NONE) {
+            size_t idx = xd_new_node(ps, XD_NONE);
+            if (idx == XD_NONE) return XD_NONE;
+            xd_foster_insert(ps, table, idx);
+            return idx;
+        }
+    }
+    return xd_new_node(ps, parent);
 }
 
 static int xd_parse(xd_parser *ps) {
@@ -484,7 +572,12 @@ static int xd_parse(xd_parser *ps) {
 
         xd_autoclose(ps, tag_off, tag_len);
         size_t parent = ps->depth ? ps->stack[ps->depth - 1u] : 0u;
-        size_t idx = xd_new_node(ps, parent);
+        size_t idx;
+        if (parent != 0u && xd_table_container(ps, parent) && !xd_allowed_in_table(ps, parent, tag_off, tag_len)) {
+            idx = xd_insert_node(ps, parent);
+        } else {
+            idx = xd_new_node(ps, parent);
+        }
         if (idx == XD_NONE) return 0;
         ps->nodes[idx].tag_off = tag_off;
         ps->nodes[idx].tag_len = tag_len;

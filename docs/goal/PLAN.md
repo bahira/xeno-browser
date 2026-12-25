@@ -1,46 +1,33 @@
-# GOAL 2026-12-25 — Rendre XENO-Browser utilisable par des agents (MCP)
+# GOAL 2026-12-25 (2) — Production-ready : XL-Engine P0/P3 + serveur MCP
 
-**Objectif** : exposer XENO-Browser aux agents LLM via un serveur MCP minimal (stdio JSON-RPC 2.0, stdlib uniquement) qui enveloppe l'API HTTP locale token-authentifiée existante (`X-Xeno-Token`, SSRF IP pinning), avec tests, doc de lancement headless, et QA verte. Pas de push sans approbation.
+> Remplace le plan GOAL précédent (MCP initial, livré et poussé : issues #27–#32, commits `1bc2d69`..`853b1fd`).
+
+**Objectif** : rendre « production ready » les deux sous-systèmes construits aujourd'hui, avec un périmètre borné et vérifiable : les briques moteur C99 (`xl_dom`, `xl_paint`) et le serveur MCP (`mcp_server.py`). Ce n'est pas une promesse de parité navigateur : les phases P1+ du moteur restent planifiées dans `docs/XL_ENGINE_PLAN.md`.
 
 ## Milestones
 
 | # | Milestone | Quick win | Done criterion |
 |---|---|---|---|
-| M1 | Inventaire vérifié de l'API HTTP locale | ✅ | `docs/goal/M1-api-surface.md` : chaque route `/api/` de `xeno_browser.py` avec méthode, auth token oui/non, body max, forme de la réponse, `fichier:ligne` à l'appui |
-| M2 | Contrat du protocole MCP (stdio) | ✅ | `docs/goal/M2-mcp-protocol.md` : messages JSON-RPC exacts `initialize` / `tools/list` / `tools/call`, négociation de version, codes d'erreur, forme des résultats |
-| M3 | `mcp_server.py` (stdlib, aucune dépendance) | | `python mcp_server.py --self-check` passe ; outils `xeno_health`, `xeno_navigate`, `xeno_prefetch`, `xeno_search`, `xeno_xvm_stats`, `xeno_sessions` ; token via `XENO_API_TOKEN` ou `--token` |
-| M4 | Tests `tests/test_mcp_server.py` | | Handshake, `tools/list`, `tools/call` OK contre une fausse API locale, token manquant → erreur MCP propre, outil inconnu → erreur, API down → erreur sans crash ; `pytest tests/test_mcp_server.py` vert |
-| M5 | Doc d'usage agent + headless | | `README.md` : section « Agent / MCP » avec lancement serveur headless (`--port`) + config du serveur MCP |
-| M6 | QA complète + commit local | | `pytest` complet vert, `ruff` 0, `mypy` 0 sur les fichiers touchés, commit local (pas de push) |
+| M1 | Robustesse C : fuzz déterministe `xl_dom` / `xl_paint` | ✅ | Test paramétré (~200 entrées adversariales seedées : bytes aléatoires, HTML tronqué à chaque position, entités/attributs cassés, NUL, UTF-8 invalide, nesting > cap, géométries NaN/∞) : aucun crash, invariants tenus, tout correctif découvert est appliqué et testé |
+| M2 | Packaging & release des kernels moteur | ✅ | `xeno-browser.spec` embarque `xl_dom`/`xl_paint` ; `release-binaries.yml` les build sur les 3 OS ; YAML/JSON valides |
+| M3 | HTML : foster parenting (contenu de table) | | `<table>text<b>x</b><tr><td>y</td></tr></table>` place texte et `<b>` avant la table (comme les navigateurs), `<td>` reste dans la table ; tests dédiés |
+| M4 | MCP production : boucle stdio testée en subprocess + polish | | `pytest` lance le vrai process `mcp_server.py` (fausse API locale), échange initialize/tools/list/tools/call sur stdin/stdout ; EOF propre, `--version`, pas de traceback sur pipe cassé |
+| M5 | Docs + QA complète + commit local | | README/plan à jour, `pytest` complet vert, ruff 0, mypy 0, commit local (pas de push sans approbation) |
 
 ## Séquencement
-M1 ∥ M2 (subagents en parallèle) → M3 → M4 → M5 → M6.
+M1 (moi, C) ∥ M4 (subagent, Python) → M3 (moi, C ; même fichier que M1 donc séquentiel) → M2 (moi, spec/CI) → M5.
 
 ## Règles
-- Faits vérifiés seulement ; chaque chiffre vient d'un run, jamais du texte.
-- Subagents : périmètres non chevauchants, findings écrits dans `docs/goal/M*.md`.
-- Revue socratique de chaque livrable avant acceptation (Q/A/résolution consignés dans le fichier du milestone).
+- Chiffres mesurés uniquement ; tout écart est documenté dans `docs/XL_ENGINE_PLAN.md` ou `docs/goal/M4-mcp-production.md`.
+- Revue socratique de chaque livrable de subagent avant acceptation.
 - Pas de push, pas de PR sans approbation explicite.
 
 ## Ledger
 
 | # | Statut | Vérifié | Risque résiduel |
 |---|---|---|---|
-| M1 | ✅ | `docs/goal/M1-api-surface.md` : toutes les routes GET/POST avec token, caps, formes, `fichier:ligne` ; revue socratique §4, spot-checks orchestrateur OK | Formes de réponses lues dans le code, pas exécutées |
-| M2 | ✅ | `docs/goal/M2-mcp-protocol.md` : framing, messages, versions, erreurs, citations `[V]`/`[NV]` ; revue socratique §9 | Client modern-only strict incompatible (accepté) |
-| M3 | ✅ | `mcp_server.py` (stdlib, 6 outils) ; `--self-check` OK ; réconcilié avec le profil M2 | Outils non testés contre le vrai browser (seulement une fausse API) |
-| M4 | ✅ | `tests/test_mcp_server.py` : 10 tests (handshake, versions, outils, token invalide, API down, erreurs JSON-RPC, troncature) | Pas de test end-to-end avec le process browser réel |
-| M5 | ✅ | `README.md` section « Agent Usage (MCP) » : lancement headless, config client, liste d'outils, note sécurité | Exemples non exécutés dans un vrai client MCP |
-| M6 | ✅ | `116 passed`, `ruff` 0, `mypy` 0 sur les 5 fichiers touchés ; commit local (pas de push) | Aucun push sans approbation |
-
-## Bilan final
-
-| Milestone | Statut | Ce qui a été vérifié | Risque résiduel |
-|---|---|---|---|
-| M1 inventaire API | ✅ | Lecture du code + tests, citations fichier:ligne | Pas de run HTTP |
-| M2 contrat MCP | ✅ | Pages officielles citées, JSON-RPC 2.0 | Versions legacy anciennes non relues |
-| M3 serveur MCP | ✅ | Self-check local + tests unitaires | Pas de test avec le browser réel |
-| M4 tests | ✅ | 10 tests verts contre une fausse API locale | Token réel non exercé |
-| M5 doc | ✅ | README mis à jour | Config MCP non testée dans un client réel |
-| M6 QA + commit | ✅ | Suite complète + linters | Non poussé (attente approbation) |
-
+| M1 | ✅ | `tests/test_xl_fuzz.py` (4 tests, ~250 entrées adversariales seedées) : aucun crash, invariants dump/nodes, tout-ou-rien du buffer de sortie ; a trouvé et fait corriger l'échappement des contrôles whitespace dans les valeurs d'attribut (`&#10;` etc.) | Fuzz déterministe, pas de fuzzer aléatoire continu |
+| M2 | ✅ | `xeno-browser.spec` embarque `xl_dom`/`xl_paint` (3 plateformes) ; `release-binaries.yml` les build sur les 3 OS ; YAML valide + syntaxe spec OK | Pas de build PyInstaller complet exécuté localement |
+| M3 | ✅ | Foster parenting `<table>` (texte, `<b>`, `<div>` déplacés avant la table ; whitespace reste dedans ; `<td>` conteneur normal) + tests dédiés | Pas d'adoption agency ni de tags implicites html/head/body |
+| M4 | ✅ | Boucle stdio réelle en subprocess, broken pipe, EOF, `--version`, redaction du token (succès + erreur), UTF-8 forcé : 22 tests, revérifiés par le lead ; revue socratique dans `docs/goal/M4-mcp-production.md` §5 | Client MCP tiers non testé ; POSIX/Ctrl+C non exécutés |
+| M5 | ✅ | **153 passed**, ruff 0, mypy 0 sur 10 fichiers ; commit local (pas de push sans approbation) | Rien de poussé |

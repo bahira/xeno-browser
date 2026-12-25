@@ -101,6 +101,19 @@ def test_duplicate_attributes_keep_first():
     assert dump('<p class="a" class="b" ID=x id=y>t</p>') == '<p class="a" id="x">t</p>\n'
 
 
+def test_table_foster_parenting():
+    assert dump("<table>text<b>x</b><tr><td>y</td></tr></table>") == (
+        "text\n<b>x</b>\n<table>\n  <tr>\n    <td>y</td>\n  </tr>\n</table>\n"
+    )
+    assert dump("<table><div>z</div><tr><td>y</td></tr></table>") == (
+        "<div>z</div>\n<table>\n  <tr>\n    <td>y</td>\n  </tr>\n</table>\n"
+    )
+    # whitespace-only text stays inside the table; cells stay normal containers
+    assert dump("<table> <tr><td>y</td></tr> </table>").startswith("<table>\n")
+    cell = dump("<table><tr><td><b>k</b></td></tr></table>")
+    assert cell.index("<td>") < cell.index("<b>k</b>") < cell.index("</td>")
+
+
 def test_whitespace_collapsed():
     assert dump("<p>  a\n\t b  </p>") == "<p>a b</p>\n"
 

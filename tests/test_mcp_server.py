@@ -1,7 +1,10 @@
 import json
 import os
+import queue
+import subprocess
 import sys
 import threading
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -39,9 +42,14 @@ class _FakeApi(BaseHTTPRequestHandler):
         if not self._authorized():
             return
         if self.path.startswith("/api/health"):
-            self._send(200, {"status": "ok", "version": "6.7.0"})
+            # Echoes the token in a 200 body: the server must redact it before the client sees it.
+            self._send(200, {"status": "ok", "version": "6.7.0", "echo": self.headers.get("X-Xeno-Token")})
+        elif self.path == "/api/echo-token":
+            # Deliberately echoes the secret in an error body: the client must redact it.
+            self._send(500, {"error": f"bad header X-Xeno-Token: {self.headers.get('X-Xeno-Token')}"})
         elif self.path.startswith("/api/search"):
-            self._send(200, {"results": [{"url": "https://xeno.local/a", "score": 0.9}]})
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("q", [""])[0]
+            self._send(200, {"results": [{"url": "https://xeno.local/a", "score": 0.9}], "query": q})
         elif self.path == "/api/xvm":
             self._send(200, {"resident_bytes": 128, "pages": 1})
         elif self.path == "/api/sessions":
@@ -233,3 +241,154 @@ def test_large_results_are_truncated(fake_api):
     text = _call(srv, "xeno_xvm_stats")["result"]["content"][0]["text"]
     assert len(text) < mcp_server.MAX_TOOL_TEXT + 200
     assert "truncated" in text
+
+
+# -- real stdio transport (subprocess) --------------------------------------
+
+
+def _spawn_stdio(base_url, token=TOKEN, extra_env=None):
+    env = dict(os.environ)
+    env.pop("PYTHONIOENCODING", None)  # prove the server forces UTF-8 itself
+    env.update(extra_env or {})
+    return subprocess.Popen(
+        [sys.executable, "mcp_server.py", "--token", token, "--base-url", base_url],
+        cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+    )
+
+
+def _pump_stdout(proc):
+    """Read the child's stdout on a thread so tests can wait with a timeout instead of blocking."""
+    q: queue.Queue[bytes] = queue.Queue()
+    stdout = proc.stdout
+    assert stdout is not None
+
+    def _pump():
+        for line in stdout:
+            q.put(line)
+        q.put(b"")  # EOF marker
+
+    threading.Thread(target=_pump, daemon=True).start()
+    return q
+
+
+def _send(proc, msg):
+    stdin = proc.stdin
+    assert stdin is not None
+    stdin.write((json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8"))
+    stdin.flush()
+
+
+def _recv(q, timeout=30.0):
+    raw = q.get(timeout=timeout)
+    assert raw, "server closed stdout before answering"
+    return json.loads(raw.decode("utf-8"))
+
+
+def _shutdown(proc):
+    if proc.stdin is not None:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
+def test_stdio_subprocess_serves_real_jsonrpc_loop(fake_api):
+    proc = _spawn_stdio(fake_api)
+    try:
+        q = _pump_stdout(proc)
+        _send(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                     "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                                "clientInfo": {"name": "pytest", "version": "0"}}})
+        init = _recv(q)
+        assert init["id"] == 1
+        assert init["result"]["protocolVersion"] == "2025-06-18"
+        assert init["result"]["serverInfo"]["name"] == mcp_server.SERVER_NAME
+
+        _send(proc, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+        _send(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        listed = _recv(q)
+        assert listed["id"] == 2
+        assert "xeno_health" in {t["name"] for t in listed["result"]["tools"]}
+
+        _send(proc, {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                     "params": {"name": "xeno_health", "arguments": {}}})
+        health = _recv(q)
+        assert health["id"] == 3
+        assert health["result"]["isError"] is False
+        assert '"status": "ok"' in health["result"]["content"][0]["text"]
+        assert TOKEN not in json.dumps([init, listed, health])  # never on stdout
+    finally:
+        _shutdown(proc)
+    assert proc.returncode == 0
+
+
+def test_stdio_eof_on_stdin_exits_zero(fake_api):
+    proc = _spawn_stdio(fake_api)
+    assert proc.stdin is not None
+    proc.stdin.close()
+    assert proc.wait(timeout=30) == 0
+
+
+def test_stdio_closed_stdout_exits_cleanly(fake_api):
+    proc = _spawn_stdio(fake_api)
+    assert proc.stdout is not None
+    proc.stdout.close()  # client stops reading: the next write hits a broken pipe
+    _send(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+    _shutdown(proc)
+    assert proc.returncode == 0
+    stderr_pipe = proc.stderr
+    assert stderr_pipe is not None
+    stderr = stderr_pipe.read().decode("utf-8", errors="replace")
+    assert "Traceback" not in stderr
+    assert TOKEN not in stderr
+
+
+def test_version_flag_prints_name_and_version():
+    out = subprocess.run([sys.executable, "mcp_server.py", "--version"], cwd=ROOT,
+                         capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0
+    assert out.stdout.strip() == f"{mcp_server.SERVER_NAME} {mcp_server.SERVER_VERSION}"
+
+
+def test_token_never_leaks_in_api_error(fake_api):
+    api = mcp_server.XenoApi(fake_api, TOKEN, timeout=5.0)
+    with pytest.raises(mcp_server.ApiError) as excinfo:
+        api.get("/api/echo-token")
+    message = str(excinfo.value)
+    assert TOKEN not in message
+    assert "***" in message
+
+
+def test_token_never_leaks_in_successful_tool_result(fake_api):
+    srv = mcp_server.McpServer(api=_api(fake_api))
+    resp = _call(srv, "xeno_health")
+    text = resp["result"]["content"][0]["text"]
+    assert resp["result"]["isError"] is False
+    assert TOKEN not in text
+    assert "***" in text  # the nominal path is redacted too, not only HTTP errors
+
+
+@pytest.mark.parametrize("extra_env", [None, {"PYTHONIOENCODING": "cp1252"}],
+                         ids=["no-env", "legacy-cp1252-console"])
+def test_stdio_roundtrips_non_ascii(fake_api, extra_env):
+    # This host already defaults pipes to UTF-8, so the cp1252 case is what proves that
+    # _force_utf8_stdio() wins over a legacy console encoding.
+    query = "café 日本語"
+    proc = _spawn_stdio(fake_api, extra_env=extra_env)
+    try:
+        q = _pump_stdout(proc)
+        _send(proc, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                     "params": {"name": "xeno_search", "arguments": {"query": query}}})
+        resp = _recv(q)
+        text = resp["result"]["content"][0]["text"]
+        assert resp["result"]["isError"] is False
+        assert query in text  # stdin decoded and stdout encoded as UTF-8 by the server itself
+    finally:
+        _shutdown(proc)
+    assert proc.returncode == 0

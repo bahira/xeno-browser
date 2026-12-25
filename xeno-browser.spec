@@ -11,6 +11,8 @@ if sys.platform == "win32":
         ("kernels/xl_browser.dll", "kernels"),
         ("kernels/xl_html_shield.dll", "kernels"),
         ("kernels/xeno_media.dll", "kernels"),
+        ("kernels/xl_dom.dll", "kernels"),
+        ("kernels/xl_paint.dll", "kernels"),
     ]
     _console = False
     _icon = ["assets/xeno_browser.ico"]
@@ -20,6 +22,8 @@ elif sys.platform == "darwin":
         ("kernels/libxl_browser.dylib", "kernels"),
         ("kernels/libxl_html_shield.dylib", "kernels"),
         ("kernels/libxeno_media.dylib", "kernels"),
+        ("kernels/libxl_dom.dylib", "kernels"),
+        ("kernels/libxl_paint.dylib", "kernels"),
     ]
     _console = False
     _icon = None
@@ -29,6 +33,8 @@ else:
         ("kernels/libxl_browser.so", "kernels"),
         ("kernels/libxl_html_shield.so", "kernels"),
         ("kernels/libxeno_media.so", "kernels"),
+        ("kernels/libxl_dom.so", "kernels"),
+        ("kernels/libxl_paint.so", "kernels"),
     ]
     _console = True
     _icon = None

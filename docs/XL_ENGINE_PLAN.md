@@ -1,6 +1,6 @@
 # XL-Engine — moteur de rendu maison (style Servo)
 
-**Statut** : plan 2026-12-25. Première brique livrée : `kernels/xl_dom.c` (HTML → DOM).
+**Statut** : plan 2026-12-25. Briques livrées : P0 `kernels/xl_dom.c` (HTML → DOM, entités HTML4 complètes, foster parenting de table), spike P3 `kernels/xl_paint.c` (boîtes RGBA), aperçu `tools/xl_engine_preview.py`, fuzz déterministe `tests/test_xl_fuzz.py`, bench `benchmarks/bench_xl_dom.py`. Les deux kernels sont packagés dans `xeno-browser.spec` et buildés par `release-binaries.yml`.
 **Principe** : posséder toute la chaîne de rendu en C99 natif, réutiliser ce qui existe déjà dans XENO, et n'emprunter que ce qui coûterait des années (moteur JS).
 
 ## Non-objectifs (honnêtes)

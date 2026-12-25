@@ -9,6 +9,7 @@ Usage:
   python mcp_server.py --token <X-Xeno-Token> [--base-url http://127.0.0.1:8780]
   XENO_API_TOKEN=... python mcp_server.py
   python mcp_server.py --self-check
+  python mcp_server.py --version
 
 Never logs to stdout (that is the MCP channel): diagnostics go to stderr.
 """
@@ -169,6 +170,10 @@ class XenoApi:
         self.token = token
         self.timeout = timeout
 
+    def redact(self, text: str) -> str:
+        """Keep the token out of every message or tool result sent to the client."""
+        return text.replace(self.token, "***") if self.token else text
+
     def _request(self, method: str, path: str, payload: Optional[Dict[str, Any]] = None) -> Any:
         url = self.base_url + path
         data = None
@@ -182,9 +187,9 @@ class XenoApi:
                 return json.loads(resp.read().decode("utf-8", errors="replace"))
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace")[:500]
-            raise ApiError(f"HTTP {exc.code} on {path}: {body or exc.reason}") from exc
+            raise ApiError(self.redact(f"HTTP {exc.code} on {path}: {body or exc.reason}")) from exc
         except urllib.error.URLError as exc:
-            raise ApiError(f"Cannot reach XENO-Browser API at {self.base_url} ({exc.reason}); is the browser running with --port?") from exc
+            raise ApiError(self.redact(f"Cannot reach XENO-Browser API at {self.base_url} ({exc.reason}); is the browser running with --port?")) from exc
 
     def get(self, path: str) -> Any:
         return self._request("GET", path)
@@ -306,9 +311,12 @@ class McpServer:
                 return self._result(msg_id, {"content": [{"type": "text", "text": "API client not configured"}], "isError": True})
             try:
                 text = call_tool(self.api, name, args)
-                return self._result(msg_id, {"content": [{"type": "text", "text": text}], "isError": False})
+                is_error = False
             except (ApiError, ValueError) as exc:
-                return self._result(msg_id, {"content": [{"type": "text", "text": str(exc)}], "isError": True})
+                text = str(exc)
+                is_error = True
+            # Single choke point: no tool text (success or error) reaches the client unredacted.
+            return self._result(msg_id, {"content": [{"type": "text", "text": self.api.redact(text)}], "isError": is_error})
         return self._error(msg_id, -32601, f"Method not found: {method}")
 
     def handle_line(self, line: str) -> Optional[Dict[str, Any]]:
@@ -346,11 +354,62 @@ def _self_check() -> int:
     return 0
 
 
+def _force_utf8_stdio() -> None:
+    """MCP stdio is UTF-8; Windows consoles default to a legacy code page.
+
+    Guards for replaced streams (pytest capture, StringIO) that have no reconfigure.
+    """
+    for stream in (sys.stdin, sys.stdout):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            pass
+
+
+def _silence_stdout() -> None:
+    """Point fd 1 at devnull so the interpreter's shutdown flush cannot re-raise BrokenPipeError."""
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+        os.close(devnull)
+    except (OSError, ValueError):
+        pass
+
+
+def _serve_stdio(srv: McpServer) -> int:
+    """The real transport loop: newline-delimited JSON-RPC on stdin/stdout.
+
+    EOF on stdin and a closed stdout pipe both mean "client is gone": exit 0 quietly.
+    """
+    while True:
+        try:
+            line = sys.stdin.readline()
+        except (OSError, ValueError):
+            return 0
+        if not line:
+            return 0
+        resp = srv.handle_line(line)
+        if resp is None:
+            continue
+        try:
+            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+        except (BrokenPipeError, OSError):
+            _silence_stdout()
+            return 0
+
+
 def main(argv: Optional[List[str]] = None) -> int:
+    _force_utf8_stdio()
     ap = argparse.ArgumentParser(description="Minimal MCP stdio server for XENO-Browser")
     ap.add_argument("--base-url", default="http://127.0.0.1:8780", help="XENO-Browser API base URL")
     ap.add_argument("--token", default=os.environ.get("XENO_API_TOKEN", ""), help="X-Xeno-Token (or XENO_API_TOKEN)")
     ap.add_argument("--timeout", type=float, default=30.0)
+    ap.add_argument("--version", action="version", version=f"{SERVER_NAME} {SERVER_VERSION}",
+                    help="Print server name and version to stdout, then exit")
     ap.add_argument("--self-check", action="store_true", help="Validate message handling locally, no network")
     args = ap.parse_args(argv)
 
@@ -362,12 +421,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     srv = McpServer(api=XenoApi(args.base_url, args.token, timeout=args.timeout))
     print(f"{SERVER_NAME} {SERVER_VERSION} ready on stdio -> {args.base_url}", file=sys.stderr)
-    for line in sys.stdin:
-        resp = srv.handle_line(line)
-        if resp is not None:
-            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
-            sys.stdout.flush()
-    return 0
+    return _serve_stdio(srv)
 
 
 if __name__ == "__main__":
