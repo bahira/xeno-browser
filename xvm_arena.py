@@ -282,7 +282,7 @@ class XVMPageArena:
     def put(self, url: str, page_obj: Dict[str, Any]) -> Dict[str, Any]:
         raw = json.dumps(page_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         digest = hashlib.sha256(raw).hexdigest()
-        comp = zlib.compress(raw, level=6)
+        comp = zlib.compress(raw, level=1)
         title = str(page_obj.get("title", url))
         preview = " ".join(str(b.get("text", ""))[:180] for b in (page_obj.get("blocks") or [])[:12])
         from xvm_mmap_vault import embed_text_64
