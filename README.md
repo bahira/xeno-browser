@@ -1,6 +1,6 @@
 <div align="center">
 
-# XENO-Browser v6.7+
+# XENO-Browser v6.8+
 
 **Auto-Hybrid Hyper-Accelerated Desktop & Media Browser — 3 Native C99 Runtimes (`XL` + `XENO-MEDIA v2`) · `XVM mmap` · Split-View · PDF Reader · Offline Pins · E2E Sync · Windows DWM Dark Mode**
 
@@ -13,7 +13,7 @@
 
 **[Download Binaries (`bahira.github.io/xeno-browser`)](https://bahira.github.io/xeno-browser/)** · **[Quickstart](#quickstart)** · **[XENO vs Chrome Benchmark](#xeno-browser-v41-vs-chrome--threejs-webgl)** · **[Architecture](#architecture)** · **[Modular Extensions](#modular-extension-system)** · **[Honest Limits](#honest-limits--webgl--threejs)**
 
-![XENO-Browser v6.7+ Animated Showcase](assets/xeno_demo.gif)
+![XENO-Browser v6.8+ Animated Showcase](assets/xeno_demo.gif)
 
 </div>
 

@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="description" content="Lightweight hybrid browser with live XENO-PDF-SHIELD, OpenType GSUB-SHIELD, XMVP, and H264-BIPRED-CNN.">
-  <title>XENO-Browser v6.7+ — Hybrid Browser, PDF-SHIELD &amp; GSUB-SHIELD</title>
+  <title>XENO-Browser v6.8+ - Hybrid Browser, PDF-SHIELD &amp; GSUB-SHIELD</title>
   
   <style>
 :root {
@@ -410,7 +410,7 @@ footer a { color: var(--text-muted); }
   <main class="wrap" id="top">
     
 <section class="hero" style="margin-top:0">
-  <div class="eyebrow">XENO-Browser v6.7+ &middot; PDF-SHIELD (M6) &middot; GSUB-SHIELD (M7) &middot; XMVP (M8)</div>
+  <div class="eyebrow">XENO-Browser v6.8+ &middot; PDF-SHIELD (M6) &middot; GSUB-SHIELD (M7) &middot; XMVP (M8)</div>
   <h1>Lightweight Hybrid Browser with <span class="grad">Shaped Security</span> &amp; C99 Kernels</h1>
   <p class="hero-sub">
     Strips 88&ndash;98.5% bloat with native C99 kernels &amp; persistent <code>XVM</code> mmap vault while handing live WebGL/auth tabs to Chromium/WebView2.
@@ -504,6 +504,16 @@ footer a { color: var(--text-muted); }
       <h3>M8 &middot; XMVP + H264-CNN</h3>
       <p>Zero-residual 720p <code>XMVP</code> (<code>20 B/frame</code>, <code>5 694 FPS</code> unpack) plus ITU-T H.264 &sect;8.4.2.3.2 integer <code>conv3x3</code> at <strong>0.78 ms/layer</strong> (<code>83.7 Mpx/s</code>, 0 diff).</p>
       <span class="pill purp">0-diff integer</span>
+    </div>
+  </div>
+  <div class="card" style="margin-top:1rem">
+    <h3>v6.8.0 XL-Engine P0/P3, MCP Agents &amp; Speed (<code>2026-12-25</code>)</h3>
+    <p>New C99 <code>xl_dom</code> HTML&rarr;DOM parser (full HTML4 entities, table foster parenting, deterministic adversarial fuzzing) and <code>xl_paint</code> RGBA box painter with a wireframe preview pipeline; a zero-dependency <strong>MCP stdio server</strong> (<code>mcp_server.py</code>) exposing the local token API to agents (navigate/search/XVM/sessions, HTML artifact render, native lane) with an OpenCode project config; and measured speed-ups: XL AABB bridge <code>-54%</code> via zero-copy buffers, XVM page store at <code>zlib</code> level 1 (<code>3.3x</code> faster pack, <code>arena.put</code> <code>12.3 ms</code>), plus the <code>XBIN</code> generic byte-stream lane.</p>
+    <div class="pill-row">
+      <span class="pill ok">153/153 pytest</span>
+      <span class="pill info">ruff 0 &middot; mypy 0</span>
+      <span class="pill purp">MCP stdio server</span>
+      <span class="pill warn">XL-Engine P0</span>
     </div>
   </div>
   <div class="card" style="margin-top:1rem">

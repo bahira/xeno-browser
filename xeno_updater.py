@@ -22,7 +22,7 @@ import urllib.request
 from typing import Any, Dict, List, Tuple
 
 REPO = "bahira/xeno-browser"
-CURRENT_VERSION = "v6.7.0"
+CURRENT_VERSION = "v6.8.0"
 USER_AGENT = f"XENO-Browser/{CURRENT_VERSION} (+https://github.com/{REPO})"
 
 ALLOWED_UPDATE_HOSTS = frozenset({
