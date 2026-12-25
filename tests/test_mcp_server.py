@@ -55,9 +55,12 @@ class _FakeApi(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         payload = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
         if self.path == "/api/navigate":
-            self._send(200, {"url": payload.get("url"), "title": "T", "blocks": [{"tag": "p", "text": "hello"}]})
+            self._send(200, {"url": payload.get("url"), "title": "T", "fetch_ms": 1.5,
+                             "blocks": [{"tag": "p", "text": 'hello <script>alert("x")</script>'}]})
         elif self.path == "/api/prefetch":
             self._send(200, {"queued": True})
+        elif self.path == "/api/open-native":
+            self._send(200, {"opened": True, "url": payload.get("url")})
         else:
             self._send(404, {"error": "not found"})
 
@@ -109,7 +112,7 @@ def test_initialize_negotiates_known_version_and_lists_tools():
 
     tools = _req(srv, {"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
     names = {t["name"] for t in tools["result"]["tools"]}
-    assert names == {"xeno_health", "xeno_navigate", "xeno_prefetch", "xeno_search", "xeno_xvm_stats", "xeno_sessions"}
+    assert names == {"xeno_health", "xeno_navigate", "xeno_prefetch", "xeno_search", "xeno_xvm_stats", "xeno_open_native", "xeno_sessions"}
     for t in tools["result"]["tools"]:
         assert t["inputSchema"]["type"] == "object"
 
@@ -183,6 +186,43 @@ def test_unhandled_dispatch_exception_becomes_internal_error(monkeypatch):
     resp = _line(srv, json.dumps(req))
     assert resp["error"]["code"] == -32603
     assert "boom" in resp["error"]["message"]
+
+
+def test_navigate_default_render_is_text_without_artifact(fake_api):
+    srv = mcp_server.McpServer(api=_api(fake_api))
+    resp = _call(srv, "xeno_navigate", {"url": "https://example.com/x"})
+    text = resp["result"]["content"][0]["text"]
+    assert resp["result"]["isError"] is False
+    assert "artifact_path" not in text
+
+
+def test_navigate_html_render_writes_escaped_artifact(fake_api, tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    srv = mcp_server.McpServer(api=_api(fake_api))
+    resp = _call(srv, "xeno_navigate", {"url": "https://example.com/x", "render": "html"})
+    assert resp["result"]["isError"] is False
+    summary = json.loads(resp["result"]["content"][0]["text"])
+    assert summary["url"] == "https://example.com/x"
+    artifact = summary["artifact_path"]
+    assert artifact.startswith(str(tmp_path))
+    assert os.path.isfile(artifact)
+    page = open(artifact, encoding="utf-8").read()
+    assert 'hello &lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;' in page  # content escaped
+    assert "<script>alert" not in page
+
+
+def test_invalid_render_value_is_a_tool_error(fake_api):
+    srv = mcp_server.McpServer(api=_api(fake_api))
+    resp = _call(srv, "xeno_navigate", {"url": "https://example.com/x", "render": "pdf"})
+    assert resp["result"]["isError"] is True
+    assert "render" in resp["result"]["content"][0]["text"]
+
+
+def test_open_native_tool(fake_api):
+    srv = mcp_server.McpServer(api=_api(fake_api))
+    resp = _call(srv, "xeno_open_native", {"url": "https://example.com/live"})
+    assert resp["result"]["isError"] is False
+    assert "https://example.com/live" in resp["result"]["content"][0]["text"]
 
 
 def test_large_results_are_truncated(fake_api):

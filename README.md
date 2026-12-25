@@ -156,7 +156,7 @@ MCP client config:
 }
 ```
 
-Tools exposed: `xeno_health`, `xeno_navigate`, `xeno_prefetch`, `xeno_search` (semantic history, max 8 results), `xeno_xvm_stats`, `xeno_sessions`. Tool failures come back as `isError: true` with a readable message; unknown tools are JSON-RPC `-32602`.
+Tools exposed: `xeno_health`, `xeno_navigate` (`render: "html"` writes a fully escaped HTML artifact and returns its path), `xeno_prefetch`, `xeno_search` (semantic history, max 8 results), `xeno_xvm_stats`, `xeno_open_native` (real WebView2 lane), `xeno_sessions`. Tool failures come back as `isError: true` with a readable message; unknown tools are JSON-RPC `-32602`.
 
 Protocol profile: legacy MCP era (`initialize` handshake), accepting `2025-11-25` and `2025-06-18`; modern (2026-07-28) clients fall back automatically. Details and citations: `docs/goal/M2-mcp-protocol.md`. The API surface it wraps is inventoried in `docs/goal/M1-api-surface.md`.
 

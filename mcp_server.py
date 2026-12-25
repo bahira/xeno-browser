@@ -16,9 +16,12 @@ Never logs to stdout (that is the MCP channel): diagnostics go to stderr.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import html
 import json
 import os
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -49,6 +52,11 @@ TOOLS: List[Dict[str, Any]] = [
                 "scroll_y": {"type": "number", "description": "Viewport scroll offset (default 0)"},
                 "view_h": {"type": "number", "description": "Viewport height for visibility culling (default 820)"},
                 "bypass_cache": {"type": "boolean", "description": "Skip the XVM warm cache (default false)"},
+                "render": {
+                    "type": "string",
+                    "enum": ["text", "html"],
+                    "description": "text (default) returns the full document JSON; html writes a safe HTML artifact file and returns its path",
+                },
             },
             "required": ["url"],
             "additionalProperties": False,
@@ -82,6 +90,16 @@ TOOLS: List[Dict[str, Any]] = [
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
+        "name": "xeno_open_native",
+        "description": "Open a URL in XENO-Browser's real native WebView2 window (live web lane) and return whether it opened.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"url": {"type": "string", "description": "http(s) URL to open natively"}},
+            "required": ["url"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "xeno_sessions",
         "description": "Recent browser sessions recorded by the session recorder.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
@@ -97,6 +115,50 @@ def _truncate(text: str, limit: int = MAX_TOOL_TEXT) -> str:
     if len(text) <= limit:
         return text
     return text[:limit] + f"\n[... truncated: {len(text) - limit} chars; use a narrower request ...]"
+
+
+_ARTIFACT_TAGS = {"p", "h1", "h2", "h3", "h4", "li", "blockquote", "pre", "code"}
+_ARTIFACT_CSS = (
+    "body{background:#06070a;color:#e7e5e4;font:16px/1.6 system-ui,sans-serif;max-width:860px;margin:0 auto;padding:32px}"
+    "header{border-bottom:1px solid #3f3a2f;margin-bottom:24px}h1{color:#e0b05c;font-size:1.6em}"
+    ".url{color:#8a8578;font-size:.85em;word-break:break-all}pre{background:#12141a;padding:12px;overflow:auto}"
+    "blockquote{border-left:3px solid #e0b05c;margin-left:0;padding-left:16px;color:#c8c3b8}"
+)
+
+
+def _artifact_dir() -> str:
+    base = os.environ.get("LOCALAPPDATA")
+    path = os.path.join(base, "XENO-Browser", "artifacts") if base else os.path.join(tempfile.gettempdir(), "xeno-browser-artifacts")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def _write_artifact(doc: Dict[str, Any]) -> str:
+    """Render a navigated document as a self-contained, fully escaped HTML file; return its path."""
+    title = html.escape(str(doc.get("title") or doc.get("url") or "XENO page"))
+    url = html.escape(str(doc.get("url") or ""))
+    body = []
+    for block in doc.get("blocks") or []:
+        if not isinstance(block, dict):
+            continue
+        tag = str(block.get("tag", "p")).lower()
+        tag = tag if tag in _ARTIFACT_TAGS else "p"
+        body.append(f"<{tag}>{html.escape(str(block.get('text', '')))}</{tag}>")
+    page = (
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        f"<title>{title}</title><style>{_ARTIFACT_CSS}</style></head><body>"
+        f'<header><h1>{title}</h1><p class="url">{url}</p></header>'
+        + "\n".join(body)
+        + "</body></html>"
+    )
+    digest = hashlib.sha256((str(doc.get("url")) + title).encode("utf-8", "ignore")).hexdigest()[:16]
+    path = os.path.join(_artifact_dir(), digest + ".html")
+    try:
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(page)
+    except OSError as exc:
+        raise ApiError(f"Cannot write artifact {path}: {exc}") from exc
+    return path
 
 
 class XenoApi:
@@ -139,13 +201,24 @@ def call_tool(api: XenoApi, name: str, args: Dict[str, Any]) -> str:
         url = str(args.get("url", ""))
         if not url:
             raise ValueError("xeno_navigate: 'url' is required")
+        render = str(args.get("render", "text"))
+        if render not in ("text", "html"):
+            raise ValueError("xeno_navigate: 'render' must be 'text' or 'html'")
         payload = {
             "url": url,
             "scroll_y": float(args.get("scroll_y", 0.0)),
             "view_h": float(args.get("view_h", 820.0)),
             "bypass_cache": bool(args.get("bypass_cache", False)),
         }
-        return _truncate(json.dumps(api.post("/api/navigate", payload), ensure_ascii=False))
+        doc = api.post("/api/navigate", payload)
+        if render == "html":
+            if not isinstance(doc, dict):
+                raise ApiError("xeno_navigate: unexpected API response (not an object)")
+            summary = {k: doc.get(k) for k in ("url", "title", "from_xvm", "fetch_ms", "blocked_count", "bloat_stripped_pct", "link_count")}
+            summary["blocks"] = len(doc.get("blocks") or [])
+            summary["artifact_path"] = _write_artifact(doc)
+            return _truncate(json.dumps(summary, ensure_ascii=False))
+        return _truncate(json.dumps(doc, ensure_ascii=False))
     if name == "xeno_prefetch":
         url = str(args.get("url", ""))
         if not url:
@@ -158,6 +231,11 @@ def call_tool(api: XenoApi, name: str, args: Dict[str, Any]) -> str:
         return _truncate(json.dumps(api.get(f"/api/search?q={urllib.parse.quote(query)}"), ensure_ascii=False))
     if name == "xeno_xvm_stats":
         return _truncate(json.dumps(api.get("/api/xvm"), ensure_ascii=False))
+    if name == "xeno_open_native":
+        url = str(args.get("url", ""))
+        if not url:
+            raise ValueError("xeno_open_native: 'url' is required")
+        return _truncate(json.dumps(api.post("/api/open-native", {"url": url}), ensure_ascii=False))
     if name == "xeno_sessions":
         return _truncate(json.dumps(api.get("/api/sessions"), ensure_ascii=False))
     raise KeyError(name)
