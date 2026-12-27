@@ -8,6 +8,8 @@ kernels/*.dll
 kernels/*.dylib
 dist/
 build/
+native_host_rs/target/
+native_host_rs/sdk/
 out/
 logs/
 *.spec

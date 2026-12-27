@@ -17,6 +17,8 @@ Features:
 
 from __future__ import annotations
 
+from collections import OrderedDict
+from contextlib import contextmanager
 import ctypes
 import json
 import os
@@ -28,7 +30,17 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
+
+from xeno_tabs_state import (
+    clamp_reorder_target,
+    compute_drop_indicator_x,
+    compute_insert_index,
+    compute_locked_top_tab_widths,
+    next_active_after_close,
+    reconcile_tab_ops,
+    should_trigger_middle_close,
+)
 
 try:
     from xeno_daily_driver import normalize_origin as _dd_normalize_origin
@@ -189,6 +201,12 @@ def should_auto_reload_process_failed(
     return True, kept
 
 
+TRANSIENT_AUTO_RETRY_ERRORS = frozenset({
+    "ConnectionAborted",
+    "ConnectionReset",
+})
+
+
 def should_show_offline_error_page(
     ok: bool,
     url: str,
@@ -196,17 +214,59 @@ def should_show_offline_error_page(
     last_err_url: str,
     *,
     is_closing: bool = False,
+    nav_id: int = 0,
+    active_nav_id: int = 0,
 ) -> bool:
-    """Guard NavigateToString(offline error page) against teardown and recursion loops."""
+    """Guard NavigateToString(offline error page) against teardown, aborts, stale navs, and loops."""
     if ok or is_closing:
+        return False
+    if nav_id and active_nav_id and nav_id != active_nav_id:
         return False
     u_str = str(url or "")
     if not u_str.startswith(("http://", "https://")):
         return False
-    if str(err_status or "") == "OperationCanceled":
+    if str(err_status or "") in ("OperationCanceled", "ConnectionAborted"):
         return False
     if last_err_url and last_err_url == u_str:
         return False
+    return True
+
+
+def should_auto_retry_nav_error(
+    err_status: str,
+    target_url: str,
+    *,
+    is_closing: bool = False,
+    nav_id: int = 0,
+    active_nav_id: int = 0,
+    nav_committed: bool = False,
+    current_source: str = "",
+    recent_download: bool = False,
+    recent_user_stop: bool = False,
+    last_retry_url: str = "",
+    last_retry_ts: float = 0.0,
+    now_ts: float = 0.0,
+    cooldown_s: float = 8.0,
+) -> bool:
+    """Return True when a transient network error should silently auto-retry once."""
+    if is_closing or recent_download or recent_user_stop:
+        return False
+    status_s = str(err_status or "")
+    if status_s not in TRANSIENT_AUTO_RETRY_ERRORS:
+        return False
+    u_str = str(target_url or "")
+    if not u_str.startswith(("http://", "https://")):
+        return False
+    if nav_id and active_nav_id and nav_id != active_nav_id:
+        return False
+    if last_retry_url and last_retry_url == u_str and (now_ts - last_retry_ts) < cooldown_s:
+        return False
+    if status_s == "ConnectionAborted":
+        if nav_committed:
+            return False
+        src_s = str(current_source or "")
+        if src_s and src_s != "about:blank" and not src_s.startswith("data:text/html") and src_s != u_str:
+            return False
     return True
 
 
@@ -1329,6 +1389,7 @@ def _run_unified_win32_host_sta(
             ListBox,
             MessageBox,
             MessageBoxButtons,
+            MessageBoxDefaultButton,
             MessageBoxIcon,
             MouseButtons,
             Orientation,
@@ -1375,6 +1436,15 @@ def _run_unified_win32_host_sta(
     except Exception as exc:
         _netprof = None
         print(f"[xeno-host] xeno_network_profile unavailable: {exc}", flush=True)
+
+    _gsub_shield: Any = None
+    try:
+        import xeno_gsub_shield as _gsub_shield
+    except Exception:
+        _gsub_shield = None
+
+    phish_bypass_hosts: set[str] = set()
+    ipc_server_holder: List[Any] = [None]
 
     _clean_api_token = (api_token or "").strip()
 
@@ -1523,25 +1593,108 @@ def _run_unified_win32_host_sta(
     )
 
     fav_store = FaviconStore(os.path.join(profile_dir, "favicons"))
-    _bmp_cache: Dict[str, Any] = {}
+    _vec_bmp_cache: Dict[str, Any] = {}
+    _fav_bmp_cache: "OrderedDict[str, Any]" = OrderedDict()
+    _retired_bmps: List[Any] = []
+    _fav_inflight: Dict[str, List[Any]] = {}
+    _MAX_FAV_BMP_CACHE = 256
+
+    def _fav_cache_get(key: str) -> Any:
+        bmp = _fav_bmp_cache.get(key)
+        if bmp is not None:
+            _fav_bmp_cache.move_to_end(key)
+        return bmp
+
+    def _fav_cache_put(key: str, bmp: Any, *, replace: bool = False) -> Any:
+        if bmp is None:
+            return None
+        old = _fav_bmp_cache.get(key)
+        if old is not None and old is not bmp:
+            if not replace:
+                _fav_bmp_cache.move_to_end(key)
+                try:
+                    bmp.Dispose()
+                except Exception:
+                    pass
+                return old
+            _retired_bmps.append(old)
+        _fav_bmp_cache[key] = bmp
+        _fav_bmp_cache.move_to_end(key)
+        while len(_fav_bmp_cache) > _MAX_FAV_BMP_CACHE:
+            _ev_k, ev_bmp = _fav_bmp_cache.popitem(last=False)
+            if ev_bmp is not None:
+                _retired_bmps.append(ev_bmp)
+        return bmp
 
     def _png_to_bmp(png_bytes: Optional[bytes]) -> Any:
         if not png_bytes:
             return None
+        ms = None
+        tmp = None
         try:
             ms = MemoryStream(png_bytes)
-            return Bitmap(ms)
+            tmp = Bitmap(ms)
+            return Bitmap(tmp)
         except Exception:
             return None
+        finally:
+            if tmp is not None:
+                try:
+                    tmp.Dispose()
+                except Exception:
+                    pass
+            if ms is not None:
+                try:
+                    ms.Dispose()
+                except Exception:
+                    pass
 
     def _vec_bmp(name: str, rgb: Tuple[int, int, int] = COLOR_TEXT, sz: int = 16) -> Any:
         key = f"vec:{name}:{rgb}:{sz}"
-        if key in _bmp_cache:
-            return _bmp_cache[key]
+        if key in _vec_bmp_cache:
+            return _vec_bmp_cache[key]
         bmp = _png_to_bmp(render_vector_icon_png(name, size=px(sz), color=rgb))
         if bmp is not None:
-            _bmp_cache[key] = bmp
+            _vec_bmp_cache[key] = bmp
         return bmp
+
+    def _enable_double_buffer(ctrl: Any) -> None:
+        try:
+            from System.Reflection import BindingFlags
+            prop = ctrl.GetType().GetProperty(
+                "DoubleBuffered",
+                BindingFlags.Instance | BindingFlags.NonPublic,
+            )
+            if prop is not None:
+                prop.SetValue(ctrl, True, None)
+        except Exception:
+            pass
+
+    @contextmanager
+    def _freeze_redraw(ctrl: Any) -> Iterator[None]:
+        hwnd = 0
+        try:
+            if ctrl is None or ctrl.IsDisposed:
+                yield
+                return
+            ctrl.SuspendLayout()
+            if sys.platform == "win32" and ctrl.IsHandleCreated:
+                hwnd = int(ctrl.Handle.ToInt64())
+                if hwnd:
+                    ctypes.windll.user32.SendMessageW(ctypes.c_void_p(hwnd), 0x000B, 0, 0)
+        except Exception:
+            hwnd = 0
+        try:
+            yield
+        finally:
+            try:
+                if ctrl is not None and not ctrl.IsDisposed:
+                    if hwnd and sys.platform == "win32":
+                        ctypes.windll.user32.SendMessageW(ctypes.c_void_p(hwnd), 0x000B, 1, 0)
+                    ctrl.ResumeLayout(True)
+                    ctrl.Invalidate(True)
+            except Exception:
+                pass
 
     root = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
     icon_keepalive: List[Any] = []
@@ -1634,6 +1787,13 @@ def _run_unified_win32_host_sta(
     top_tabs_host = Panel()
     top_tabs_host.BackColor = c_bg
     top_tabs_host.Height = px(30)
+    _enable_double_buffer(top_tab_bar)
+    _enable_double_buffer(top_tabs_host)
+    drop_indicator = Panel()
+    drop_indicator.BackColor = c_brass
+    drop_indicator.Size = Size(max(2, px(2)), px(26))
+    drop_indicator.Visible = False
+    top_tabs_host.Controls.Add(drop_indicator)
     btn_top_scroll_l = make_btn("‹", 24, fg=c_muted, bg=c_side, height=28, font=f_small)
     btn_top_scroll_l.Visible = False
     btn_top_scroll_r = make_btn("›", 24, fg=c_muted, bg=c_side, height=28, font=f_small)
@@ -1656,6 +1816,7 @@ def _run_unified_win32_host_sta(
     bm_strip.FlowDirection = FlowDirection.LeftToRight
     bm_strip.WrapContents = False
     bm_strip.Padding = Padding(px(8), px(3), px(8), px(3))
+    _enable_double_buffer(bm_strip)
 
     load_bar = Panel()
     load_bar.Dock = DockStyle.Top
@@ -1740,6 +1901,7 @@ def _run_unified_win32_host_sta(
     sidebar_tabs_panel.FlowDirection = FlowDirection.TopDown
     sidebar_tabs_panel.WrapContents = False
     sidebar_tabs_panel.AutoScroll = True
+    _enable_double_buffer(sidebar_tabs_panel)
 
     sidebar_footer = Panel()
     sidebar_footer.Dock = DockStyle.Bottom
@@ -1919,8 +2081,21 @@ def _run_unified_win32_host_sta(
     layout_timers: List[Any] = []
     ws_buttons: Dict[str, Any] = {}
     closed_tabs: List[Dict[str, Any]] = []
+    _next_tab_id = [1]
+
+    def _alloc_tab_id() -> int:
+        tid = _next_tab_id[0]
+        _next_tab_id[0] = tid + 1
+        return tid
+
+    top_tab_widgets: Dict[int, Dict[str, Any]] = {}
+    side_tab_widgets: Dict[int, Dict[str, Any]] = {}
+    locked_tab_width: List[Optional[int]] = [None]
+    last_normal_tab_width: List[int] = [px(160)]
+    mid_down_tab_id: List[Optional[int]] = [None]
+    _dirty_tabs: Dict[int, Dict[str, Any]] = {}
     _refresh_timer = Timer()
-    _refresh_timer.Interval = 80
+    _refresh_timer.Interval = 50
     _refresh_pending = [False]
 
     def _flush_sidebar_refresh(_s: Any = None, _e: Any = None) -> None:
@@ -1928,12 +2103,27 @@ def _run_unified_win32_host_sta(
             return
         _refresh_timer.Stop()
         _refresh_pending[0] = False
-        refresh_sidebar_tabs()
+        if _dirty_tabs:
+            to_update = list(_dirty_tabs.values())
+            _dirty_tabs.clear()
+            for t_upd in to_update:
+                if t_upd.get("ws_id") == current_ws[0]:
+                    _update_single_tab_widget(t_upd)
+        else:
+            refresh_sidebar_tabs()
 
     _refresh_timer.Tick += _flush_sidebar_refresh
 
+    def schedule_tab_update(tab: Dict[str, Any]) -> None:
+        # In-place update for title/audio/loading changes: zero sibling rebuild!
+        tid = int(tab.get("id") or 0)
+        if tid:
+            _dirty_tabs[tid] = tab
+            if not _refresh_pending[0]:
+                _refresh_pending[0] = True
+                _refresh_timer.Start()
+
     def schedule_sidebar_refresh() -> None:
-        # Titles fire constantly on live sites (X, YouTube); coalesce full sidebar rebuilds.
         if not _refresh_pending[0]:
             _refresh_pending[0] = True
             _refresh_timer.Start()
@@ -2207,7 +2397,7 @@ def _run_unified_win32_host_sta(
 
     shield_handlers: List[Any] = []
 
-    def _attach_network_shield(core: Any, env: Any) -> None:
+    def _attach_network_shield(core: Any, env: Any, state_holder: Optional[Dict[str, Any]] = None) -> None:
         try:
             # Register ONLY targeted ad/tracker patterns so clean traffic (X.com tweets,
             # images, HLS videos, GraphQL, Three.js) runs at 100% native C++ speed with ZERO IPC/GIL overhead!
@@ -2227,7 +2417,10 @@ def _run_unified_win32_host_sta(
                 except Exception as exc:
                     print(f"[xeno-host] shield req error: {exc}", flush=True)
 
-            shield_handlers.append(_on_req)
+            if state_holder is not None:
+                state_holder.setdefault("_shield_handlers", []).append(_on_req)
+            else:
+                shield_handlers.append(_on_req)
             core.WebResourceRequested += _on_req
         except Exception as exc:
             print(f"[xeno-host] attach shield error: {exc}", flush=True)
@@ -2275,7 +2468,13 @@ def _run_unified_win32_host_sta(
         ("Tout sélectionner", lambda: url_box.SelectAll()),
     ])
 
-    def _attach_webview_context_menu(core: Any, env: Any, ws_id: str, private: bool = False) -> None:
+    def _attach_webview_context_menu(
+        core: Any,
+        env: Any,
+        ws_id: str,
+        private: bool = False,
+        state_holder: Optional[Dict[str, Any]] = None,
+    ) -> None:
         try:
             core.Settings.AreDefaultContextMenusEnabled = True
             core.Settings.AreDevToolsEnabled = True
@@ -2291,8 +2490,12 @@ def _run_unified_win32_host_sta(
                         link_uri = str(target.LinkUri or "")
                         if link_uri:
                             m_tab = env.CreateContextMenuItem("⚡ Ouvrir dans un nouvel onglet XENO", None, CoreWebView2ContextMenuItemKind.Command)
-                            m_tab.CustomItemSelected += (lambda u: (lambda _s2, _e2: add_tab(u, switch=True, ws_id=ws_id, private=private)))(link_uri)
+                            m_tab.CustomItemSelected += (lambda u: (lambda _s2, _e2: add_tab(u, switch=True, ws_id=ws_id, private=private, adjacent=True)))(link_uri)
                             items.Add(m_tab)
+
+                            m_bg = env.CreateContextMenuItem("↗ Ouvrir en arrière-plan", None, CoreWebView2ContextMenuItemKind.Command)
+                            m_bg.CustomItemSelected += (lambda u: (lambda _s2, _e2: add_tab(u, switch=False, ws_id=ws_id, private=private, adjacent=True)))(link_uri)
+                            items.Add(m_bg)
 
                             m_sp = env.CreateContextMenuItem("◫ Ouvrir le lien dans Split-View", None, CoreWebView2ContextMenuItemKind.Command)
 
@@ -2330,7 +2533,10 @@ def _run_unified_win32_host_sta(
                 except Exception as exc:
                     print(f"[xeno-host] context menu error: {exc}", flush=True)
 
-            shield_handlers.append(_on_ctx)
+            if state_holder is not None:
+                state_holder.setdefault("_shield_handlers", []).append(_on_ctx)
+            else:
+                shield_handlers.append(_on_ctx)
             core.ContextMenuRequested += _on_ctx
         except Exception as exc:
             print(f"[xeno-host] attach context menu error: {exc}", flush=True)
@@ -2354,8 +2560,9 @@ def _run_unified_win32_host_sta(
             return _vec_bmp("xeno_logo", COLOR_MUTED, 15)
         host = FaviconStore._host_key(url)
         key = f"fav:{eff_ws}:{host}"
-        if key in _bmp_cache:
-            return _bmp_cache[key]
+        cached = _fav_cache_get(key)
+        if cached is not None:
+            return cached
         return _vec_bmp("xeno_logo", COLOR_BRASS, 15)
 
     def _fetch_favicon_async(
@@ -2378,10 +2585,21 @@ def _run_unified_win32_host_sta(
         allow_disk = _ws_persist_allowed(eff_ws)
         host = FaviconStore._host_key(url)
         key = f"fav:{eff_ws}:{host}"
-        if allow_disk and key in _bmp_cache:
+        cached_bmp = _fav_cache_get(key) if allow_disk else None
+        if cached_bmp is not None and not favicon_uri:
             if on_loaded:
-                on_loaded(_bmp_cache[key])
+                try:
+                    on_loaded(cached_bmp)
+                except Exception:
+                    pass
             return
+
+        inflight_key = f"{key}|{favicon_uri}"
+        if inflight_key in _fav_inflight:
+            if on_loaded is not None:
+                _fav_inflight[inflight_key].append(on_loaded)
+            return
+        _fav_inflight[inflight_key] = [on_loaded] if on_loaded is not None else []
 
         def _worker() -> None:
             png = fav_store.get_favicon_png(
@@ -2391,19 +2609,25 @@ def _run_unified_win32_host_sta(
                 allow_google_s2=allow_s2,
                 allow_disk_cache=allow_disk,
             )
-            if not png:
-                return
 
             def _apply() -> None:
+                callbacks = _fav_inflight.pop(inflight_key, [])
+                if not png or host_closing[0] or form.IsDisposed:
+                    return
                 bmp = _png_to_bmp(png)
-                if bmp is not None:
-                    if allow_disk:
-                        _bmp_cache[key] = bmp
-                    if on_loaded:
-                        try:
-                            on_loaded(bmp)
-                        except Exception:
-                            pass
+                if bmp is None:
+                    return
+                if allow_disk:
+                    bmp = _fav_cache_put(key, bmp, replace=bool(favicon_uri))
+                else:
+                    _retired_bmps.append(bmp)
+                if bmp is None:
+                    return
+                for cb in callbacks:
+                    try:
+                        cb(bmp)
+                    except Exception:
+                        pass
 
             _ui_dispatch(form, _apply)
 
@@ -2413,54 +2637,66 @@ def _run_unified_win32_host_sta(
         ws_id = current_ws[0]
         accent = _ws_accent_color(ws_id)
         bms = load_workspace_bookmarks(profile_dir, ws_id)
-        _clear_and_dispose(bm_strip)
-        for b in bms[:14]:
-            u = str(b.get("url", ""))
-            t = str(b.get("title", u))[:18]
-            bb = make_btn(
-                " " + t,
-                max(94, min(170, len(t) * 8 + 42)),
-                fg=accent,
-                bg=Color.FromArgb(18, 20, 28),
-                height=28,
-                font=f_small,
-                icon=_get_cached_fav_bmp(u, ws_id=ws_id),
-            )
-            bb.Click += (lambda target: (lambda _s, _e: navigate_active(target)))(u)
+        with _freeze_redraw(bm_strip):
+            _clear_and_dispose(bm_strip)
+            for b in bms[:14]:
+                u = str(b.get("url", ""))
+                t = str(b.get("title", u))[:18]
+                bb = make_btn(
+                    " " + t,
+                    max(94, min(170, len(t) * 8 + 42)),
+                    fg=accent,
+                    bg=Color.FromArgb(18, 20, 28),
+                    height=28,
+                    font=f_small,
+                    icon=_get_cached_fav_bmp(u, ws_id=ws_id),
+                )
+                bb.Click += (lambda target: (lambda _s, _e: navigate_active(target)))(u)
 
-            def _remove_bm(target_url: str, wid_b: str = ws_id) -> None:
-                cur_bms = load_workspace_bookmarks(profile_dir, wid_b)
-                new_bms = [item for item in cur_bms if item.get("url") != target_url]
-                save_workspace_bookmarks(profile_dir, wid_b, new_bms)
-                refresh_workspace_bookmarks()
-                _update_star_btn()
+                def _bm_mouse_up(sender: Any, ev: Any, target: str = u) -> None:
+                    if ev.Button == MouseButtons.Middle:
+                        try:
+                            if sender.ClientRectangle.Contains(ev.Location):
+                                _ui_dispatch_async(form, lambda tgt=target: add_tab(tgt, switch=False, adjacent=True))
+                        except Exception:
+                            pass
 
-            def _open_bm_split(target_url: str) -> None:
-                split_url_box.Text = target_url
-                if not split_open[0]:
-                    split_open[0] = True
-                    split_container.Panel2Collapsed = False
-                    btn_split.BackColor = c_active
-                    try:
-                        split_container.SplitterDistance = max(px(320), split_container.Width // 2)
-                    except Exception:
-                        pass
-                    _resize_url_box()
-                _ensure_split_webview(target_url, private=False)
+                bb.MouseUp += _bm_mouse_up
 
-            bb.ContextMenuStrip = make_dark_menu([
-                ("Ouvrir dans un nouvel onglet", (lambda target: lambda: add_tab(target, switch=True))(u)),
-                ("Ouvrir dans Split-View", (lambda target: lambda: _open_bm_split(target))(u)),
-                ("Copier l'URL", (lambda target: lambda: _copy_text(target))(u)),
-                None,
-                ("Supprimer ce favori", (lambda target: lambda: _remove_bm(target))(u)),
-            ])
-            bm_strip.Controls.Add(bb)
-            _fetch_favicon_async(
-                u,
-                on_loaded=(lambda btn: (lambda bmp: setattr(btn, "Image", bmp) if not btn.IsDisposed else None))(bb),
-                ws_id=ws_id,
-            )
+                def _remove_bm(target_url: str, wid_b: str = ws_id) -> None:
+                    cur_bms = load_workspace_bookmarks(profile_dir, wid_b)
+                    new_bms = [item for item in cur_bms if item.get("url") != target_url]
+                    save_workspace_bookmarks(profile_dir, wid_b, new_bms)
+                    refresh_workspace_bookmarks()
+                    _update_star_btn()
+
+                def _open_bm_split(target_url: str) -> None:
+                    split_url_box.Text = target_url
+                    if not split_open[0]:
+                        split_open[0] = True
+                        split_container.Panel2Collapsed = False
+                        btn_split.BackColor = c_active
+                        try:
+                            split_container.SplitterDistance = max(px(320), split_container.Width // 2)
+                        except Exception:
+                            pass
+                        _resize_url_box()
+                    _ensure_split_webview(target_url, private=False)
+
+                bb.ContextMenuStrip = make_dark_menu([
+                    ("Ouvrir dans un nouvel onglet", (lambda target: lambda: add_tab(target, switch=True, adjacent=True))(u)),
+                    ("Ouvrir en arrière-plan", (lambda target: lambda: add_tab(target, switch=False, adjacent=True))(u)),
+                    ("Ouvrir dans Split-View", (lambda target: lambda: _open_bm_split(target))(u)),
+                    ("Copier l'URL", (lambda target: lambda: _copy_text(target))(u)),
+                    None,
+                    ("Supprimer ce favori", (lambda target: lambda: _remove_bm(target))(u)),
+                ])
+                bm_strip.Controls.Add(bb)
+                _fetch_favicon_async(
+                    u,
+                    on_loaded=(lambda btn: (lambda bmp: setattr(btn, "Image", bmp) if not btn.IsDisposed else None))(bb),
+                    ws_id=ws_id,
+                )
 
     def _sync_top_panel_height() -> None:
         top_panel.Height = compute_top_panel_height(
@@ -2471,6 +2707,37 @@ def _run_unified_win32_host_sta(
             bm_h=px(38),
             load_h=max(2, px(2)),
         )
+
+    def _index_of_tab_id(tid: int, ws_id: Optional[str] = None) -> int:
+        tl = workspace_tabs.get(ws_id or current_ws[0], [])
+        for k, item in enumerate(tl):
+            if int(item.get("id") or 0) == tid:
+                return k
+        return -1
+
+    def _dispose_tab_widget(reg: Dict[int, Dict[str, Any]], parent: Any, tid: int) -> None:
+        w = reg.pop(tid, None)
+        if not w:
+            return
+        pnl = w.get("panel")
+        try:
+            if parent is not None and pnl is not None and not parent.IsDisposed:
+                parent.Controls.Remove(pnl)
+        except Exception:
+            pass
+        cms = w.get("cms")
+        if cms is not None:
+            try:
+                if not cms.IsDisposed:
+                    cms.Dispose()
+            except Exception:
+                pass
+        if pnl is not None:
+            try:
+                if not pnl.IsDisposed:
+                    pnl.Dispose()
+            except Exception:
+                pass
 
     def _layout_top_tabs() -> None:
         if not top_tab_bar.Visible:
@@ -2486,9 +2753,10 @@ def _run_unified_win32_host_sta(
         btn_top_ws.Location = Point(pad.Left, pad.Top)
         tabs_x = pad.Left + ws_w + px(6)
         avail_no_scroll = max(px(80), total_bar_w - pad.Right - tabs_x - px(4) - new_w)
-        plan = compute_top_tab_widths(
+        plan = compute_locked_top_tab_widths(
             avail_no_scroll,
             tlist,
+            locked_normal_w=locked_tab_width[0],
             min_w=px(92),
             max_w=px(216),
             pin_w=px(58),
@@ -2497,9 +2765,10 @@ def _run_unified_win32_host_sta(
         overflow = bool(plan["overflow"])
         if overflow:
             avail_w = max(px(80), total_bar_w - pad.Right - tabs_x - 2 * (scr_w + px(2)) - px(4) - new_w)
-            plan = compute_top_tab_widths(
+            plan = compute_locked_top_tab_widths(
                 avail_w,
                 tlist,
+                locked_normal_w=locked_tab_width[0],
                 min_w=px(92),
                 max_w=px(216),
                 pin_w=px(58),
@@ -2509,11 +2778,12 @@ def _run_unified_win32_host_sta(
             avail_w = avail_no_scroll
 
         widths: List[int] = list(plan["widths"])
+        if int(plan["normal_width"]) > 0:
+            last_normal_tab_width[0] = int(plan["normal_width"])
         total_tabs_w = int(plan["total_width"])
         max_scroll = max(0, total_tabs_w - avail_w)
         top_tab_scroll[0] = max(0, min(max_scroll, top_tab_scroll[0]))
 
-        # Keep active tab scrolled into view when overflowing.
         aidx = _cur_idx()
         if overflow and 0 <= aidx < len(widths):
             tab_start = sum(widths[:aidx]) + aidx * gap_px
@@ -2527,11 +2797,17 @@ def _run_unified_win32_host_sta(
         top_tabs_host.Location = Point(tabs_x, pad.Top)
         top_tabs_host.Size = Size(max(0, host_w), px(30))
 
+        tab_h = px(28)
         x_cur = -top_tab_scroll[0]
-        top_btns = [top_tabs_host.Controls[k] for k in range(top_tabs_host.Controls.Count)]
-        for tb_top, w_t in zip(top_btns, widths):
-            tb_top.Location = Point(x_cur, 0)
-            tb_top.Size = Size(w_t, px(28))
+        for t_item, w_t in zip(tlist, widths):
+            tid = int(t_item.get("id") or 0)
+            w = top_tab_widgets.get(tid)
+            if w is None:
+                continue
+            pnl = w["panel"]
+            if pnl.Left != x_cur or pnl.Top != 0 or pnl.Width != w_t or pnl.Height != tab_h:
+                pnl.SetBounds(x_cur, 0, w_t, tab_h)
+            _layout_tab_widget_inner(w, w_t, tab_h, bool(t_item.get("pinned")), len(tlist))
             x_cur += w_t + gap_px
 
         btn_top_scroll_l.Visible = overflow
@@ -2545,110 +2821,77 @@ def _run_unified_win32_host_sta(
         new_x = min(new_x, max(tabs_x, total_bar_w - pad.Right - new_w))
         btn_top_new_tab.Location = Point(new_x, pad.Top)
 
-    def _wire_tab_button(
-        tb: Any,
-        idx: int,
-        t: Dict[str, Any],
-        ws_id: str,
-        *,
-        is_pinned: bool,
-        close_zone_px: int,
-    ) -> None:
-        tab_tooltip.SetToolTip(tb, f"{t.get('title') or 'Tab'}\n{t.get('url') or ''}"[:240])
+    def _layout_tab_widget_inner(w: Dict[str, Any], total_w: int, total_h: int, is_pinned: bool, tab_count: int) -> None:
+        show_close = (not is_pinned) and tab_count > 1
+        show_audio = bool(w["tab_ref"].get("playing_audio") or w["tab_ref"].get("muted"))
+        icon_sz = px(16)
+        close_sz = px(18)
+        audio_sz = px(18)
+        pad_x = px(6)
+        y_mid = (total_h - icon_sz) // 2
 
-        def _on_click(sender: Any, _ev: Any, i: int = idx, pin_flag: bool = is_pinned) -> None:
-            if not pin_flag and len(_cur_tabs()) > 1 and sender.PointToClient(Form.MousePosition).X > sender.Width - close_zone_px:
-                close_tab(i)
+        w["close"].Visible = show_close
+        w["audio"].Visible = show_audio and (not is_pinned or total_w >= px(48))
+
+        if is_pinned:
+            if w["audio"].Visible:
+                w["icon"].SetBounds(max(px(4), (total_w - icon_sz - audio_sz) // 2), y_mid, icon_sz, icon_sz)
+                w["audio"].SetBounds(w["icon"].Right + px(2), (total_h - audio_sz) // 2, audio_sz, audio_sz)
             else:
-                switch_tab(i)
+                w["icon"].SetBounds((total_w - icon_sz) // 2, y_mid, icon_sz, icon_sz)
+            w["title"].Visible = False
+        else:
+            w["title"].Visible = True
+            w["icon"].SetBounds(pad_x, y_mid, icon_sz, icon_sz)
+            right_edge = total_w - px(4)
+            if show_close:
+                w["close"].SetBounds(right_edge - close_sz, (total_h - close_sz) // 2, close_sz, close_sz)
+                right_edge = w["close"].Left - px(2)
+            if w["audio"].Visible:
+                w["audio"].SetBounds(right_edge - audio_sz, (total_h - audio_sz) // 2, audio_sz, audio_sz)
+                right_edge = w["audio"].Left - px(2)
+            title_x = w["icon"].Right + px(5)
+            title_w = max(px(12), right_edge - title_x)
+            w["title"].SetBounds(title_x, px(1), title_w, total_h - px(2))
 
-        tb.Click += _on_click
+        accent_bar = w.get("accent")
+        if accent_bar is not None:
+            if w["is_top"]:
+                accent_bar.SetBounds(0, 0, total_w, max(2, px(2)))
+            else:
+                accent_bar.SetBounds(0, 0, max(3, px(3)), total_h)
 
-        drag_state: Dict[str, Any] = {"pt": None}
-
-        def _on_mouse_down(sender: Any, ev: Any, i: int = idx, pin_flag: bool = is_pinned) -> None:
-            if ev.Button == MouseButtons.Middle:
-                if not pin_flag:
-                    close_tab(i)
-            elif ev.Button == MouseButtons.Left:
-                # Ignore drag initiation inside the × close button region on unpinned tabs.
-                if not pin_flag and len(_cur_tabs()) > 1 and ev.X > sender.Width - close_zone_px:
-                    drag_state["pt"] = None
-                    return
-                drag_state["pt"] = ev.Location
-
-        def _on_mouse_move(sender: Any, ev: Any, i: int = idx, wid_d: str = ws_id) -> None:
-            pt = drag_state["pt"]
-            if pt is None or ev.Button != MouseButtons.Left:
-                return
-            if abs(ev.X - pt.X) > 6 or abs(ev.Y - pt.Y) > 6:
-                drag_state["pt"] = None
-                try:
-                    sender.DoDragDrop(f"xeno-tab:{wid_d}:{i}", DragDropEffects.Move)
-                except Exception:
-                    pass
-
-        def _on_drag_enter(_sender: Any, ev: Any) -> None:
-            try:
-                raw_d = str(ev.Data.GetData("System.String") or "")
-            except Exception:
-                raw_d = ""
-            ev.Effect = DragDropEffects.Move if raw_d.startswith(f"xeno-tab:{current_ws[0]}:") else getattr(DragDropEffects, "None")
-
-        def _on_drag_drop(_sender: Any, ev: Any, dst: int = idx) -> None:
-            try:
-                raw_d = str(ev.Data.GetData("System.String") or "")
-            except Exception:
-                return
-            prefix = f"xeno-tab:{current_ws[0]}:"
-            if not raw_d.startswith(prefix):
-                return
-            try:
-                src = int(raw_d[len(prefix):])
-            except ValueError:
-                return
+    def _build_tab_context_menu(tid: int, ws_id: str) -> Any:
+        def _reload_tid() -> None:
             tl = _cur_tabs()
-            if src == dst or not (0 <= src < len(tl) and 0 <= dst < len(tl)):
-                return
-            active_tab = tl[_cur_idx()]
-            moved = tl.pop(src)
-            tl.insert(dst, moved)
-            new_idx = next((k for k, x in enumerate(tl) if x is active_tab), 0)
-            _set_cur_idx(new_idx)
-            _ui_dispatch_async(form, lambda ni=new_idx: switch_tab(ni))
-
-        tb.MouseDown += _on_mouse_down
-        tb.MouseMove += _on_mouse_move
-        tb.MouseUp += lambda _s, _e, ds=drag_state: ds.update({"pt": None})
-        tb.AllowDrop = True
-        tb.DragEnter += _on_drag_enter
-        tb.DragDrop += _on_drag_drop
-
-        def _reload_tab_i(i: int) -> None:
-            tl = _cur_tabs()
+            i = _index_of_tab_id(tid)
             if 0 <= i < len(tl) and tl[i]["wv"] is not None:
                 tl[i]["wv"].Reload()
 
-        def _dup_tab_i(i: int) -> None:
+        def _dup_tid() -> None:
             tl = _cur_tabs()
+            i = _index_of_tab_id(tid)
             if 0 <= i < len(tl):
-                add_tab(tl[i]["url"], switch=True, private=bool(tl[i].get("private")))
+                add_tab(tl[i]["url"], switch=True, private=bool(tl[i].get("private")), adjacent=True)
 
-        def _pin_tab_i(i: int) -> None:
+        def _pin_tid() -> None:
             tl = _cur_tabs()
+            i = _index_of_tab_id(tid)
             if 0 <= i < len(tl):
                 new_active = toggle_pin_and_reorder(tl, i, _cur_idx())
                 _set_cur_idx(new_active)
+                locked_tab_width[0] = None
                 refresh_sidebar_tabs()
 
-        def _pip_tab_i(i: int) -> None:
-            tl = _cur_tabs()
-            if 0 <= i < len(tl):
+        def _pip_tid() -> None:
+            i = _index_of_tab_id(tid)
+            if i >= 0:
                 switch_tab(i)
                 open_floating_pip()
 
-        def _split_tab_i(i: int) -> None:
+        def _split_tid() -> None:
             tl = _cur_tabs()
+            i = _index_of_tab_id(tid)
             if 0 <= i < len(tl):
                 priv_t = bool(tl[i].get("private"))
                 split_url_box.Text = tl[i]["url"]
@@ -2663,55 +2906,381 @@ def _run_unified_win32_host_sta(
                     _resize_url_box()
                 _ensure_split_webview(tl[i]["url"], private=priv_t)
 
-        def _mute_tab_i(i: int) -> None:
+        def _mute_tid() -> None:
             tl = _cur_tabs()
-            if not (0 <= i < len(tl)):
-                return
-            tab = tl[i]
-            want = not bool(tab.get("muted"))
-            tab["muted"] = want
-            wv2 = tab.get("wv")
-            try:
-                if wv2 is not None and wv2.CoreWebView2 is not None:
-                    wv2.CoreWebView2.IsMuted = want
-            except Exception:
-                pass
-            refresh_sidebar_tabs()
+            i = _index_of_tab_id(tid)
+            if 0 <= i < len(tl):
+                _toggle_mute_tab(tl[i])
 
-        def _close_right_i(i: int) -> None:
+        def _sleep_tid() -> None:
+            i = _index_of_tab_id(tid)
+            if i >= 0:
+                sleep_tab(i, current_ws[0])
+
+        def _copy_tid() -> None:
             tl = _cur_tabs()
-            for j in indices_to_close_right(tl, i):
-                if len(_cur_tabs()) <= 1:
-                    break
-                close_tab(j)
+            i = _index_of_tab_id(tid)
+            if 0 <= i < len(tl):
+                _copy_text(str(tl[i].get("url") or ""))
 
-        def _close_others_i(i: int) -> None:
+        def _close_right_tid() -> None:
             tl = _cur_tabs()
-            for j in indices_to_close_others(tl, i):
-                if len(_cur_tabs()) <= 1:
-                    break
-                close_tab(j)
+            i = _index_of_tab_id(tid)
+            if i >= 0:
+                close_tabs_batch(indices_to_close_right(tl, i))
 
-        tb.ContextMenuStrip = make_dark_menu([
-            ("Recharger l'onglet", (lambda i: lambda: _reload_tab_i(i))(idx)),
-            ("Dupliquer l'onglet", (lambda i: lambda: _dup_tab_i(i))(idx)),
-            ("Ouvrir dans Split-View", (lambda i: lambda: _split_tab_i(i))(idx)),
-            ("Détacher en PiP flottant", (lambda i: lambda: _pip_tab_i(i))(idx)),
-            ("Désépingler" if t.get("pinned") else "Épingler (protéger d'Auto-Sleep)", (lambda i: lambda: _pin_tab_i(i))(idx)),
-            ("Rétablir le son" if t.get("muted") else "Couper le son", (lambda i: lambda: _mute_tab_i(i))(idx)),
-            ("Mettre en veille (XVM mmap)", (lambda i: lambda: sleep_tab(i, current_ws[0]))(idx)),
-            ("Copier l'URL", (lambda u_t: lambda: _copy_text(u_t))(t["url"])),
+        def _close_others_tid() -> None:
+            tl = _cur_tabs()
+            i = _index_of_tab_id(tid)
+            if i >= 0:
+                close_tabs_batch(indices_to_close_others(tl, i))
+
+        def _close_tid() -> None:
+            close_tab_by_id(tid, from_mouse=True)
+
+        i_now = _index_of_tab_id(tid, ws_id)
+        t_now = workspace_tabs.get(ws_id, [])[i_now] if 0 <= i_now < len(workspace_tabs.get(ws_id, [])) else {}
+        return make_dark_menu([
+            ("Recharger l'onglet", _reload_tid),
+            ("Dupliquer l'onglet", _dup_tid),
+            ("Ouvrir dans Split-View", _split_tid),
+            ("Détacher en PiP flottant", _pip_tid),
+            ("Désépingler" if t_now.get("pinned") else "Épingler (protéger d'Auto-Sleep)", _pin_tid),
+            ("Rétablir le son" if t_now.get("muted") else "Couper le son", _mute_tid),
+            ("Mettre en veille (XVM mmap)", _sleep_tid),
+            ("Copier l'URL", _copy_tid),
             None,
-            ("Fermer les onglets à droite", (lambda i: lambda: _close_right_i(i))(idx)),
-            ("Fermer les autres onglets", (lambda i: lambda: _close_others_i(i))(idx)),
-            ("Fermer l'onglet", (lambda i: lambda: close_tab(i))(idx)),
+            ("Fermer les onglets à droite", _close_right_tid),
+            ("Fermer les autres onglets", _close_others_tid),
+            ("Fermer l'onglet", _close_tid),
         ])
+
+    def _toggle_mute_tab(tab: Dict[str, Any]) -> None:
+        want = not bool(tab.get("muted"))
+        tab["muted"] = want
+        wv2 = tab.get("wv")
+        try:
+            if wv2 is not None and wv2.CoreWebView2 is not None:
+                wv2.CoreWebView2.IsMuted = want
+        except Exception:
+            pass
+        _update_single_tab_widget(tab)
+
+    def _show_drop_indicator(dst_idx: int) -> None:
+        if not top_tab_bar.Visible:
+            return
+        tlist = _cur_tabs()
+        widths = [top_tab_widgets[int(t["id"])]["panel"].Width for t in tlist if int(t["id"]) in top_tab_widgets]
+        ind_x = compute_drop_indicator_x(widths, dst_idx, px(3), top_tab_scroll[0])
+        drop_indicator.SetBounds(ind_x, px(1), max(2, px(2)), px(26))
+        drop_indicator.Visible = True
+        drop_indicator.BringToFront()
+
+    def _hide_drop_indicator() -> None:
+        if drop_indicator.Visible:
+            drop_indicator.Visible = False
+
+    def _create_tab_widget(tab: Dict[str, Any], ws_id: str, *, is_top: bool) -> Dict[str, Any]:
+        tid = int(tab["id"])
+        pnl = Panel()
+        _enable_double_buffer(pnl)
+        pnl.Height = px(28 if is_top else 34)
+        pnl.Width = px(160 if is_top else 234)
+        pnl.Margin = Padding(0, 0, 0, 0) if is_top else Padding(px(2), px(2), px(2), px(2))
+        pnl.Cursor = Cursors.Hand
+        pnl.BackColor = Color.FromArgb(16, 20, 28) if is_top else c_btn
+
+        accent_bar = Panel()
+        accent_bar.BackColor = c_brass
+        accent_bar.Visible = False
+
+        pic = PictureBox()
+        pic.Size = Size(px(16), px(16))
+        pic.SizeMode = PictureBoxSizeMode.CenterImage
+        pic.BackColor = Color.Transparent
+        pic.Cursor = Cursors.Hand
+
+        lbl = Label()
+        lbl.AutoEllipsis = True
+        lbl.TextAlign = ContentAlignment.MiddleLeft
+        lbl.Font = f_small
+        lbl.ForeColor = c_muted
+        lbl.BackColor = Color.Transparent
+        lbl.Cursor = Cursors.Hand
+        lbl.UseMnemonic = False
+
+        btn_audio = Button()
+        btn_audio.FlatStyle = FlatStyle.Flat
+        btn_audio.FlatAppearance.BorderSize = 0
+        btn_audio.FlatAppearance.MouseOverBackColor = Color.FromArgb(52, 60, 80)
+        btn_audio.BackColor = Color.Transparent
+        btn_audio.ForeColor = c_cyan
+        btn_audio.Font = f_small
+        btn_audio.Text = "🔊"
+        btn_audio.Cursor = Cursors.Hand
+        btn_audio.TabStop = False
+        btn_audio.Visible = False
+        btn_audio.Padding = Padding(0, 0, 0, 0)
+        btn_audio.Click += lambda _s, _e, t_ref=tab: _toggle_mute_tab(t_ref)
+
+        btn_close = Button()
+        btn_close.FlatStyle = FlatStyle.Flat
+        btn_close.FlatAppearance.BorderSize = 0
+        btn_close.FlatAppearance.MouseOverBackColor = Color.FromArgb(92, 34, 42)
+        btn_close.FlatAppearance.MouseDownBackColor = Color.FromArgb(128, 40, 48)
+        btn_close.BackColor = Color.Transparent
+        btn_close.ForeColor = c_muted
+        btn_close.Font = f_small
+        btn_close.Text = "×"
+        btn_close.Cursor = Cursors.Hand
+        btn_close.TabStop = False
+        btn_close.Padding = Padding(0, 0, 0, 0)
+        btn_close.Click += lambda _s, _e, t_id=tid: _ui_dispatch_async(form, lambda: close_tab_by_id(t_id, from_mouse=True))
+
+        pnl.Controls.Add(accent_bar)
+        pnl.Controls.Add(pic)
+        pnl.Controls.Add(lbl)
+        pnl.Controls.Add(btn_audio)
+        pnl.Controls.Add(btn_close)
+
+        drag_state: Dict[str, Any] = {"pt": None, "dragged": False}
+
+        def _set_hover(active_hover: bool) -> None:
+            if pnl.IsDisposed:
+                return
+            i_cur = _index_of_tab_id(tid)
+            is_cur = (i_cur == _cur_idx() and i_cur >= 0)
+            if active_hover:
+                pnl.BackColor = Color.FromArgb(48, 40, 24) if is_cur else Color.FromArgb(28, 33, 46)
+                if not btn_close.IsDisposed:
+                    btn_close.ForeColor = c_text
+            else:
+                pnl.BackColor = c_active if is_cur else (Color.FromArgb(16, 20, 28) if is_top else c_btn)
+                if not btn_close.IsDisposed:
+                    btn_close.ForeColor = c_muted
+
+        def _on_mouse_down(_sender: Any, ev: Any) -> None:
+            if ev.Button == MouseButtons.Middle:
+                mid_down_tab_id[0] = tid
+                drag_state["pt"] = None
+            elif ev.Button == MouseButtons.Left:
+                drag_state["pt"] = ev.Location
+                drag_state["dragged"] = False
+
+        def _on_mouse_move(sender: Any, ev: Any) -> None:
+            pt = drag_state["pt"]
+            if pt is None or ev.Button != MouseButtons.Left:
+                return
+            if abs(ev.X - pt.X) > 6 or abs(ev.Y - pt.Y) > 6:
+                drag_state["pt"] = None
+                drag_state["dragged"] = True
+                try:
+                    sender.DoDragDrop(f"xeno-tab:{current_ws[0]}:{tid}", DragDropEffects.Move)
+                except Exception:
+                    pass
+                finally:
+                    _hide_drop_indicator()
+
+        def _on_mouse_up(_sender: Any, ev: Any) -> None:
+            if ev.Button == MouseButtons.Middle:
+                down_id = mid_down_tab_id[0]
+                mid_down_tab_id[0] = None
+                try:
+                    in_bounds = bool(pnl.ClientRectangle.Contains(pnl.PointToClient(Form.MousePosition)))
+                except Exception:
+                    in_bounds = False
+                if should_trigger_middle_close(down_id, tid, in_bounds, len(_cur_tabs())):
+                    _ui_dispatch_async(form, lambda: close_tab_by_id(tid, from_mouse=True))
+                return
+            if ev.Button == MouseButtons.Left:
+                was_drag = bool(drag_state["dragged"])
+                drag_state["pt"] = None
+                drag_state["dragged"] = False
+                if not was_drag:
+                    i_now = _index_of_tab_id(tid)
+                    if i_now >= 0:
+                        switch_tab(i_now)
+
+        def _on_drag_enter(_sender: Any, ev: Any) -> None:
+            try:
+                raw_d = str(ev.Data.GetData("System.String") or "")
+            except Exception:
+                raw_d = ""
+            prefix = f"xeno-tab:{current_ws[0]}:"
+            if raw_d.startswith(prefix):
+                ev.Effect = DragDropEffects.Move
+                if is_top:
+                    try:
+                        src_tid = int(raw_d[len(prefix):])
+                        tl = _cur_tabs()
+                        src_i = _index_of_tab_id(src_tid)
+                        dst_i = clamp_reorder_target(tl, src_i, _index_of_tab_id(tid))
+                        _show_drop_indicator(dst_i)
+                    except Exception:
+                        pass
+            else:
+                ev.Effect = getattr(DragDropEffects, "None")
+
+        def _on_drag_leave(_sender: Any, _ev: Any) -> None:
+            _hide_drop_indicator()
+
+        def _on_drag_drop(_sender: Any, ev: Any) -> None:
+            _hide_drop_indicator()
+            try:
+                raw_d = str(ev.Data.GetData("System.String") or "")
+            except Exception:
+                return
+            prefix = f"xeno-tab:{current_ws[0]}:"
+            if not raw_d.startswith(prefix):
+                return
+            try:
+                src_tid = int(raw_d[len(prefix):])
+            except ValueError:
+                return
+            tl = _cur_tabs()
+            src = _index_of_tab_id(src_tid)
+            dst_raw = _index_of_tab_id(tid)
+            if src < 0 or dst_raw < 0:
+                return
+            dst = clamp_reorder_target(tl, src, dst_raw)
+            if src == dst:
+                return
+            active_tab = tl[_cur_idx()]
+            moved = tl.pop(src)
+            tl.insert(dst, moved)
+            new_idx = next((k for k, x in enumerate(tl) if x is active_tab), 0)
+            _set_cur_idx(new_idx)
+            _ui_dispatch_async(form, refresh_sidebar_tabs)
+
+        for hit_ctrl in (pnl, pic, lbl):
+            hit_ctrl.MouseDown += _on_mouse_down
+            hit_ctrl.MouseMove += _on_mouse_move
+            hit_ctrl.MouseUp += _on_mouse_up
+            hit_ctrl.MouseEnter += lambda _s, _e: _set_hover(True)
+            hit_ctrl.MouseLeave += lambda _s, _e: _set_hover(False)
+            hit_ctrl.AllowDrop = True
+            hit_ctrl.DragEnter += _on_drag_enter
+            hit_ctrl.DragOver += _on_drag_enter
+            hit_ctrl.DragLeave += _on_drag_leave
+            hit_ctrl.DragDrop += _on_drag_drop
+
+        def _on_right_click(_s: Any, ev: Any) -> None:
+            if ev.Button == MouseButtons.Right:
+                new_cms = _build_tab_context_menu(tid, current_ws[0])
+                old_cms = w_rec.get("cms")
+                w_rec["cms"] = new_cms
+                if old_cms is not None and old_cms is not new_cms:
+                    try:
+                        if not old_cms.IsDisposed:
+                            old_cms.Dispose()
+                    except Exception:
+                        pass
+                new_cms.Show(pnl, pnl.PointToClient(Form.MousePosition))
+
+        for hit_ctrl in (pnl, pic, lbl):
+            hit_ctrl.MouseUp += _on_right_click
+
+        w_rec: Dict[str, Any] = {
+            "id": tid,
+            "is_top": is_top,
+            "panel": pnl,
+            "accent": accent_bar,
+            "icon": pic,
+            "audio": btn_audio,
+            "title": lbl,
+            "close": btn_close,
+            "cms": None,
+            "tab_ref": tab,
+            "fav_url": "",
+        }
+        return w_rec
+
+    def _update_tab_widget_visual(w: Dict[str, Any], tab: Dict[str, Any], is_cur: bool, ws_id: str, accent: Any, tab_count: int) -> None:
+        is_top = bool(w["is_top"])
+        is_pinned = bool(tab.get("pinned"))
+        is_muted = bool(tab.get("muted"))
+        is_playing = bool(tab.get("playing_audio"))
+        is_loading = bool(tab.get("loading"))
+        is_private = bool(tab.get("private"))
+
+        pnl = w["panel"]
+        target_bg = c_active if is_cur else (Color.FromArgb(16, 20, 28) if is_top else c_btn)
+        if pnl.BackColor != target_bg:
+            pnl.BackColor = target_bg
+
+        acc = w["accent"]
+        if is_loading:
+            acc.BackColor = c_cyan
+            acc.Visible = True
+        elif is_cur:
+            acc.BackColor = accent
+            acc.Visible = True
+        else:
+            acc.Visible = False
+
+        badge = format_tab_badge(private=is_private, muted=False, pinned=False)
+        title_txt = str(tab.get("title") or tab.get("url") or "Tab")
+        want_title = (badge.strip() + " " + title_txt).strip() if badge.strip() else title_txt
+        lbl = w["title"]
+        if lbl.Text != want_title:
+            lbl.Text = want_title
+        want_fg = accent if is_cur else c_muted
+        if lbl.ForeColor != want_fg:
+            lbl.ForeColor = want_fg
+        want_font = f_ui if is_cur else f_small
+        if lbl.Font is not want_font:
+            lbl.Font = want_font
+
+        audio_btn = w["audio"]
+        audio_txt = "🔇" if is_muted else "🔊"
+        if audio_btn.Text != audio_txt:
+            audio_btn.Text = audio_txt
+        audio_fg = c_amber if is_muted else c_cyan
+        if audio_btn.ForeColor != audio_fg:
+            audio_btn.ForeColor = audio_fg
+        audio_btn.Visible = is_muted or is_playing
+
+        icon_bmp = (
+            _vec_bmp("sleep", COLOR_MUTED, 15)
+            if tab.get("sleeping")
+            else _get_cached_fav_bmp(tab["url"], tab.get("favicon_uri", ""), private=is_private, ws_id=ws_id)
+        )
+        if w["icon"].Image is not icon_bmp:
+            w["icon"].Image = icon_bmp
+
+        tip_txt = f"{title_txt}\n{tab.get('url') or ''}"[:240]
+        if w.get("tip") != tip_txt:
+            w["tip"] = tip_txt
+            tab_tooltip.SetToolTip(pnl, tip_txt)
+            tab_tooltip.SetToolTip(lbl, tip_txt)
+            tab_tooltip.SetToolTip(w["icon"], tip_txt)
+
+        if not is_top:
+            _layout_tab_widget_inner(w, pnl.Width, pnl.Height, is_pinned, tab_count)
+        else:
+            _layout_tab_widget_inner(w, pnl.Width, pnl.Height, is_pinned, tab_count)
+
+    def _update_single_tab_widget(tab: Dict[str, Any]) -> None:
+        ws_id = current_ws[0]
+        tlist = _cur_tabs()
+        tid = int(tab.get("id") or 0)
+        idx = _index_of_tab_id(tid, ws_id)
+        if idx < 0:
+            return
+        is_cur = (idx == _cur_idx())
+        accent = _ws_accent_color(ws_id)
+        for reg in (side_tab_widgets, top_tab_widgets):
+            w = reg.get(tid)
+            if w is not None and not w["panel"].IsDisposed:
+                _update_tab_widget_visual(w, tab, is_cur, ws_id, accent, len(tlist))
 
     def refresh_sidebar_tabs() -> None:
         ws_id = current_ws[0]
         accent = _ws_accent_color(ws_id)
         ws_def = get_workspace_def(ws_id)
-        ws_header.Text = f"{ws_def['id'].upper()}  ·  {len(_cur_tabs())} ONGLETS"
+        tlist = _cur_tabs()
+        aidx = _cur_idx()
+        ws_header.Text = f"{ws_def['id'].upper()}  ·  {len(tlist)} ONGLETS"
         ws_header.ForeColor = accent
         btn_top_ws.Text = WORKSPACE_SHORT_NAMES.get(ws_id, f" {ws_def['label']}")
         btn_top_ws.ForeColor = accent
@@ -2724,96 +3293,79 @@ def _run_unified_win32_host_sta(
             wbtn.BackColor = c_active if is_sel else c_btn
             wbtn.ForeColor = _ws_accent_color(wid) if is_sel else c_muted
 
-        for _wl in workspace_tabs.values():
-            for _t0 in _wl:
-                _t0.pop("_btns", None)
-        _clear_and_dispose(sidebar_tabs_panel)
-        _clear_and_dispose(top_tabs_host)
-        tlist = _cur_tabs()
-        aidx = _cur_idx()
-        close_zone_px = px(26)
+        desired_ids = [int(t["id"]) for t in tlist]
+        cur_side_ids = list(side_tab_widgets.keys())
+        cur_top_ids = list(top_tab_widgets.keys())
+        side_diff = reconcile_tab_ops(cur_side_ids, desired_ids)
+        top_diff = reconcile_tab_ops(cur_top_ids, desired_ids)
+
+        if side_diff["remove_ids"] or side_diff["add_ids"] or side_diff["order_changed"]:
+            with _freeze_redraw(sidebar_tabs_panel):
+                for rem_id in side_diff["remove_ids"]:
+                    _dispose_tab_widget(side_tab_widgets, sidebar_tabs_panel, rem_id)
+                for t in tlist:
+                    tid = int(t["id"])
+                    if tid not in side_tab_widgets:
+                        w_s = _create_tab_widget(t, ws_id, is_top=False)
+                        side_tab_widgets[tid] = w_s
+                        sidebar_tabs_panel.Controls.Add(w_s["panel"])
+                # Re-sync child order in place (zero destroy!)
+                for pos, tid in enumerate(desired_ids):
+                    ws_ord = side_tab_widgets.get(tid)
+                    if ws_ord is not None:
+                        sidebar_tabs_panel.Controls.SetChildIndex(ws_ord["panel"], pos)
+                # Rebuild Ordered mapping matching desired_ids
+                ordered_side = {tid: side_tab_widgets[tid] for tid in desired_ids if tid in side_tab_widgets}
+                side_tab_widgets.clear()
+                side_tab_widgets.update(ordered_side)
+
+        if top_diff["remove_ids"] or top_diff["add_ids"] or top_diff["order_changed"]:
+            with _freeze_redraw(top_tabs_host):
+                for rem_id in top_diff["remove_ids"]:
+                    _dispose_tab_widget(top_tab_widgets, top_tabs_host, rem_id)
+                for t in tlist:
+                    tid = int(t["id"])
+                    if tid not in top_tab_widgets:
+                        w_t = _create_tab_widget(t, ws_id, is_top=True)
+                        top_tab_widgets[tid] = w_t
+                        top_tabs_host.Controls.Add(w_t["panel"])
+                ordered_top = {tid: top_tab_widgets[tid] for tid in desired_ids if tid in top_tab_widgets}
+                top_tab_widgets.clear()
+                top_tab_widgets.update(ordered_top)
+                drop_indicator.BringToFront()
+
         for idx, t in enumerate(tlist):
+            tid = int(t["id"])
             is_cur = (idx == aidx)
-            is_pinned = bool(t.get("pinned"))
-            badge = format_tab_badge(
-                private=bool(t.get("private")),
-                muted=bool(t.get("muted")),
-                pinned=is_pinned,
-            )
-            title_txt = str(t["title"] or t["url"] or "Tab")
-            lbl = badge + title_txt[:20]
-            if len(tlist) > 1 and not is_pinned:
-                lbl += "  ×"
-            tab_icon = (
-                _vec_bmp("sleep", COLOR_MUTED, 15)
-                if t.get("sleeping")
-                else _get_cached_fav_bmp(t["url"], t.get("favicon_uri", ""), private=bool(t.get("private")), ws_id=ws_id)
-            )
-            btns_for_tab: List[Any] = []
-
-            # 1) Sidebar Arc vertical tab button
-            tb = make_btn(
-                lbl,
-                234,
-                fg=accent if is_cur else c_muted,
-                bg=c_active if is_cur else c_btn,
-                height=34,
-                font=f_ui if is_cur else f_small,
-                align=ContentAlignment.MiddleLeft,
-                icon=tab_icon,
-            )
-            if is_cur:
-                tb.FlatAppearance.BorderColor = Color.FromArgb(148, 118, 62)
-                tb.FlatAppearance.MouseOverBackColor = Color.FromArgb(48, 40, 24)
-            _wire_tab_button(tb, idx, t, ws_id, is_pinned=is_pinned, close_zone_px=close_zone_px)
-            sidebar_tabs_panel.Controls.Add(tb)
-            btns_for_tab.append(tb)
-
-            # 2) Chrome-style top horizontal tab button
-            if is_pinned:
-                top_lbl = "📌"
-                top_align = ContentAlignment.MiddleCenter
-            else:
-                top_lbl = badge + title_txt[:22]
-                if len(tlist) > 1:
-                    top_lbl += "  ×"
-                top_align = ContentAlignment.MiddleLeft
-            tb_top = make_btn(
-                top_lbl,
-                58 if is_pinned else 160,
-                fg=accent if is_cur else c_muted,
-                bg=c_active if is_cur else Color.FromArgb(16, 20, 28),
-                height=28,
-                font=f_ui if is_cur else f_small,
-                align=top_align,
-                icon=tab_icon,
-            )
-            tb_top.Margin = Padding(0, 0, 0, 0)
-            if is_cur:
-                tb_top.FlatAppearance.BorderColor = Color.FromArgb(148, 118, 62)
-                tb_top.FlatAppearance.MouseOverBackColor = Color.FromArgb(48, 40, 24)
-            else:
-                tb_top.FlatAppearance.BorderColor = Color.FromArgb(30, 34, 46)
-            _wire_tab_button(tb_top, idx, t, ws_id, is_pinned=is_pinned, close_zone_px=close_zone_px)
-            top_tabs_host.Controls.Add(tb_top)
-            btns_for_tab.append(tb_top)
-
-            t["_btns"] = btns_for_tab
+            ws_cur = side_tab_widgets.get(tid)
+            wt_cur = top_tab_widgets.get(tid)
+            if ws_cur is not None:
+                _update_tab_widget_visual(ws_cur, t, is_cur, ws_id, accent, len(tlist))
+            if wt_cur is not None:
+                _update_tab_widget_visual(wt_cur, t, is_cur, ws_id, accent, len(tlist))
             if not t.get("sleeping") and not t.get("private"):
-                def _make_fav_applier(blist: List[Any]) -> Any:
-                    def _apply_fav(bmp: Any) -> None:
-                        for b in blist:
-                            if b is not None and not b.IsDisposed:
-                                b.Image = bmp
-                    return _apply_fav
+                fav_key = f"{t['url']}|{t.get('favicon_uri', '')}"
+                if (wt_cur is not None and wt_cur.get("fav_url") != fav_key) or (ws_cur is not None and ws_cur.get("fav_url") != fav_key):
+                    if wt_cur is not None:
+                        wt_cur["fav_url"] = fav_key
+                    if ws_cur is not None:
+                        ws_cur["fav_url"] = fav_key
 
-                _fetch_favicon_async(
-                    t["url"],
-                    favicon_uri=t.get("favicon_uri", ""),
-                    on_loaded=_make_fav_applier(btns_for_tab),
-                    private=bool(t.get("private")),
-                    ws_id=ws_id,
-                )
+                    def _make_fav_applier(t_id_f: int) -> Any:
+                        def _apply_fav(bmp: Any) -> None:
+                            for reg in (side_tab_widgets, top_tab_widgets):
+                                wr = reg.get(t_id_f)
+                                if wr is not None and not wr["icon"].IsDisposed:
+                                    wr["icon"].Image = bmp
+                        return _apply_fav
+
+                    _fetch_favicon_async(
+                        t["url"],
+                        favicon_uri=t.get("favicon_uri", ""),
+                        on_loaded=_make_fav_applier(tid),
+                        private=bool(t.get("private")),
+                        ws_id=ws_id,
+                    )
         _layout_top_tabs()
         _update_autosleep_label()
 
@@ -2957,6 +3509,39 @@ def _run_unified_win32_host_sta(
                     msg_o = onion_reason or "Navigation to .onion is blocked under this workspace network profile."
                     _ui_dispatch(eff_form, lambda m=msg_o: MessageBox.Show(m, "XENO Network Privacy", MessageBoxButtons.OK, MessageBoxIcon.Warning))
                     return
+                if (
+                    _gsub_shield is not None
+                    and req_uri.lower().startswith(("http://", "https://"))
+                    and (daily is None or bool(daily.get_setting("phishing_shield", True)))
+                ):
+                    try:
+                        host_p = (urllib.parse.urlparse(req_uri).hostname or "").lower()
+                        if host_p and host_p not in phish_bypass_hosts:
+                            verdict = _gsub_shield.check_url_phishing_shield(req_uri)
+                            if verdict.get("blocked"):
+                                args.Cancel = True
+
+                                def _prompt_phish(u_ph: str = req_uri, h_ph: str = host_p) -> None:
+                                    ans = MessageBox.Show(
+                                        f"XENO GSUB-SHIELD blocked a suspected phishing URL:\n\n{u_ph}\n\n"
+                                        "Choose No (Recommended) to stay safe, or Yes to proceed for this session.",
+                                        "XENO Anti-Phishing Shield",
+                                        MessageBoxButtons.YesNo,
+                                        MessageBoxIcon.Warning,
+                                        MessageBoxDefaultButton.Button2,
+                                    )
+                                    if ans == DialogResult.Yes:
+                                        phish_bypass_hosts.add(h_ph)
+                                        try:
+                                            if core is not None:
+                                                core.Navigate(u_ph)
+                                        except Exception:
+                                            pass
+
+                                _ui_dispatch_async(eff_form, _prompt_phish)
+                                return
+                    except Exception:
+                        pass
             if on_nav_start is not None:
                 try:
                     on_nav_start(_s, args)
@@ -3058,6 +3643,8 @@ def _run_unified_win32_host_sta(
                 op = args.DownloadOperation
                 if op is None:
                     return
+                if state_holder is not None:
+                    state_holder["_last_download_ts"] = time.time()
                 path_holder = [str(args.ResultFilePath or "")]
                 dl_handlers = state_holder.setdefault("_dl_handlers", []) if state_holder is not None else []
                 state_cb_ref: List[Any] = []
@@ -3160,8 +3747,8 @@ def _run_unified_win32_host_sta(
                 _ctrl.AcceleratorKeyPressed += _on_accel
         except Exception:
             pass
-        _attach_network_shield(core, env)
-        _attach_webview_context_menu(core, env, ws_id, private=private)
+        _attach_network_shield(core, env, state_holder=state_holder)
+        _attach_webview_context_menu(core, env, ws_id, private=private, state_holder=state_holder)
 
         if initial_url:
             allowed_init, init_reason = _check_onion_nav(initial_url, ws_id)
@@ -3253,35 +3840,122 @@ def _run_unified_win32_host_sta(
                         except Exception:
                             pass
 
-                        def _on_tab_nav_start(_s: Any, _args: Any) -> None:
+                        def _on_tab_nav_start(_s: Any, args: Any) -> None:
+                            try:
+                                nav_id = int(getattr(args, "NavigationId", 0) or 0)
+                            except Exception:
+                                nav_id = 0
+                            try:
+                                req_uri = str(getattr(args, "Uri", "") or "")
+                            except Exception:
+                                req_uri = ""
+                            if nav_id:
+                                tab["_active_nav_id"] = nav_id
+                            if req_uri.startswith(("http://", "https://")):
+                                tab["_pending_nav_url"] = req_uri
+                            tab["_nav_committed"] = False
+                            tab["loading"] = True
+                            schedule_tab_update(tab)
                             load_bar.BackColor = _ws_accent_color(current_ws[0])
                             if current_ws[0] == ws_id and _cur_tabs() and _cur_idx() < len(_cur_tabs()) and _cur_tabs()[_cur_idx()] is tab:
                                 hover_bar.Visible = False
 
+                        def _on_content_loading(_s: Any, args: Any) -> None:
+                            try:
+                                nav_id = int(getattr(args, "NavigationId", 0) or 0)
+                            except Exception:
+                                nav_id = 0
+                            active_id = int(tab.get("_active_nav_id") or 0)
+                            if not nav_id or not active_id or nav_id == active_id:
+                                tab["_nav_committed"] = True
+
                         indexed_urls: Dict[str, float] = {}
 
                         def _on_done(_s: Any, e: Any) -> None:
+                            try:
+                                nav_id = int(getattr(e, "NavigationId", 0) or 0)
+                            except Exception:
+                                nav_id = 0
+                            active_nav_id = int(tab.get("_active_nav_id") or 0)
+                            if nav_id and active_nav_id and nav_id != active_nav_id:
+                                return
+                            tab["loading"] = False
+                            schedule_tab_update(tab)
                             load_bar.BackColor = c_bar
                             try:
                                 ok = bool(e.IsSuccess)
-                                u_now = str(core.Source or tab["url"])
+                                cur_src = str(core.Source or "")
+                                u_now = cur_src or tab["url"]
+                                target_url = str(tab.get("_pending_nav_url") or u_now)
                                 _apply_site_zoom(wv, u_now, tab)
                                 persist_ok = _ws_persist_allowed(ws_id)
-                                print(f"[xeno-host] NAV {'OK' if ok else 'ERR'} ({ws_id}): {u_now}", flush=True)
+                                print(f"[xeno-host] NAV {'OK' if ok else 'ERR'} ({ws_id}): {target_url if not ok else u_now}", flush=True)
                                 if ok and u_now.startswith(("http://", "https://")):
                                     tab["_err_page_for"] = ""
+                                    tab["_last_retry_url"] = ""
+                                    tab["_pending_nav_url"] = ""
                                 elif not ok:
                                     err_status = str(getattr(e, "WebErrorStatus", "") or "")
+                                    now_ts = time.time()
+                                    recent_dl = (now_ts - float(tab.get("_last_download_ts") or 0.0)) < 2.5
+                                    recent_stop = (now_ts - float(tab.get("_last_stop_ts") or 0.0)) < 2.0
+                                    if should_auto_retry_nav_error(
+                                        err_status,
+                                        target_url,
+                                        is_closing=host_closing[0],
+                                        nav_id=nav_id,
+                                        active_nav_id=active_nav_id,
+                                        nav_committed=bool(tab.get("_nav_committed")),
+                                        current_source=cur_src,
+                                        recent_download=recent_dl,
+                                        recent_user_stop=recent_stop,
+                                        last_retry_url=str(tab.get("_last_retry_url") or ""),
+                                        last_retry_ts=float(tab.get("_last_retry_ts") or 0.0),
+                                        now_ts=now_ts,
+                                    ):
+                                        tab["_last_retry_url"] = target_url
+                                        tab["_last_retry_ts"] = now_ts
+                                        tab["_err_page_for"] = ""
+                                        retry_u = target_url
+                                        _rt = Timer()
+                                        _rt.Interval = 150
+
+                                        def _retry_tick(_s_r: Any, _e_r: Any) -> None:
+                                            try:
+                                                _rt.Stop()
+                                                _rt.Dispose()
+                                            except Exception:
+                                                pass
+                                            try:
+                                                if _rt in layout_timers:
+                                                    layout_timers.remove(_rt)
+                                            except ValueError:
+                                                pass
+                                            if host_closing[0]:
+                                                return
+                                            try:
+                                                if not wv.IsDisposed and wv.CoreWebView2 is not None:
+                                                    print(f"[xeno-host] AUTO-RETRY ({ws_id}, {err_status}): {retry_u}", flush=True)
+                                                    wv.CoreWebView2.Navigate(retry_u)
+                                            except Exception:
+                                                pass
+
+                                        _rt.Tick += _retry_tick
+                                        _rt.Start()
+                                        layout_timers.append(_rt)
+                                        return
                                     if should_show_offline_error_page(
                                         ok,
-                                        u_now,
+                                        target_url,
                                         err_status,
                                         str(tab.get("_err_page_for") or ""),
                                         is_closing=host_closing[0],
+                                        nav_id=nav_id,
+                                        active_nav_id=active_nav_id,
                                     ):
-                                        tab["_err_page_for"] = u_now
+                                        tab["_err_page_for"] = target_url
                                         try:
-                                            core.NavigateToString(build_offline_error_html(u_now, err_status))
+                                            core.NavigateToString(build_offline_error_html(target_url, err_status))
                                         except Exception as err_exc:
                                             print(f"[xeno-host] error page failed: {err_exc}", flush=True)
                                         return
@@ -3352,14 +4026,24 @@ def _run_unified_win32_host_sta(
                             if new_t != tab["title"]:
                                 tab["title"] = new_t
                                 if current_ws[0] == ws_id:
-                                    schedule_sidebar_refresh()
+                                    schedule_tab_update(tab)
+
+                        def _on_audio_playing(_s: Any, _e: Any) -> None:
+                            try:
+                                playing = bool(core.IsDocumentPlayingAudio)
+                            except Exception:
+                                playing = False
+                            if playing != bool(tab.get("playing_audio")):
+                                tab["playing_audio"] = playing
+                                if current_ws[0] == ws_id:
+                                    schedule_tab_update(tab)
 
                         def _on_new_win(_s: Any, e: Any) -> None:
                             try:
                                 uri = str(e.Uri or "")
                                 if uri:
                                     e.Handled = True
-                                    add_tab(uri, switch=True, ws_id=ws_id, private=bool(tab.get("private")))
+                                    add_tab(uri, switch=True, ws_id=ws_id, private=bool(tab.get("private")), adjacent=True)
                             except Exception:
                                 pass
 
@@ -3370,13 +4054,15 @@ def _run_unified_win32_host_sta(
                                 furi = str(core.FaviconUri or "")
                                 if furi:
                                     tab["favicon_uri"] = furi
+                                    tid_f = int(tab.get("id") or 0)
 
                                     def _apply_tab_icon(bmp: Any) -> None:
                                         if current_ws[0] != ws_id:
                                             return
-                                        for btn in (tab.get("_btns") or []):
-                                            if btn is not None and not btn.IsDisposed:
-                                                btn.Image = bmp
+                                        for reg in (side_tab_widgets, top_tab_widgets):
+                                            wr = reg.get(tid_f)
+                                            if wr is not None and not wr["icon"].IsDisposed:
+                                                wr["icon"].Image = bmp
 
                                     _fetch_favicon_async(
                                         tab["url"],
@@ -3416,11 +4102,19 @@ def _run_unified_win32_host_sta(
                                 pass
 
                         # Keep strong Python references so GC never collects event handlers
-                        tab["_handlers"] = (_on_done, _on_nav, _on_title, _on_new_win, _on_favicon, _on_web_msg)
+                        tab["_handlers"] = (_on_done, _on_nav, _on_title, _on_new_win, _on_favicon, _on_web_msg, _on_audio_playing, _on_content_loading)
                         core.NavigationCompleted += _on_done
+                        try:
+                            core.ContentLoading += _on_content_loading
+                        except Exception:
+                            pass
                         core.SourceChanged += _on_nav
                         core.DocumentTitleChanged += _on_title
                         core.NewWindowRequested += _on_new_win
+                        try:
+                            core.IsDocumentPlayingAudioChanged += _on_audio_playing
+                        except Exception:
+                            pass
                         try:
                             core.WebMessageReceived += _on_web_msg
                         except Exception:
@@ -3509,6 +4203,10 @@ def _run_unified_win32_host_sta(
                 tk.ContinueWith(System.Action[System.Threading.Tasks.Task[System.String]](_save))
             except Exception:
                 pass
+        tab.pop("_handlers", None)
+        tab.pop("_sec_handlers", None)
+        tab.pop("_shield_handlers", None)
+        tab.pop("_dl_handlers", None)
         try:
             primary_host.Controls.Remove(tab["wv"])
             tab["wv"].Dispose()
@@ -3516,7 +4214,11 @@ def _run_unified_win32_host_sta(
             pass
         tab["wv"] = None
         tab["sleeping"] = True
-        refresh_sidebar_tabs()
+        tab["loading"] = False
+        tab["playing_audio"] = False
+        if target_ws == current_ws[0]:
+            _update_single_tab_widget(tab)
+            _update_autosleep_label()
 
     def sleep_active_tab(_s: Any = None, _e: Any = None) -> None:
         sleep_tab(_cur_idx(), current_ws[0])
@@ -3552,23 +4254,86 @@ def _run_unified_win32_host_sta(
             else:
                 find_count_lbl.Text = "0 / 0"
 
-    def close_tab(idx: int) -> None:
-        tlist = _cur_tabs()
-        if len(tlist) <= 1:
-            return
-        t = tlist.pop(idx)
-        if not t.get("private") and _ws_persist_allowed(current_ws[0]):
-            closed_tabs.append({"url": str(t.get("url") or ""), "ws_id": current_ws[0], "private": False})
+    def _dispose_closed_tab(t: Dict[str, Any], ws_id: str) -> None:
+        if not t.get("private") and _ws_persist_allowed(ws_id):
+            closed_tabs.append({"url": str(t.get("url") or ""), "ws_id": ws_id, "private": False})
             del closed_tabs[:-25]
+        t.pop("_handlers", None)
+        t.pop("_sec_handlers", None)
+        t.pop("_shield_handlers", None)
+        t.pop("_dl_handlers", None)
+        tid = int(t.get("id") or 0)
+        _dirty_tabs.pop(tid, None)
         try:
             if t["wv"] is not None:
                 primary_host.Controls.Remove(t["wv"])
                 t["wv"].Dispose()
         except Exception:
             pass
-        if _cur_idx() >= len(tlist):
-            _set_cur_idx(len(tlist) - 1)
-        switch_tab(_cur_idx())
+        t["wv"] = None
+        if ws_id == current_ws[0]:
+            _dispose_tab_widget(side_tab_widgets, sidebar_tabs_panel, tid)
+            _dispose_tab_widget(top_tab_widgets, top_tabs_host, tid)
+
+    def close_tab(idx: int, *, from_mouse: bool = False) -> None:
+        tlist = _cur_tabs()
+        if len(tlist) <= 1 or not (0 <= idx < len(tlist)):
+            return
+        if from_mouse and top_tab_bar.Visible and not tlist[idx].get("pinned") and locked_tab_width[0] is None:
+            locked_tab_width[0] = last_normal_tab_width[0]
+        old_active = _cur_idx()
+        was_active = (idx == old_active)
+        t = tlist.pop(idx)
+        _dispose_closed_tab(t, current_ws[0])
+        new_active = next_active_after_close(old_active, idx, len(tlist))
+        _set_cur_idx(new_active)
+        if was_active:
+            switch_tab(new_active)
+        else:
+            # Inactive tab closed: NEVER disturb url_box, hover_bar, find_bar, or active WebView!
+            if len(tlist) == 1:
+                _update_single_tab_widget(tlist[0])
+            _layout_top_tabs()
+            _update_autosleep_label()
+        try:
+            _play_ui_sound("close")
+        except Exception:
+            pass
+
+    def close_tab_by_id(tid: int, *, from_mouse: bool = False) -> None:
+        idx = _index_of_tab_id(tid)
+        if idx >= 0:
+            close_tab(idx, from_mouse=from_mouse)
+
+    def close_tabs_batch(indices: List[int]) -> None:
+        tlist = _cur_tabs()
+        if len(tlist) <= 1 or not indices:
+            return
+        uniq = sorted({i for i in indices if 0 <= i < len(tlist)}, reverse=True)
+        # Always keep at least one tab open.
+        if len(uniq) >= len(tlist):
+            uniq = uniq[:-1]
+        if not uniq:
+            return
+        active_tab = tlist[_cur_idx()]
+        was_active_closed = False
+        ws_id = current_ws[0]
+        with _freeze_redraw(top_tabs_host), _freeze_redraw(sidebar_tabs_panel):
+            for i in uniq:
+                if tlist[i] is active_tab:
+                    was_active_closed = True
+                t_pop = tlist.pop(i)
+                _dispose_closed_tab(t_pop, ws_id)
+        if was_active_closed:
+            new_active = max(0, min(len(tlist) - 1, _cur_idx()))
+            switch_tab(new_active)
+        else:
+            new_active = next((k for k, item in enumerate(tlist) if item is active_tab), 0)
+            _set_cur_idx(new_active)
+            if len(tlist) == 1:
+                _update_single_tab_widget(tlist[0])
+            _layout_top_tabs()
+            _update_autosleep_label()
         try:
             _play_ui_sound("close")
         except Exception:
@@ -3586,26 +4351,41 @@ def _run_unified_win32_host_sta(
             add_tab(u, switch=True, private=bool(rec.get("private")))
             return
 
-    def add_tab(url: str, switch: bool = True, ws_id: Optional[str] = None, private: bool = False) -> None:
+    def add_tab(
+        url: str,
+        switch: bool = True,
+        ws_id: Optional[str] = None,
+        private: bool = False,
+        adjacent: bool = False,
+    ) -> None:
         target_ws = ws_id or current_ws[0]
+        locked_tab_width[0] = None
         wv = WebView2()
         wv.Dock = DockStyle.Fill
         wv.DefaultBackgroundColor = c_bg
         wv.Visible = False
         primary_host.Controls.Add(wv)
         tab = {
+            "id": _alloc_tab_id(),
+            "ws_id": target_ws,
             "wv": wv,
             "url": url,
             "title": urllib.parse.urlparse(url).hostname or "XENO",
             "sleeping": False,
             "pinned": False,
             "private": private,
+            "playing_audio": False,
+            "loading": False,
             "last_active_ts": time.time(),
         }
-        workspace_tabs[target_ws].append(tab)
+        tlist = workspace_tabs[target_ws]
+        pos = compute_insert_index(tlist, workspace_active[target_ws], adjacent=adjacent)
+        tlist.insert(pos, tab)
+        if not switch and pos <= workspace_active[target_ws] and len(tlist) > 1:
+            workspace_active[target_ws] += 1
         if target_ws == current_ws[0]:
             if switch:
-                switch_tab(len(workspace_tabs[target_ws]) - 1)
+                switch_tab(pos)
             else:
                 refresh_sidebar_tabs()
         _init_tab_webview(tab, url, target_ws)
@@ -3616,12 +4396,16 @@ def _run_unified_win32_host_sta(
 
     def add_sleeping_tab(url: str, ws_id: str) -> None:
         workspace_tabs[ws_id].append({
+            "id": _alloc_tab_id(),
+            "ws_id": ws_id,
             "wv": None,
             "url": url,
             "title": urllib.parse.urlparse(url).hostname or "XENO",
             "sleeping": True,
             "pinned": False,
             "private": False,
+            "playing_audio": False,
+            "loading": False,
             "last_active_ts": time.time(),
         })
 
@@ -3630,6 +4414,7 @@ def _run_unified_win32_host_sta(
         if ws_id not in workspace_tabs:
             return
         current_ws[0] = ws_id
+        locked_tab_width[0] = None
         host_prefs["active_workspace"] = ws_id
         save_host_prefs(profile_dir, host_prefs)
 
@@ -3672,6 +4457,7 @@ def _run_unified_win32_host_sta(
             return
         cur["url"] = u
         cur["_err_page_for"] = ""
+        cur["_last_retry_url"] = ""
         url_box.Text = u
         _update_lock(u)
         _update_star_btn(u)
@@ -4640,10 +5426,20 @@ def _run_unified_win32_host_sta(
 
         chk_top_tabs = CheckBox()
         chk_top_tabs.Text = "Top tab bar (Ctrl+Shift+U)"
-        chk_top_tabs.SetBounds(px(210), px(y), px(260), px(24))
+        chk_top_tabs.SetBounds(px(210), px(y), px(230), px(24))
         chk_top_tabs.ForeColor = c_text
         chk_top_tabs.Checked = bool(top_tabs_visible[0])
         panel.Controls.Add(chk_top_tabs)
+
+        chk_phish = CheckBox()
+        chk_phish.Text = "Anti-phishing GSUB-SHIELD"
+        chk_phish.SetBounds(px(450), px(y), px(260), px(24))
+        chk_phish.ForeColor = c_text
+        try:
+            chk_phish.Checked = bool(daily.get_setting("phishing_shield", True)) if daily is not None else True
+        except Exception:
+            chk_phish.Checked = True
+        panel.Controls.Add(chk_phish)
         y += 32
 
         def _clear(kind: str) -> None:
@@ -4989,6 +5785,7 @@ def _run_unified_win32_host_sta(
                 daily.set_setting("password_autosave", bool(chk.Checked))
                 daily.set_setting("general_autofill", bool(chk_af.Checked))
                 daily.set_setting("ui_sounds", bool(chk_snd.Checked))
+                daily.set_setting("phishing_shield", bool(chk_phish.Checked))
                 if net_prof_obj is not None and _netprof is not None:
                     try:
                         _netprof.save_network_profile(daily, sel_ws, net_prof_obj)
@@ -5292,14 +6089,51 @@ def _run_unified_win32_host_sta(
         top_tab_scroll[0] = top_tab_scroll[0] + px(160)
         _layout_top_tabs()
 
+    def _on_top_tabs_wheel(_s: Any, ev: Any) -> None:
+        delta = int(getattr(ev, "Delta", 0) or 0)
+        if delta != 0:
+            step = -px(96) if delta > 0 else px(96)
+            top_tab_scroll[0] = max(0, top_tab_scroll[0] + step)
+            _layout_top_tabs()
+
+    def _on_top_bar_mouse_leave(_s: Any, _e: Any) -> None:
+        if locked_tab_width[0] is None:
+            return
+        try:
+            rect = top_tab_bar.RectangleToScreen(top_tab_bar.ClientRectangle)
+            if rect.Contains(Form.MousePosition):
+                return
+        except Exception:
+            pass
+        locked_tab_width[0] = None
+        _layout_top_tabs()
+
     btn_top_scroll_l.Click += _scroll_top_tabs_left
     btn_top_scroll_r.Click += _scroll_top_tabs_right
     top_tabs_host.DoubleClick += lambda _s, _e: add_tab(_home_url(), switch=True)
     top_tab_bar.DoubleClick += lambda _s, _e: add_tab(_home_url(), switch=True)
-    btn_top_ws.Click += lambda _s, _e: make_dark_menu([
+    top_tab_bar.MouseWheel += _on_top_tabs_wheel
+    top_tabs_host.MouseWheel += _on_top_tabs_wheel
+    top_tab_bar.MouseLeave += _on_top_bar_mouse_leave
+    top_ws_menu = make_dark_menu([
         (f"{w['label']} workspace", (lambda target_ws: lambda: switch_workspace(target_ws))(w["id"]))
         for w in WORKSPACE_DEFS
-    ]).Show(btn_top_ws, Point(0, btn_top_ws.Height))
+    ])
+    btn_top_ws.Click += lambda _s, _e: top_ws_menu.Show(btn_top_ws, Point(0, btn_top_ws.Height))
+
+    def _on_new_tab_mid_up(_s: Any, ev: Any) -> None:
+        if ev.Button == MouseButtons.Middle:
+            _ui_dispatch_async(form, reopen_closed_tab)
+
+    def _on_reload_mid_up(_s: Any, ev: Any) -> None:
+        if ev.Button == MouseButtons.Middle:
+            tl = _cur_tabs()
+            if tl and _cur_idx() < len(tl):
+                cur_t = tl[_cur_idx()]
+                _ui_dispatch_async(form, lambda u=cur_t["url"], p=bool(cur_t.get("private")): add_tab(u, switch=False, private=p, adjacent=True))
+
+    btn_top_new_tab.MouseUp += _on_new_tab_mid_up
+    btn_reload.MouseUp += _on_reload_mid_up
 
     tab_tooltip.SetToolTip(btn_sidebar, "Toggle Sidebar (Ctrl+B)")
     tab_tooltip.SetToolTip(btn_back, "Back (Alt+Left)")
@@ -5667,6 +6501,9 @@ def _run_unified_win32_host_sta(
             core = _active_core()
             if core is not None:
                 try:
+                    tl_stop = _cur_tabs()
+                    if tl_stop and 0 <= _cur_idx() < len(tl_stop):
+                        tl_stop[_cur_idx()]["_last_stop_ts"] = time.time()
                     core.Stop()
                 except Exception:
                     pass
@@ -5747,6 +6584,12 @@ def _run_unified_win32_host_sta(
 
     def _on_closing(_s: Any, _e: Any) -> None:
         host_closing[0] = True
+        if ipc_server_holder[0] is not None:
+            try:
+                ipc_server_holder[0].stop()
+            except Exception:
+                pass
+            ipc_server_holder[0] = None
         try:
             auto_sleep_timer.Stop()
             auto_sleep_timer.Dispose()
@@ -5762,6 +6605,20 @@ def _run_unified_win32_host_sta(
             tab_tooltip.Dispose()
         except Exception:
             pass
+        try:
+            top_ws_menu.Dispose()
+        except Exception:
+            pass
+        for _tid_d in list(side_tab_widgets.keys()):
+            _dispose_tab_widget(side_tab_widgets, sidebar_tabs_panel, _tid_d)
+        for _tid_d in list(top_tab_widgets.keys()):
+            _dispose_tab_widget(top_tab_widgets, top_tabs_host, _tid_d)
+        try:
+            if not drop_indicator.IsDisposed:
+                drop_indicator.Dispose()
+        except Exception:
+            pass
+        shield_handlers.clear()
         for tmr in list(layout_timers):
             try:
                 tmr.Stop()
@@ -5826,6 +6683,29 @@ def _run_unified_win32_host_sta(
             add_tab(_home_url(), switch=True, ws_id=ws_id)
         if open_url:
             add_tab(open_url, switch=True, ws_id=ws_id)
+        if sys.platform == "win32":
+            try:
+                from xeno_single_instance import SingleInstanceServer
+
+                def _on_ipc_open(incoming_url: str) -> None:
+                    def _focus_and_open() -> None:
+                        try:
+                            if form.WindowState == FormWindowState.Minimized:
+                                form.WindowState = FormWindowState.Normal
+                            form.BringToFront()
+                            form.Activate()
+                        except Exception:
+                            pass
+                        if incoming_url:
+                            add_tab(incoming_url, switch=True, ws_id=current_ws[0], adjacent=True)
+
+                    _ui_dispatch_async(form, _focus_and_open)
+
+                ipc_srv = SingleInstanceServer(profile_name, _on_ipc_open)
+                if ipc_srv.start():
+                    ipc_server_holder[0] = ipc_srv
+            except Exception as exc:
+                print(f"[xeno-host] single-instance IPC disabled: {exc}", flush=True)
         refresh_workspace_bookmarks()
         refresh_sidebar_tabs()
         _update_star_btn()
@@ -5855,7 +6735,27 @@ def _run_unified_win32_host_sta(
             _t.Start()
             layout_timers.append(_t)
 
+    def _on_closed(_s: Any, _e: Any) -> None:
+        _fav_inflight.clear()
+        for _bmp_collection in (
+            list(_fav_bmp_cache.values()),
+            list(_vec_bmp_cache.values()),
+            list(_retired_bmps),
+            list(icon_keepalive),
+        ):
+            for _bmp_d in _bmp_collection:
+                try:
+                    if _bmp_d is not None:
+                        _bmp_d.Dispose()
+                except Exception:
+                    pass
+        _fav_bmp_cache.clear()
+        _vec_bmp_cache.clear()
+        _retired_bmps.clear()
+        icon_keepalive.clear()
+
     form.FormClosing += _on_closing
+    form.FormClosed += _on_closed
     form.Shown += _on_shown
     Application.Run(form)
     return True

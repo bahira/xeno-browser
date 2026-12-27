@@ -1,0 +1,47 @@
+{
+  "date": "2026-12-27",
+  "platform": "Windows-10-10.0.19045-SP0",
+  "python": "3.10.4",
+  "tabs": {
+    "iterations": 5000,
+    "reconcile_us_per_op": 40.94,
+    "destroyed_on_title_update": 0,
+    "width_lock_us_per_op": 10.47
+  },
+  "daily_driver": {
+    "visits": 200,
+    "median_ms": 4.59,
+    "p95_ms": 7.625,
+    "visits_per_sec": 209.3
+  },
+  "xl_paint": {
+    "viewport": "1200x1600",
+    "boxes": 120,
+    "opaque_median_ms": 1.432,
+    "opaque_mpx_per_sec": 2933.0,
+    "alpha_median_ms": 19.036,
+    "alpha_mpx_per_sec": 220.6
+  },
+  "xl_css": {
+    "stylesheet_kb": 99.3,
+    "c99_rules": 1200,
+    "py_rules": 1200,
+    "c99_parse_median_ms": 2.15,
+    "c99_mb_per_sec": 45.1,
+    "py_regex_median_ms": 1.704,
+    "speedup_vs_py_regex": 0.79,
+    "match_style_50_rules_us": 46.2
+  },
+  "xl_dom_cull": {
+    "index_html_bytes": 29355,
+    "xl_dom_nodes": 235,
+    "xl_dom_median_ms": 0.556,
+    "xl_dom_mb_per_sec": 50.4,
+    "cull_10k_buffers_median_ms": 0.077
+  },
+  "gsub_ipc": {
+    "gsub_shield_us_per_url": 14.73,
+    "gsub_urls_per_sec": 67874.0,
+    "single_instance_ipc_median_ms": 0.275
+  }
+}

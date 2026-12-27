@@ -36,6 +36,8 @@ py-modules = [
     "xeno_media",
     "xeno_modules",
     "xeno_native_host",
+    "xeno_tabs_state",
+    "xeno_single_instance",
     "xeno_network_profile",
     "xeno_pdf_shield",
     "xeno_updater",
@@ -48,6 +50,9 @@ py-modules = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+markers = [
+    "slow: heavy fuzz or stress tests skipped during fast local loops",
+]
 filterwarnings = [
     'ignore:The configuration option "asyncio_default_fixture_loop_scope" is unset\.:pytest.PytestDeprecationWarning',
 ]

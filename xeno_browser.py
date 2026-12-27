@@ -1750,23 +1750,124 @@ BROWSER_HTML = r"""<!DOCTYPE html>
     }).catch(() => {});
   }
 
-  function renderTabs() {
-    tabsRow.querySelectorAll(".tab").forEach((el) => el.remove());
-    for (const t of tabs) {
-      const el = document.createElement("div");
-      el.className = "tab" + (t.id === activeId ? " active" : "");
-      el.innerHTML = `<span class="tab-title">${esc(t.title || t.url)}</span>${tabs.length > 1 ? '<span class="tab-x">×</span>' : ''}`;
-      el.addEventListener("click", (e) => {
-        stopSpeech(true);
-        if (e.target.classList.contains("tab-x")) {
-          tabs = tabs.filter((x) => x.id !== t.id);
-          if (activeId === t.id) activeId = tabs[0].id;
-          renderTabs(); renderPage(); return;
+  const tabEls = new Map();
+  let midDownTabId = null;
+
+  function openUrlInTab(rawUrl, switchTo = false, adjacent = true) {
+    if (!rawUrl) return;
+    const nt = { id: nextId++, title: rawUrl, url: rawUrl, history: [], hIdx: -1, data: null };
+    const aIdx = tabs.findIndex((x) => x.id === activeId);
+    const pos = adjacent && aIdx >= 0 ? aIdx + 1 : tabs.length;
+    tabs.splice(pos, 0, nt);
+    if (switchTo) {
+      stopSpeech(true);
+      activeId = nt.id;
+      renderTabs();
+      navigate(rawUrl, true, false);
+    } else {
+      renderTabs();
+      fetch("/api/navigate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: rawUrl, scroll_y: 0, view_h: viewport.clientHeight || 820, bypass_cache: false }),
+      }).then((r) => r.json()).then((d) => {
+        if (d && !d.error) {
+          nt.url = d.url || rawUrl;
+          nt.title = d.title || nt.url;
+          nt.data = d;
+          nt.history = [nt.url];
+          nt.hIdx = 0;
+          updateTabEl(nt);
+          if (activeId === nt.id) renderPage();
         }
-        activeId = t.id; urlInput.value = t.url || "";
-        renderTabs(); renderPage();
-      });
-      tabsRow.insertBefore(el, newTabBtn);
+      }).catch(() => {});
+    }
+  }
+
+  function closeTabById(tid) {
+    if (tabs.length <= 1) return;
+    const idx = tabs.findIndex((x) => x.id === tid);
+    if (idx < 0) return;
+    const wasActive = (tid === activeId);
+    const closed = tabs.splice(idx, 1)[0];
+    if (closed) closedTabs.push(closed);
+    if (wasActive) {
+      stopSpeech(true);
+      const nextIdx = Math.max(0, Math.min(idx, tabs.length - 1));
+      activeId = tabs[nextIdx].id;
+      urlInput.value = tabs[nextIdx].url || "";
+    }
+    const el = tabEls.get(tid);
+    if (el) { el.remove(); tabEls.delete(tid); }
+    for (const item of tabs) updateTabEl(item);
+    if (wasActive) {
+      renderPage();
+      syncPrefButtons();
+    }
+  }
+
+  function updateTabEl(t) {
+    const el = tabEls.get(t.id);
+    if (!el) return;
+    el.classList.toggle("active", t.id === activeId);
+    const titleEl = el.querySelector(".tab-title");
+    const wantTitle = t.title || t.url || "Tab";
+    if (titleEl && titleEl.textContent !== wantTitle) titleEl.textContent = wantTitle;
+    const xEl = el.querySelector(".tab-x");
+    if (xEl) xEl.style.display = tabs.length > 1 ? "" : "none";
+  }
+
+  function renderTabs() {
+    const alive = new Set(tabs.map((t) => t.id));
+    for (const [id, el] of Array.from(tabEls.entries())) {
+      if (!alive.has(id)) { el.remove(); tabEls.delete(id); }
+    }
+    for (const t of tabs) {
+      let el = tabEls.get(t.id);
+      if (!el) {
+        el = document.createElement("div");
+        el.className = "tab";
+        el.dataset.tabId = String(t.id);
+        el.innerHTML = `<span class="tab-title"></span><span class="tab-x" title="Close tab">×</span>`;
+        el.addEventListener("mousedown", (e) => {
+          if (e.button === 1) {
+            e.preventDefault();
+            midDownTabId = t.id;
+          }
+        });
+        el.addEventListener("auxclick", (e) => {
+          if (e.button === 1) {
+            e.preventDefault();
+            const ok = midDownTabId === t.id;
+            midDownTabId = null;
+            if (ok) closeTabById(t.id);
+          }
+        });
+        el.addEventListener("click", (e) => {
+          if (e.target.classList.contains("tab-x")) {
+            e.stopPropagation();
+            closeTabById(t.id);
+            return;
+          }
+          if (activeId !== t.id) {
+            stopSpeech(true);
+            activeId = t.id;
+            urlInput.value = t.url || "";
+            for (const item of tabs) updateTabEl(item);
+            renderPage();
+            syncPrefButtons();
+          }
+        });
+        tabEls.set(t.id, el);
+        tabsRow.insertBefore(el, newTabBtn);
+      } else {
+        const expected = tabs[tabs.indexOf(t) + 1];
+        const refNode = expected ? (tabEls.get(expected.id) || newTabBtn) : newTabBtn;
+        if (el.nextSibling !== refNode) {
+          tabsRow.insertBefore(el, refNode);
+        }
+      }
+      updateTabEl(t);
     }
   }
 
@@ -1868,7 +1969,18 @@ BROWSER_HTML = r"""<!DOCTYPE html>
     pageSheet.querySelectorAll("a.xlink[data-href]").forEach((a) => {
       const href = a.getAttribute("data-href");
       a.addEventListener("mouseenter", () => triggerHoverPrefetch(href));
-      a.addEventListener("click", (e) => { e.preventDefault(); navigate(href, true, false); });
+      a.addEventListener("mousedown", (e) => { if (e.button === 1) e.preventDefault(); });
+      a.addEventListener("auxclick", (e) => {
+        if (e.button === 1) {
+          e.preventDefault();
+          openUrlInTab(href, false, true);
+        }
+      });
+      a.addEventListener("click", (e) => {
+        e.preventDefault();
+        if (e.ctrlKey || e.metaKey) openUrlInTab(href, false, true);
+        else navigate(href, true, false);
+      });
     });
     pageSheet.querySelectorAll("img[data-zoom]").forEach((im) => {
       im.addEventListener("click", () => {
@@ -2180,13 +2292,7 @@ BROWSER_HTML = r"""<!DOCTYPE html>
   applyZoom(readerZoom);
 
   function closeActiveTab() {
-    if (tabs.length <= 1) return;
-    stopSpeech(true);
-    const cur = curTab();
-    closedTabs.push(cur);
-    tabs = tabs.filter((x) => x.id !== cur.id);
-    activeId = tabs[tabs.length - 1].id;
-    renderTabs(); renderPage(); syncPrefButtons();
+    closeTabById(activeId);
   }
   function reopenClosedTab() {
     if (!closedTabs.length) return;
@@ -2281,6 +2387,13 @@ BROWSER_HTML = r"""<!DOCTYPE html>
       `<span class="bm" data-url="${esc(b.url)}">${esc(b.title)}<span class="bm-x" data-rm="${esc(b.url)}" title="Remove">×</span></span>`
     ).join("");
     bmList.querySelectorAll(".bm").forEach((el) => {
+      el.addEventListener("mousedown", (e) => { if (e.button === 1) e.preventDefault(); });
+      el.addEventListener("auxclick", (e) => {
+        if (e.button === 1) {
+          e.preventDefault();
+          openUrlInTab(el.getAttribute("data-url"), false, true);
+        }
+      });
       el.onclick = async (e) => {
         if (e.target.classList.contains("bm-x")) {
           e.stopPropagation();
@@ -2291,6 +2404,10 @@ BROWSER_HTML = r"""<!DOCTYPE html>
           const d = await r.json();
           userPrefs.bookmarks = d.bookmarks || userPrefs.bookmarks;
           renderBookmarks(); syncPrefButtons();
+          return;
+        }
+        if (e.ctrlKey || e.metaKey) {
+          openUrlInTab(el.getAttribute("data-url"), false, true);
           return;
         }
         navigate(el.getAttribute("data-url"), true, false);
@@ -3182,6 +3299,7 @@ def main() -> int:
     ap.add_argument("--vault-path", default=None, help="Custom path for XVM mmap vault file")
     ap.add_argument("--profile", default="default", help="Isolated user profile name (default, work, personal, ...)")
     ap.add_argument("--portable", action="store_true", help="Store profile + vault next to the executable (XENO-Portable/)")
+    ap.add_argument("--new-instance", action="store_true", help="Force launching a new desktop window instead of forwarding to an existing instance")
     ap.add_argument("--install-shortcut", action="store_true", help="Create a native Windows Desktop shortcut with XENO icon and exit")
     ap.add_argument("--update", action="store_true", help="Check GitHub Releases, verify SHA-256, and self-update executable")
     ap.add_argument("target", nargs="?", default=None, help="URL or file to open (passed by Windows when XENO is the default handler)")
@@ -3219,6 +3337,14 @@ def main() -> int:
         )
 
     prof = sanitize_profile_name(args.profile)
+    if args.desktop and not args.new_instance and sys.platform == "win32":
+        try:
+            from xeno_single_instance import try_forward_to_existing_instance
+            if try_forward_to_existing_instance(prof, open_url):
+                print(f"[xeno-browser {CURRENT_VERSION}] Forwarded launch to running instance (profile={prof}).", flush=True)
+                return 0
+        except Exception:
+            pass
     bind_port = args.port if args.port is not None else (0 if args.desktop else DEFAULT_PORT)
     vault_path = args.vault_path
     if not vault_path and (args.persist or args.desktop):

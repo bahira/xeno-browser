@@ -13,6 +13,7 @@ if sys.platform == "win32":
         ("kernels/xeno_media.dll", "kernels"),
         ("kernels/xl_dom.dll", "kernels"),
         ("kernels/xl_paint.dll", "kernels"),
+        ("kernels/xl_css.dll", "kernels"),
     ]
     _console = False
     _icon = ["assets/xeno_browser.ico"]
@@ -24,6 +25,7 @@ elif sys.platform == "darwin":
         ("kernels/libxeno_media.dylib", "kernels"),
         ("kernels/libxl_dom.dylib", "kernels"),
         ("kernels/libxl_paint.dylib", "kernels"),
+        ("kernels/libxl_css.dylib", "kernels"),
     ]
     _console = False
     _icon = None
@@ -35,6 +37,7 @@ else:
         ("kernels/libxeno_media.so", "kernels"),
         ("kernels/libxl_dom.so", "kernels"),
         ("kernels/libxl_paint.so", "kernels"),
+        ("kernels/libxl_css.so", "kernels"),
     ]
     _console = True
     _icon = None
@@ -55,6 +58,8 @@ _datas = [
 
 _hiddenimports = [
     "xeno_native_host",
+    "xeno_tabs_state",
+    "xeno_single_instance",
     "xeno_daily_driver",
     "xeno_network_profile",
     "xeno_icons",
@@ -87,24 +92,54 @@ a = Analysis(
 )
 pyz = PYZ(a.pure)
 
-exe = EXE(
-    pyz,
-    a.scripts,
-    a.binaries,
-    a.datas,
-    [],
-    name=_bin_name,
-    debug=False,
-    bootloader_ignore_signals=False,
-    strip=False,
-    upx=False,
-    upx_exclude=[],
-    runtime_tmpdir=None,
-    console=_console,
-    disable_windowed_traceback=False,
-    argv_emulation=False,
-    target_arch=None,
-    codesign_identity=None,
-    entitlements_file=None,
-    icon=_icon,
-)
+_bundle_mode = os.environ.get("XENO_BUNDLE_MODE", "onefile").strip().lower()
+if _bundle_mode == "onedir":
+    exe = EXE(
+        pyz,
+        a.scripts,
+        [],
+        exclude_binaries=True,
+        name=_bin_name,
+        debug=False,
+        bootloader_ignore_signals=False,
+        strip=False,
+        upx=False,
+        console=_console,
+        disable_windowed_traceback=False,
+        argv_emulation=False,
+        target_arch=None,
+        codesign_identity=None,
+        entitlements_file=None,
+        icon=_icon,
+    )
+    coll = COLLECT(
+        exe,
+        a.binaries,
+        a.datas,
+        strip=False,
+        upx=False,
+        upx_exclude=[],
+        name=_bin_name,
+    )
+else:
+    exe = EXE(
+        pyz,
+        a.scripts,
+        a.binaries,
+        a.datas,
+        [],
+        name=_bin_name,
+        debug=False,
+        bootloader_ignore_signals=False,
+        strip=False,
+        upx=False,
+        upx_exclude=[],
+        runtime_tmpdir=None,
+        console=_console,
+        disable_windowed_traceback=False,
+        argv_emulation=False,
+        target_arch=None,
+        codesign_identity=None,
+        entitlements_file=None,
+        icon=_icon,
+    )

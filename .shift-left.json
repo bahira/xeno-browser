@@ -29,6 +29,36 @@
         "-Werror",
         "-Wmissing-prototypes"
       ]
+    },
+    {
+      "file": "kernels/xl_dom.c",
+      "flags": [
+        "-std=c99",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wmissing-prototypes"
+      ]
+    },
+    {
+      "file": "kernels/xl_paint.c",
+      "flags": [
+        "-std=c99",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wmissing-prototypes"
+      ]
+    },
+    {
+      "file": "kernels/xl_css.c",
+      "flags": [
+        "-std=c99",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wmissing-prototypes"
+      ]
     }
   ]
 }

@@ -24,6 +24,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "general_autofill": True,
     "zoom_default": 1.0,
     "ui_sounds": True,
+    "phishing_shield": True,
 }
 
 HISTORY_LIMIT = 5000
@@ -47,7 +48,7 @@ def _validate_setting(key: str, value: Any) -> Any:
         if z != z or z <= 0.0:  # NaN or non-positive
             return float(DEFAULT_SETTINGS["zoom_default"])
         return round(max(0.25, min(5.0, z)), 2)
-    if key in ("password_autosave", "general_autofill", "ui_sounds"):
+    if key in ("password_autosave", "general_autofill", "ui_sounds", "phishing_shield"):
         return bool(value)
     if key == "search_engine":
         s = str(value or "").strip()
@@ -119,13 +120,17 @@ class DailyDriverStore:
         except (OSError, ValueError):
             return fallback
 
-    def _atomic_write(self, path: str, payload: Any) -> None:
+    def _atomic_write(self, path: str, payload: Any, *, compact: bool = False, fsync: bool = True) -> None:
         fd, tmp_path = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=self.storage_dir)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(payload, fh, ensure_ascii=False, indent=1)
+                if compact:
+                    json.dump(payload, fh, ensure_ascii=False, separators=(",", ":"))
+                else:
+                    json.dump(payload, fh, ensure_ascii=False, indent=1)
                 fh.flush()
-                os.fsync(fh.fileno())
+                if fsync:
+                    os.fsync(fh.fileno())
             os.replace(tmp_path, path)
         except BaseException:
             try:
@@ -213,11 +218,11 @@ class DailyDriverStore:
                 if newest["url"] == clean_url and now - newest["ts"] <= HISTORY_DEDUPE_WINDOW:
                     if clean_title and newest["title"] != clean_title:
                         newest["title"] = clean_title
-                        self._atomic_write(self._history_path, self._history)
+                        self._atomic_write(self._history_path, self._history, compact=True, fsync=False)
                     return
             self._history.insert(0, {"url": clean_url, "title": clean_title, "ts": now})
             del self._history[HISTORY_LIMIT:]
-            self._atomic_write(self._history_path, self._history)
+            self._atomic_write(self._history_path, self._history, compact=True, fsync=False)
 
     def list_history(self, limit: int = 500, query: str = "") -> list[dict[str, Any]]:
         needle = (query or "").strip().lower()
@@ -327,7 +332,7 @@ class DailyDriverStore:
             self._downloads = [item for item in self._downloads if item.get("path") != clean_path]
             self._downloads.insert(0, entry)
             del self._downloads[DOWNLOAD_LIMIT:]
-            self._atomic_write(self._downloads_path, self._downloads)
+            self._atomic_write(self._downloads_path, self._downloads, compact=True, fsync=False)
 
     def list_downloads(self, limit: int = 100) -> list[dict[str, Any]]:
         with self._lock:

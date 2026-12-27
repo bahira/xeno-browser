@@ -1,10 +1,14 @@
 /* =========================================================================
- * XL-Engine P3 (spike) — Rectangle painter into an RGBA8 framebuffer (C99)
+ * XL-Engine P3 — Fast rectangle painter into an RGBA8 framebuffer (C99)
  *
- * Fills axis-aligned boxes with alpha blending, clipping every box to the
- * framebuffer and rejecting NaN/infinite/negative geometry. This is the
- * first paint brick of the XL-Engine plan (docs/XL_ENGINE_PLAN.md): text
- * shaping and real rasterization come later; the loop is scalar on purpose.
+ * Fills axis-aligned boxes with bit-exact alpha blending, clipping every box
+ * to the framebuffer and rejecting NaN/infinite/negative geometry.
+ *
+ * Fast path:
+ *   - Zero-division exact /255 rounding: t = v + 128; ((t + (t >> 8)) >> 8)
+ *     matches (v + 127) / 255 bit-for-bit across all v in [0, 65025].
+ *   - 4-pixel unrolled opaque word-fill (strict-aliasing-safe via memcpy).
+ *   - 4-pixel unrolled translucent alpha-blend loop.
  * ========================================================================= */
 
 #include <stddef.h>
@@ -14,6 +18,11 @@
 #include "xeno_kernels.h"
 
 #define XP_MAX_EDGE 16384u
+
+static uint8_t xp_div255(uint32_t v) {
+    uint32_t t = v + 128u;
+    return (uint8_t)((t + (t >> 8)) >> 8);
+}
 
 static int xp_clamp_box(
     float x, float y, float w, float h,
@@ -64,22 +73,61 @@ XENO_KERNEL_API int xl_paint_boxes(
         uint32_t a = (c >> 24) & 0xFFu;
         uint32_t sr = (c >> 16) & 0xFFu, sg = (c >> 8) & 0xFFu, sb = c & 0xFFu;
         if (a == 0u) continue;
-        for (int32_t py = y0; py < y1; py++) {
-            uint8_t *row = fb + ((size_t)py * (size_t)fb_w + (size_t)x0) * 4u;
-            if (a == 255u) {
-                for (int32_t px = x0; px < x1; px++) {
-                    row[0] = (uint8_t)sr;
-                    row[1] = (uint8_t)sg;
-                    row[2] = (uint8_t)sb;
-                    row[3] = 255u;
+        int32_t span = x1 - x0;
+        if (a == 255u) {
+            uint8_t px4[4];
+            px4[0] = (uint8_t)sr;
+            px4[1] = (uint8_t)sg;
+            px4[2] = (uint8_t)sb;
+            px4[3] = 255u;
+            uint32_t packed = 0u;
+            memcpy(&packed, px4, 4u);
+            for (int32_t py = y0; py < y1; py++) {
+                uint8_t *row = fb + ((size_t)py * (size_t)fb_w + (size_t)x0) * 4u;
+                int32_t px = 0;
+                for (; px + 4 <= span; px += 4) {
+                    memcpy(row + 0, &packed, 4u);
+                    memcpy(row + 4, &packed, 4u);
+                    memcpy(row + 8, &packed, 4u);
+                    memcpy(row + 12, &packed, 4u);
+                    row += 16;
+                }
+                for (; px < span; px++) {
+                    memcpy(row, &packed, 4u);
                     row += 4;
                 }
-            } else {
-                uint32_t ia = 255u - a;
-                for (int32_t px = x0; px < x1; px++) {
-                    row[0] = (uint8_t)((sr * a + row[0] * ia + 127u) / 255u);
-                    row[1] = (uint8_t)((sg * a + row[1] * ia + 127u) / 255u);
-                    row[2] = (uint8_t)((sb * a + row[2] * ia + 127u) / 255u);
+            }
+        } else {
+            uint32_t ia = 255u - a;
+            uint32_t sra = sr * a;
+            uint32_t sga = sg * a;
+            uint32_t sba = sb * a;
+            for (int32_t py = y0; py < y1; py++) {
+                uint8_t *row = fb + ((size_t)py * (size_t)fb_w + (size_t)x0) * 4u;
+                int32_t px = 0;
+                for (; px + 4 <= span; px += 4) {
+                    row[0]  = xp_div255(sra + (uint32_t)row[0]  * ia);
+                    row[1]  = xp_div255(sga + (uint32_t)row[1]  * ia);
+                    row[2]  = xp_div255(sba + (uint32_t)row[2]  * ia);
+                    row[3]  = 255u;
+                    row[4]  = xp_div255(sra + (uint32_t)row[4]  * ia);
+                    row[5]  = xp_div255(sga + (uint32_t)row[5]  * ia);
+                    row[6]  = xp_div255(sba + (uint32_t)row[6]  * ia);
+                    row[7]  = 255u;
+                    row[8]  = xp_div255(sra + (uint32_t)row[8]  * ia);
+                    row[9]  = xp_div255(sga + (uint32_t)row[9]  * ia);
+                    row[10] = xp_div255(sba + (uint32_t)row[10] * ia);
+                    row[11] = 255u;
+                    row[12] = xp_div255(sra + (uint32_t)row[12] * ia);
+                    row[13] = xp_div255(sga + (uint32_t)row[13] * ia);
+                    row[14] = xp_div255(sba + (uint32_t)row[14] * ia);
+                    row[15] = 255u;
+                    row += 16;
+                }
+                for (; px < span; px++) {
+                    row[0] = xp_div255(sra + (uint32_t)row[0] * ia);
+                    row[1] = xp_div255(sga + (uint32_t)row[1] * ia);
+                    row[2] = xp_div255(sba + (uint32_t)row[2] * ia);
                     row[3] = 255u;
                     row += 4;
                 }

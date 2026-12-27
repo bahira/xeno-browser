@@ -936,5 +936,34 @@ def test_round4_teardown_reload_and_error_page_guards():
     assert should_show_offline_error_page(False, "https://example.com/", "ConnectionReset", "https://example.com/") is False
     assert should_show_offline_error_page(False, "https://example.com/", "ConnectionReset", "", is_closing=True) is False
     assert should_show_offline_error_page(False, "about:blank", "Unknown", "") is False
+    assert should_show_offline_error_page(False, "https://github.com/bahira/xeno-browser", "ConnectionAborted", "") is False
+    assert should_show_offline_error_page(False, "https://example.com/", "HostNameNotResolved", "", nav_id=1, active_nav_id=2) is False
+
+
+def test_transient_nav_auto_retry_guards():
+    from xeno_native_host import should_auto_retry_nav_error
+
+    gh = "https://github.com/bahira/xeno-browser"
+    assert should_auto_retry_nav_error("ConnectionAborted", gh, current_source="about:blank", now_ts=100.0) is True
+    assert should_auto_retry_nav_error("ConnectionAborted", gh, current_source=gh, now_ts=100.0) is True
+    assert should_auto_retry_nav_error("ConnectionAborted", "https://github.com/other", current_source=gh, now_ts=100.0) is False
+    assert should_auto_retry_nav_error("ConnectionAborted", gh, nav_committed=True, now_ts=100.0) is False
+    assert should_auto_retry_nav_error("ConnectionAborted", gh, recent_download=True, now_ts=100.0) is False
+    assert should_auto_retry_nav_error("ConnectionAborted", gh, recent_user_stop=True, now_ts=100.0) is False
+    assert should_auto_retry_nav_error("ConnectionAborted", gh, nav_id=1, active_nav_id=2, now_ts=100.0) is False
+    assert should_auto_retry_nav_error("ConnectionAborted", gh, is_closing=True, now_ts=100.0) is False
+    assert (
+        should_auto_retry_nav_error(
+            "ConnectionReset", gh, last_retry_url=gh, last_retry_ts=96.0, now_ts=100.0
+        )
+        is False
+    )
+    assert (
+        should_auto_retry_nav_error(
+            "ConnectionReset", gh, last_retry_url=gh, last_retry_ts=96.0, now_ts=110.0
+        )
+        is True
+    )
+    assert should_auto_retry_nav_error("HostNameNotResolved", "https://nope.invalid", now_ts=100.0) is False
 
 

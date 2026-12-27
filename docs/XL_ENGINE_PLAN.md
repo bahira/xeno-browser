@@ -1,6 +1,6 @@
 # XL-Engine — moteur de rendu maison (style Servo)
 
-**Statut** : plan 2026-12-25. Briques livrées : P0 `kernels/xl_dom.c` (HTML → DOM, entités HTML4 complètes, foster parenting de table), spike P3 `kernels/xl_paint.c` (boîtes RGBA), aperçu `tools/xl_engine_preview.py`, fuzz déterministe `tests/test_xl_fuzz.py`, bench `benchmarks/bench_xl_dom.py`. Les deux kernels sont packagés dans `xeno-browser.spec` et buildés par `release-binaries.yml`.
+**Statut** : plan 2026-12-27. Briques livrées : P0 `kernels/xl_dom.c` (HTML → DOM, entités HTML4 complètes, foster parenting de table), **P1 `kernels/xl_css.c` (CSS parser, commentaires, at-rules, sélecteurs composés, spécificité, `!important` cascade)**, P3 `kernels/xl_paint.c` (boîtes RGBA8, division `/255` exacte sans division + déroulage 4 px), aperçu `tools/xl_engine_preview.py`, fuzz déterministe `tests/test_xl_fuzz.py`, bench `benchmarks/bench_xl_dom.py` + `benchmarks/bench_v7_production.py`. Tous les kernels sont packagés dans `xeno-browser.spec` et buildés par `ci.yml` / `release-binaries.yml`.
 **Principe** : posséder toute la chaîne de rendu en C99 natif, réutiliser ce qui existe déjà dans XENO, et n'emprunter que ce qui coûterait des années (moteur JS).
 
 ## Non-objectifs (honnêtes)
@@ -44,5 +44,11 @@
 La machine est partagée : les valeurs absolues varient d'un run à l'autre (jusqu'à ~2×) et deux runs ont donné `19.8×`/`23.9×` puis `12.1×`/`38.8×`. La lecture stable est qualitative : xl_dom gagne de loin sur du vrai HTML structuré, perd sur du texte pur sans balises (le scan entité par entité + le dump coûtent plus que le tokenizer Python qui ne fait presque rien). Une passe vectorisée est possible plus tard si P6 la demande.
 
 `tools/xl_engine_preview.py` (viewport 1200×1600, `index.html`) : 209 blocs, 61 visibles, dom ~1.4 ms, layout ~0.2 ms, paint ~4.8 ms, XMG2 67.9 ms (22.5 KB), PNG 69.3 ms.
-Le paint scalaire avec blending alpha est le prochain point chaud mesuré de P3.
+
+### Mesures v7 Production (`2026-12-27`, Windows 10 x64, Python 3.10, MinGW gcc 15.2)
+Voir [`benchmarks/BENCHMARK_REPORT_v7_2026-12-27.md`](../benchmarks/BENCHMARK_REPORT_v7_2026-12-27.md) :
+- **P1 `xl_css.c`** : `99.3 KiB` (`1 200` règles) parsées en **`2.15 ms` (`45.1 MB/s`)** ; `xl_css_match_style` (50 règles, spécificité + `!important`) **`46.2 µs/élément`**.
+- **P3 `xl_paint.c` optimisé** (zero-div `/255` bit-exact `[0..65025]` + 4 px unroll) : opaque `1200×1600` (120 rects) **`1.432 ms` (`2 933 Mpx/s`)**, alpha-blend **`19.036 ms` (`220.6 Mpx/s`)**.
+- **P0 `xl_dom.c`** : `index.html` (`29 355 B`, 235 nœuds) **`0.556 ms` (`50.4 MB/s`)**.
+- **`xl_layout_and_cull_buffers`** : `10 000` blocs en **`0.077 ms`**.
 

@@ -23,6 +23,7 @@ jobs:
           cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xeno_media_codec.c -o kernels/libxeno_media.so
           cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xl_dom.c -o kernels/libxl_dom.so
           cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xl_paint.c -o kernels/libxl_paint.so
+          cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xl_css.c -o kernels/libxl_css.so
       - name: ASan/UBSan smoke check for C99 kernels
         run: |
           cat <<'EOF' > /tmp/xeno_asan_smoke.c
@@ -154,11 +155,16 @@ jobs:
               assert(xl_paint_boxes(pfb, 4u, 4u, bx, by, bw, bh, bc, 2u) == 2);
               assert(xl_paint_boxes(NULL, 4u, 4u, bx, by, bw, bh, bc, 1u) == 0);
               assert(xl_paint_boxes(pfb, 0u, 4u, bx, by, bw, bh, bc, 1u) == 0);
+              const char *css_in = "h1, #hero.card { color: #f2c97d; } .a { padding: 4px !important; }";
+              uint8_t css_out[512];
+              assert(xl_css_rule_count((const uint8_t *)css_in, strlen(css_in)) == 3u);
+              assert(xl_css_parse_rules((const uint8_t *)css_in, strlen(css_in), css_out, sizeof(css_out)) > 0u);
+              assert(xl_css_match_style((const uint8_t *)css_in, strlen(css_in), (const uint8_t *)"h1", 2u, NULL, 0u, NULL, 0u, css_out, sizeof(css_out)) > 0u);
               return 0;
           }
           EOF
           cc -O1 -g -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -fsanitize=address,undefined -Ikernels \
-            /tmp/xeno_asan_smoke.c kernels/xl_browser_runtime.c kernels/xl_html_shield.c kernels/xeno_media_codec.c kernels/xl_dom.c kernels/xl_paint.c \
+            /tmp/xeno_asan_smoke.c kernels/xl_browser_runtime.c kernels/xl_html_shield.c kernels/xeno_media_codec.c kernels/xl_dom.c kernels/xl_paint.c kernels/xl_css.c \
             -o /tmp/xeno_asan_smoke
           /tmp/xeno_asan_smoke
       - name: Lint and type-check (ruff + mypy)
@@ -185,6 +191,7 @@ jobs:
           cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xeno_media_codec.c -o kernels/libxeno_media.dylib
           cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xl_dom.c -o kernels/libxl_dom.dylib
           cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xl_paint.c -o kernels/libxl_paint.dylib
+          cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xl_css.c -o kernels/libxl_css.dylib
       - name: Run pytest (macOS native C99)
         run: |
           pip install -q pytest pillow
@@ -206,6 +213,7 @@ jobs:
           gcc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared kernels/xeno_media_codec.c -o kernels/xeno_media.dll
           gcc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared kernels/xl_dom.c -o kernels/xl_dom.dll
           gcc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared kernels/xl_paint.c -o kernels/xl_paint.dll
+          gcc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared kernels/xl_css.c -o kernels/xl_css.dll
           gcc -O2 -Wall -Wextra -Werror -mwindows -municode native_host/xeno_launcher.c -o build/xeno-browser-lite.exe
       - name: Run pytest (Windows native C99)
         run: |

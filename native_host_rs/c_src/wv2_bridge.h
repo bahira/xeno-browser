@@ -1,0 +1,48 @@
+#ifndef XENO_WV2_BRIDGE_H
+#define XENO_WV2_BRIDGE_H
+
+#include <stdint.h>
+#include <wchar.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef void (*xw2_env_cb)(void *ctx, void *env, int32_t hr);
+typedef void (*xw2_tab_cb)(void *ctx, uint64_t tab_id, void *ctrl, void *wv, int32_t hr);
+typedef void (*xw2_str_cb)(void *ctx, uint64_t tab_id, const uint8_t *utf8, size_t len);
+typedef void (*xw2_block_cb)(void *ctx, uint64_t tab_id);
+
+int xw2_init(void);
+int xw2_create_env(const wchar_t *user_data_dir, xw2_env_cb cb, void *ctx);
+int xw2_create_tab(
+    void *env_ptr,
+    void *hwnd_ptr,
+    uint64_t tab_id,
+    const wchar_t *initial_url,
+    int x,
+    int y,
+    int w,
+    int h,
+    int visible,
+    xw2_tab_cb on_ready,
+    xw2_str_cb on_title,
+    xw2_str_cb on_source,
+    xw2_str_cb on_new_win,
+    xw2_block_cb on_blocked,
+    void *ctx
+);
+void xw2_tab_set_bounds(void *ctrl_ptr, int x, int y, int w, int h);
+void xw2_tab_set_visible(void *ctrl_ptr, int visible);
+void xw2_tab_navigate(void *wv_ptr, const wchar_t *url);
+void xw2_tab_go_back(void *wv_ptr);
+void xw2_tab_go_forward(void *wv_ptr);
+void xw2_tab_reload(void *wv_ptr);
+void xw2_tab_close(void *ctrl_ptr, void *wv_ptr);
+void xw2_env_release(void *env_ptr);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

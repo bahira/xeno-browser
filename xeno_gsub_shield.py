@@ -579,3 +579,28 @@ class GSUBShieldShaper:
                             found = "badge.SAFE"
 
         return found or "badge.SAFE"
+
+
+_CACHED_SHAPER: Optional[GSUBShieldShaper] = None
+
+
+def get_default_shield_shaper() -> GSUBShieldShaper:
+    """Return a lazily-compiled singleton GSUBShieldShaper for fast live URL checks."""
+    global _CACHED_SHAPER
+    if _CACHED_SHAPER is None:
+        otf_bytes, meta = build_gsub_shield_otf()
+        _CACHED_SHAPER = GSUBShieldShaper(otf_bytes, meta)
+    return _CACHED_SHAPER
+
+
+def check_url_phishing_shield(url: str) -> Dict[str, Any]:
+    """Classify a URL via the compiled OpenType GSUB-SHIELD font table.
+
+    Returns ``{"badge": "badge.SAFE"|"badge.TRACKER"|"badge.PHISH", "blocked": bool}``.
+    Only ``badge.PHISH`` triggers interactive anti-phishing blocking.
+    """
+    raw = str(url or "").strip()
+    if not raw or not raw.lower().startswith(("http://", "https://")):
+        return {"badge": "badge.SAFE", "blocked": False}
+    badge = get_default_shield_shaper().classify(raw)
+    return {"badge": badge, "blocked": badge == "badge.PHISH"}
