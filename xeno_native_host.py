@@ -893,6 +893,8 @@ def match_shortcut(ctrl: bool, shift: bool, alt: bool, key_name: str) -> Optiona
             return "clear_data"
         if k == "U":
             return "toggle_top_tabs"
+        if k == "M":
+            return "passwords"
         if k in ("Oemplus", "Add"):
             return "zoom_in"
         return None
@@ -1179,6 +1181,7 @@ PALETTE_COMMANDS: List[Dict[str, str]] = [
     {"kind": "cmd", "id": "zoom_reset", "label": "🔍 Reset Zoom (Ctrl+0)", "keywords": "zoom reset 100"},
     {"kind": "cmd", "id": "open_settings", "label": "⚙ Settings (Ctrl+,)", "keywords": "settings preferences options"},
     {"kind": "cmd", "id": "open_permissions", "label": "🔒 Manage Site Permissions", "keywords": "permissions camera mic allow block site"},
+    {"kind": "cmd", "id": "open_passwords", "label": "🔑 Encrypted Password Vault & Generator (Ctrl+Shift+M)", "keywords": "passwords vault autofill login credentials generator"},
     {"kind": "cmd", "id": "clear_data", "label": "🧹 Clear Browsing Data (Ctrl+Shift+Delete)", "keywords": "clear delete history cache cookies browsing data"},
     {"kind": "cmd", "id": "open_history", "label": "🕘 History (Ctrl+H)", "keywords": "history visited"},
     {"kind": "cmd", "id": "open_downloads", "label": "⬇ Downloads (Ctrl+J)", "keywords": "downloads files"},
@@ -1442,6 +1445,14 @@ def _run_unified_win32_host_sta(
         import xeno_gsub_shield as _gsub_shield
     except Exception:
         _gsub_shield = None
+
+    from xeno_password_vault import (
+        PasswordVault,
+        build_autofill_login_js,
+        generate_strong_password,
+    )
+
+    pw_vault = PasswordVault(profile_dir)
 
     phish_bypass_hosts: set[str] = set()
     ipc_server_holder: List[Any] = [None]
@@ -4962,6 +4973,8 @@ def _run_unified_win32_host_sta(
                     open_settings_dialog()
                 elif cid == "open_permissions":
                     open_permissions_dialog()
+                elif cid == "open_passwords":
+                    open_passwords_dialog()
                 elif cid == "clear_data":
                     open_clear_data_dialog()
                 elif cid == "open_history":
@@ -5175,6 +5188,227 @@ def _run_unified_win32_host_sta(
         d.Controls.Add(lb)
         d.Controls.Add(bottom)
         d.Controls.Add(add_bar)
+        d.Shown += lambda _s2, _e2: _refresh()
+        d.ShowDialog(form)
+
+    def open_passwords_dialog(_s: Any = None, _e: Any = None) -> None:
+        d = _dialog_form(f"XENO Encrypted Password Vault ({pw_vault.backend_name.upper()})", 820, 520)
+
+        search_bar = Panel()
+        search_bar.Dock = DockStyle.Top
+        search_bar.Height = px(38)
+        search_bar.BackColor = c_bg
+        lbl_q = Label()
+        lbl_q.Text = "Search"
+        lbl_q.SetBounds(px(10), px(10), px(58), px(20))
+        lbl_q.ForeColor = c_muted
+        tb_q = TextBox()
+        tb_q.SetBounds(px(72), px(7), px(720), px(24))
+        tb_q.BackColor = c_bar
+        tb_q.ForeColor = c_text
+        tb_q.Font = f_mono
+        tb_q.BorderStyle = BorderStyle.FixedSingle
+        search_bar.Controls.Add(lbl_q)
+        search_bar.Controls.Add(tb_q)
+
+        add_bar = Panel()
+        add_bar.Dock = DockStyle.Top
+        add_bar.Height = px(44)
+        add_bar.BackColor = c_bar
+        tb_origin = TextBox()
+        tb_origin.SetBounds(px(8), px(10), px(230), px(24))
+        tb_origin.BackColor = c_bg
+        tb_origin.ForeColor = c_text
+        tb_origin.Font = f_mono
+        tb_origin.BorderStyle = BorderStyle.FixedSingle
+        cur_u = (
+            _cur_tabs()[_cur_idx()]["url"]
+            if _cur_tabs() and 0 <= _cur_idx() < len(_cur_tabs())
+            else "https://"
+        )
+        tb_origin.Text = _site_origin(cur_u) or "https://"
+        tb_user = TextBox()
+        tb_user.SetBounds(px(246), px(10), px(170), px(24))
+        tb_user.BackColor = c_bg
+        tb_user.ForeColor = c_text
+        tb_user.Font = f_mono
+        tb_user.BorderStyle = BorderStyle.FixedSingle
+        tb_pass = TextBox()
+        tb_pass.SetBounds(px(424), px(10), px(176), px(24))
+        tb_pass.BackColor = c_bg
+        tb_pass.ForeColor = c_text
+        tb_pass.Font = f_mono
+        tb_pass.BorderStyle = BorderStyle.FixedSingle
+        tb_pass.UseSystemPasswordChar = True
+        b_gen = make_btn("Generate", 88, fg=c_cyan, height=26, font=f_small)
+        b_gen.SetBounds(px(608), px(9), px(88), px(26))
+        b_save = make_btn("Save", 88, fg=c_emerald, height=26, font=f_small)
+        b_save.SetBounds(px(704), px(9), px(88), px(26))
+        add_bar.Controls.Add(tb_origin)
+        add_bar.Controls.Add(tb_user)
+        add_bar.Controls.Add(tb_pass)
+        add_bar.Controls.Add(b_gen)
+        add_bar.Controls.Add(b_save)
+
+        lb = ListBox()
+        lb.Dock = DockStyle.Fill
+        lb.BackColor = c_bg
+        lb.ForeColor = c_text
+        lb.Font = f_mono
+        lb.BorderStyle = BorderStyle.FixedSingle
+
+        bottom = Panel()
+        bottom.Dock = DockStyle.Bottom
+        bottom.Height = px(44)
+        items_state: List[Dict[str, Any]] = []
+
+        def _refresh() -> None:
+            items_state[:] = pw_vault.list_credentials(tb_q.Text)
+            lb.BeginUpdate()
+            try:
+                lb.Items.Clear()
+                for it in items_state:
+                    lb.Items.Add(f"{it['origin']:<38}  |  {it['username']}")
+            finally:
+                lb.EndUpdate()
+
+        def _gen(_s2: Any = None, _e2: Any = None) -> None:
+            tb_pass.UseSystemPasswordChar = False
+            tb_pass.Text = generate_strong_password(20, symbols=True)
+
+        def _save(_s2: Any = None, _e2: Any = None) -> None:
+            try:
+                pw_vault.save_credential(tb_origin.Text, tb_user.Text, tb_pass.Text)
+                tb_pass.Text = ""
+                tb_pass.UseSystemPasswordChar = True
+                _refresh()
+            except Exception as exc:
+                MessageBox.Show(str(exc), "XENO Password Vault", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+
+        def _selected() -> Optional[Dict[str, Any]]:
+            idx = lb.SelectedIndex
+            if 0 <= idx < len(items_state):
+                return items_state[idx]
+            return None
+
+        def _autofill(_s2: Any = None, _e2: Any = None) -> None:
+            it = _selected()
+            core = _active_core()
+            if it is None or core is None:
+                return
+            tab_origin = _site_origin(str(core.Source or ""))
+            if tab_origin and tab_origin != it["origin"]:
+                ans = MessageBox.Show(
+                    f"Active tab is {tab_origin}\nbut this login is for {it['origin']}.\n\nAutofill anyway?",
+                    "XENO Password Vault",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning,
+                    MessageBoxDefaultButton.Button2,
+                )
+                if ans != DialogResult.Yes:
+                    return
+            pw = pw_vault.get_password(it["id"])
+            if not pw:
+                return
+            try:
+                core.ExecuteScriptAsync(build_autofill_login_js(it["username"], pw))
+                d.Close()
+            except Exception as exc:
+                MessageBox.Show(str(exc), "XENO Password Vault", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+
+        def _copy_user(_s2: Any = None, _e2: Any = None) -> None:
+            it = _selected()
+            if it is not None:
+                _copy_text(it["username"])
+
+        def _copy_pass(_s2: Any = None, _e2: Any = None) -> None:
+            it = _selected()
+            if it is None:
+                return
+            pw = pw_vault.get_password(it["id"])
+            if not pw:
+                return
+            _copy_text(pw)
+            copied_pw = pw
+            _ctmr = Timer()
+            _ctmr.Interval = 20_000
+
+            def _clear_clip(_s_c: Any, _e_c: Any) -> None:
+                try:
+                    _ctmr.Stop()
+                    _ctmr.Dispose()
+                except Exception:
+                    pass
+                try:
+                    if _ctmr in layout_timers:
+                        layout_timers.remove(_ctmr)
+                except ValueError:
+                    pass
+                try:
+                    if Clipboard.GetText() == copied_pw:
+                        Clipboard.Clear()
+                except Exception:
+                    pass
+
+            _ctmr.Tick += _clear_clip
+            _ctmr.Start()
+            layout_timers.append(_ctmr)
+
+        def _delete(_s2: Any = None, _e2: Any = None) -> None:
+            it = _selected()
+            if it is None:
+                return
+            if MessageBox.Show(
+                f"Delete saved login for {it['origin']} ({it['username']})?",
+                "XENO Password Vault",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+            ) == DialogResult.Yes:
+                pw_vault.delete_credential(it["id"])
+                _refresh()
+
+        def _clear_all(_s2: Any = None, _e2: Any = None) -> None:
+            if MessageBox.Show(
+                "Delete ALL saved logins from the encrypted vault?",
+                "XENO Password Vault",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+            ) == DialogResult.Yes:
+                pw_vault.clear()
+                _refresh()
+
+        tb_q.TextChanged += lambda _s2, _e2: _refresh()
+        b_gen.Click += _gen
+        b_save.Click += _save
+        b_fill = make_btn("Autofill tab", 110, fg=c_emerald, height=30)
+        b_fill.SetBounds(px(8), px(6), px(110), px(30))
+        b_fill.Click += _autofill
+        b_cp_p = make_btn("Copy pass", 96, fg=c_cyan, height=30)
+        b_cp_p.SetBounds(px(124), px(6), px(96), px(30))
+        b_cp_p.Click += _copy_pass
+        b_cp_u = make_btn("Copy user", 96, fg=c_text, height=30)
+        b_cp_u.SetBounds(px(226), px(6), px(96), px(30))
+        b_cp_u.Click += _copy_user
+        b_del = make_btn("Delete", 84, fg=c_amber, height=30)
+        b_del.SetBounds(px(328), px(6), px(84), px(30))
+        b_del.Click += _delete
+        b_clr = make_btn("Clear all", 90, fg=c_amber, height=30)
+        b_clr.SetBounds(px(418), px(6), px(90), px(30))
+        b_clr.Click += _clear_all
+        b_close = make_btn("Close", 90, fg=c_muted, height=30)
+        b_close.SetBounds(px(706), px(6), px(90), px(30))
+        b_close.Click += lambda _s2, _e2: d.Close()
+        bottom.Controls.Add(b_fill)
+        bottom.Controls.Add(b_cp_p)
+        bottom.Controls.Add(b_cp_u)
+        bottom.Controls.Add(b_del)
+        bottom.Controls.Add(b_clr)
+        bottom.Controls.Add(b_close)
+        d.CancelButton = b_close
+        d.Controls.Add(lb)
+        d.Controls.Add(bottom)
+        d.Controls.Add(add_bar)
+        d.Controls.Add(search_bar)
         d.Shown += lambda _s2, _e2: _refresh()
         d.ShowDialog(form)
 
@@ -5475,7 +5709,11 @@ def _run_unified_win32_host_sta(
         b_perms = make_btn("Manage permissions", 150, fg=c_cyan, height=28)
         b_perms.SetBounds(px(14), px(y), px(150), px(28))
         b_perms.Click += lambda _s2, _e2: open_permissions_dialog()
+        b_pw = make_btn("Manage passwords", 160, fg=c_emerald, height=28)
+        b_pw.SetBounds(px(172), px(y), px(160), px(28))
+        b_pw.Click += lambda _s2, _e2: open_passwords_dialog()
         panel.Controls.Add(b_perms)
+        panel.Controls.Add(b_pw)
         y += 42
 
         # --- Per-Workspace Network Privacy Section ---
@@ -6449,6 +6687,8 @@ def _run_unified_win32_host_sta(
             open_downloads_dialog()
         elif action == "settings":
             open_settings_dialog()
+        elif action == "passwords":
+            open_passwords_dialog()
         elif action == "zoom_in":
             _zoom_active(+0.1)
         elif action == "zoom_out":

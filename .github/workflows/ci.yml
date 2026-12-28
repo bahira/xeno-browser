@@ -219,3 +219,79 @@ jobs:
         run: |
           pip install -q pytest pillow
           python -m pytest -v
+
+  test-rust-shell:
+    name: Rust + WebView2 shell (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install Rust GNU toolchain & clippy
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --component clippy
+          rustup +stable-x86_64-pc-windows-gnu --version
+          cargo +stable-x86_64-pc-windows-gnu --version
+      - name: Fetch official WebView2 SDK
+        run: python tools/fetch_webview2_sdk.py
+      - name: Clippy, test, release build & self-check
+        shell: pwsh
+        working-directory: native_host_rs
+        run: |
+          cargo +stable-x86_64-pc-windows-gnu clippy --all-targets -- -D warnings
+          cargo +stable-x86_64-pc-windows-gnu test
+          cargo +stable-x86_64-pc-windows-gnu build --release
+          .\target\release\xeno-shell.exe --self-check
+
+  bench-ftlc-linux:
+    name: Differential C99 & FTLC benchmark (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download & verify pinned FTLC 0.4.28
+        run: |
+          curl -fsSL "https://github.com/rysana-os/ftlc/releases/download/0.4.28/ftlc-x64-linux" -o /tmp/ftlc
+          echo "aa745a5c199ed656c109e4dc41fb6d251168a2a8b29cbc4eab0aae382271665c  /tmp/ftlc" | sha256sum -c -
+          chmod +x /tmp/ftlc
+      - name: Compile with GCC -O3, FTLC -O3 & FTLC UBSan and compare
+        run: |
+          SRCS="benchmarks/bench_kernels_c99.c kernels/xl_browser_runtime.c kernels/xl_html_shield.c kernels/xeno_media_codec.c kernels/xl_dom.c kernels/xl_paint.c kernels/xl_css.c"
+          gcc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -Ikernels $SRCS -o /tmp/bench_gcc
+          /tmp/ftlc -O3 -Ikernels $SRCS -o /tmp/bench_ftlc
+          /tmp/ftlc -O1 -fsanitize=undefined -Ikernels $SRCS -o /tmp/bench_ftlc_ubsan
+          echo "=== FTLC UBSan ==="
+          /tmp/bench_ftlc_ubsan
+          echo "=== GCC -O3 ==="
+          /tmp/bench_gcc | tee /tmp/out_gcc.txt
+          echo "=== FTLC 0.4.28 -O3 ==="
+          /tmp/bench_ftlc | tee /tmp/out_ftlc.txt
+          python3 - <<'PYEOF'
+          import os
+          def parse(p):
+              d = {}
+              for line in open(p, encoding="utf-8"):
+                  parts = line.strip().split("|")
+                  if parts[0] == "BENCH" and len(parts) == 4:
+                      d[parts[1]] = (float(parts[2]), parts[3])
+              return d
+          g, f = parse("/tmp/out_gcc.txt"), parse("/tmp/out_ftlc.txt")
+          lines = [
+              "### C99 Kernel Benchmark: GCC `-O3` vs FTLC `0.4.28 -O3` (Linux x86-64)",
+              "",
+              "| Kernel | GCC `-O3` | FTLC `-O3` | Ratio (GCC/FTLC) |",
+              "|---|---:|---:|---:|",
+          ]
+          for k in g:
+              gm, gt = g[k]
+              fm, ft = f[k]
+              ratio = gm / fm if fm > 0 else 0.0
+              lines.append(f"| `{k}` | {gm:.2f} ms ({gt}) | {fm:.2f} ms ({ft}) | **{ratio:.2f}×** |")
+          report = "\n".join(lines) + "\n"
+          print(report)
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a", encoding="utf-8") as fh:
+                  fh.write(report)
+          PYEOF

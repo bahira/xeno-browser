@@ -200,6 +200,38 @@ jobs:
                               proc.kill()
                               proc.wait(timeout=5)
           PYEOF
+      - name: Build Rust + WebView2 shell & Inno Setup installer (Windows)
+        if: ${{ matrix.is_win }}
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu
+          python tools/fetch_webview2_sdk.py
+          Push-Location native_host_rs
+          cargo +stable-x86_64-pc-windows-gnu build --release
+          .\target\release\xeno-shell.exe --self-check
+          Pop-Location
+          $env:XENO_BUNDLE_MODE = "onedir"
+          $env:XENO_BINARY_NAME = "xeno-browser-windows-x64"
+          python -m PyInstaller --clean --noconfirm xeno-browser.spec
+          Copy-Item -Force "native_host_rs\target\release\xeno-shell.exe" "dist\xeno-browser-windows-x64\xeno-shell.exe"
+          Copy-Item -Force "native_host_rs\target\release\xeno-shell.exe" "dist\xeno-shell-windows-x64.exe"
+          Copy-Item -Force "native_host_rs\sdk\WebView2Loader.dll" "dist\xeno-browser-windows-x64\WebView2Loader.dll"
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            foreach ($cand in @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "${env:ProgramFiles}\Inno Setup 6\ISCC.exe")) {
+              if (Test-Path $cand) { $iscc = $cand; break }
+            }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            foreach ($cand in @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "${env:ProgramFiles}\Inno Setup 6\ISCC.exe")) {
+              if (Test-Path $cand) { $iscc = $cand; break }
+            }
+          }
+          if (-not $iscc) { throw "ISCC.exe not found" }
+          & $iscc "tools\xeno_installer.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed: $LASTEXITCODE" }
+          Get-Item "dist\xeno-browser-windows-x64.exe","dist\xeno-shell-windows-x64.exe","dist\xeno-browser-setup-windows-x64.exe" | Select-Object Name,Length
       - name: Sign Windows binary (Authenticode)
         if: ${{ matrix.is_win && env.WINDOWS_CERT_PFX_BASE64 != '' }}
         env:
@@ -213,18 +245,30 @@ jobs:
             $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
               Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -First 1 -ExpandProperty FullName
             if (-not $signtool) { throw 'signtool.exe not found' }
-            & $signtool sign /f $pfx /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "dist/${{ matrix.artifact }}"
+            & $signtool sign /f $pfx /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "dist/${{ matrix.artifact }}" "dist/xeno-shell-windows-x64.exe" "dist/xeno-browser-setup-windows-x64.exe"
             if ($LASTEXITCODE -ne 0) { throw "signtool failed: $LASTEXITCODE" }
           } finally {
             if (Test-Path $pfx) { Remove-Item $pfx -Force }
           }
-          $sig = Get-AuthenticodeSignature "dist/${{ matrix.artifact }}"
-          if ($sig.Status -ne 'Valid') { throw "Signature not valid: $($sig.Status)" }
-          Write-Host "Signed: $($sig.SignerCertificate.Subject)"
+          foreach ($t in @("dist/${{ matrix.artifact }}", "dist/xeno-shell-windows-x64.exe", "dist/xeno-browser-setup-windows-x64.exe")) {
+            $sig = Get-AuthenticodeSignature $t
+            if ($sig.Status -ne 'Valid') { throw "Signature not valid for ${t}: $($sig.Status)" }
+            Write-Host "Signed ${t}: $($sig.SignerCertificate.Subject)"
+          }
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
           path: dist/${{ matrix.artifact }}
+      - uses: actions/upload-artifact@v7
+        if: ${{ matrix.is_win }}
+        with:
+          name: xeno-shell-windows-x64.exe
+          path: dist/xeno-shell-windows-x64.exe
+      - uses: actions/upload-artifact@v7
+        if: ${{ matrix.is_win }}
+        with:
+          name: xeno-browser-setup-windows-x64.exe
+          path: dist/xeno-browser-setup-windows-x64.exe
 
   publish-release:
     name: Publish GitHub Release
@@ -242,7 +286,7 @@ jobs:
       - name: Verify expected artifacts & generate SHA-256 checksums
         run: |
           cd release-assets
-          for f in xeno-browser-windows-x64.exe xeno-browser-linux-x64 xeno-browser-macos-arm64; do
+          for f in xeno-browser-windows-x64.exe xeno-browser-setup-windows-x64.exe xeno-shell-windows-x64.exe xeno-browser-linux-x64 xeno-browser-macos-arm64; do
             test -s "$f" || { echo "Missing required artifact: $f" >&2; exit 1; }
           done
           sha256sum * > SHA256SUMS.txt

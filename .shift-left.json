@@ -59,6 +59,17 @@
         "-Werror",
         "-Wmissing-prototypes"
       ]
+    },
+    {
+      "file": "benchmarks/bench_kernels_c99.c",
+      "flags": [
+        "-std=c99",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wmissing-prototypes",
+        "-Ikernels"
+      ]
     }
   ]
 }

@@ -1,0 +1,208 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+static double now_ms(void) {
+    static LARGE_INTEGER freq = {0};
+    LARGE_INTEGER cnt;
+    if (freq.QuadPart == 0) {
+        QueryPerformanceFrequency(&freq);
+    }
+    QueryPerformanceCounter(&cnt);
+    return (double)cnt.QuadPart * 1000.0 / (double)freq.QuadPart;
+}
+#else
+#include <time.h>
+static double now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
+#endif
+
+#include "xeno_kernels.h"
+
+static volatile size_t g_sink = 0;
+
+int main(void) {
+    /* 1. xl_dom (~64 KB structured HTML) */
+    const size_t dom_cap = 96u * 1024u;
+    uint8_t *html = (uint8_t *)malloc(dom_cap);
+    uint8_t *dom_out = (uint8_t *)malloc(256u * 1024u);
+    assert(html != NULL && dom_out != NULL);
+    size_t hlen = 0u;
+    const char *chunk =
+        "<article class=\"card\"><h2>XENO &amp; XL</h2>"
+        "<p>Fast C99 DOM tree builder with <b>zero</b> heap leaks.<br>Line 2.</p></article>";
+    const size_t clen = strlen(chunk);
+    while (hlen + clen < 64u * 1024u) {
+        memcpy(html + hlen, chunk, clen);
+        hlen += clen;
+    }
+    size_t nodes_chk = xl_dom_node_count(html, hlen);
+    assert(nodes_chk > 1000u);
+    double t0 = now_ms();
+    size_t dom_sum = 0u;
+    for (int i = 0; i < 200; i++) {
+        dom_sum += xl_dom_dump(html, hlen, dom_out, 256u * 1024u);
+    }
+    double t_dom = now_ms() - t0;
+    assert(dom_sum > 0u);
+    g_sink += dom_sum;
+    printf("BENCH|xl_dom|%.3f|%.1f MB/s\n", t_dom, ((double)hlen * 200.0 / (1024.0 * 1024.0)) / (t_dom / 1000.0));
+
+    /* 2. xl_css (400 rules + cascade match) */
+    uint8_t *css = (uint8_t *)malloc(64u * 1024u);
+    uint8_t *css_out = (uint8_t *)malloc(128u * 1024u);
+    assert(css != NULL && css_out != NULL);
+    size_t slen = 0u;
+    for (int i = 0; i < 400; i++) {
+        int w = snprintf(
+            (char *)css + slen,
+            64u * 1024u - slen,
+            ".c%d, p.lead { color: #f2c97d; margin: %dpx; padding: 4px !important; }\n",
+            i,
+            i % 16
+        );
+        assert(w > 0);
+        slen += (size_t)w;
+    }
+    assert(xl_css_rule_count(css, slen) == 800u);
+    t0 = now_ms();
+    size_t css_sum = 0u;
+    for (int i = 0; i < 200; i++) {
+        css_sum += xl_css_parse_rules(css, slen, css_out, 128u * 1024u);
+        css_sum += xl_css_match_style(
+            css, slen,
+            (const uint8_t *)"p", 1u,
+            NULL, 0u,
+            (const uint8_t *)"lead c10", 8u,
+            css_out, 4096u
+        );
+    }
+    double t_css = now_ms() - t0;
+    assert(css_sum > 0u);
+    g_sink += css_sum;
+    printf("BENCH|xl_css|%.3f|%.1f MB/s\n", t_css, ((double)slen * 200.0 / (1024.0 * 1024.0)) / (t_css / 1000.0));
+
+    /* 3. xl_paint (1200x800 RGBA8, 120 rects: opaque + alpha-blend) */
+    const uint32_t fb_w = 1200u, fb_h = 800u;
+    uint8_t *fb = (uint8_t *)calloc((size_t)fb_w * (size_t)fb_h * 4u, 1u);
+    assert(fb != NULL);
+    float bx[120], by[120], bw[120], bh[120];
+    uint32_t bc_op[120], bc_al[120];
+    for (int i = 0; i < 120; i++) {
+        bx[i] = (float)((i * 19) % 800);
+        by[i] = (float)((i * 13) % 500);
+        bw[i] = 320.0f;
+        bh[i] = 220.0f;
+        bc_op[i] = 0xFF000000u | (uint32_t)(i * 2) << 16 | 0x008844u;
+        bc_al[i] = 0x80000000u | (uint32_t)(i * 2) << 16 | 0x0044AAu;
+    }
+    t0 = now_ms();
+    int p_sum = 0;
+    for (int i = 0; i < 20; i++) {
+        p_sum += xl_paint_boxes(fb, fb_w, fb_h, bx, by, bw, bh, bc_op, 120u);
+    }
+    double t_pop = now_ms() - t0;
+    assert(p_sum == 2400);
+    printf("BENCH|xl_paint_opaque|%.3f|%.1f Mpx/s\n", t_pop, (120.0 * 20.0 * 320.0 * 220.0 / 1e6) / (t_pop / 1000.0));
+
+    t0 = now_ms();
+    p_sum = 0;
+    for (int i = 0; i < 20; i++) {
+        p_sum += xl_paint_boxes(fb, fb_w, fb_h, bx, by, bw, bh, bc_al, 120u);
+    }
+    double t_pal = now_ms() - t0;
+    assert(p_sum == 2400);
+    g_sink += (size_t)fb[0];
+    printf("BENCH|xl_paint_alpha|%.3f|%.1f Mpx/s\n", t_pal, (120.0 * 20.0 * 320.0 * 220.0 / 1e6) / (t_pal / 1000.0));
+
+    /* 4. xl_html_shield + url shield */
+    uint8_t *sh_out = (uint8_t *)malloc(dom_cap);
+    assert(sh_out != NULL);
+    const char *sh_in =
+        "<div><script>alert(1)</script><p>clean text</p>"
+        "<iframe src=\"https://doubleclick.net/ad\"></iframe><span>ok</span></div>";
+    size_t sh_n = strlen(sh_in);
+    const char *u_bad = "https://ads.doubleclick.net/pixel";
+    const char *u_ok = "https://github.com/bahira/xeno-browser";
+    t0 = now_ms();
+    size_t sh_sum = 0u;
+    int32_t blk = 0;
+    for (int i = 0; i < 5000; i++) {
+        sh_sum += xl_html_shield_strip_bounded((const uint8_t *)sh_in, sh_n, sh_out, dom_cap, &blk);
+        sh_sum += (size_t)xl_url_is_blocked((const uint8_t *)u_bad, strlen(u_bad));
+        sh_sum += (size_t)xl_url_is_blocked((const uint8_t *)u_ok, strlen(u_ok));
+    }
+    double t_sh = now_ms() - t0;
+    assert(sh_sum > 0u);
+    g_sink += sh_sum;
+    printf("BENCH|xl_html_shield|%.3f|%.0f ops/ms\n", t_sh, 5000.0 / t_sh);
+
+    /* 5. xeno_media XMG2 5-lane tANS-11 (256x256x4 RGBA round-trip) */
+    const uint32_t mw = 256u, mh = 256u, mbpp = 4u;
+    const size_t msz = (size_t)mw * (size_t)mh * (size_t)mbpp;
+    uint8_t *m_in = (uint8_t *)malloc(msz);
+    uint8_t *m_out = (uint8_t *)malloc(msz);
+    size_t m_cap = xeno_media_image_bound(mw, mh, mbpp);
+    uint8_t *m_dst = (uint8_t *)malloc(m_cap);
+    assert(m_in != NULL && m_out != NULL && m_dst != NULL && m_cap > 0u);
+    for (uint32_t y = 0u; y < mh; y++) {
+        for (uint32_t x = 0u; x < mw; x++) {
+            size_t idx = (size_t)(y * mw + x) * 4u;
+            m_in[idx + 0u] = (uint8_t)((x / 8u) * 6u);
+            m_in[idx + 1u] = (uint8_t)((y / 8u) * 4u);
+            m_in[idx + 2u] = (uint8_t)((x + y) & 0xE0u);
+            m_in[idx + 3u] = 255u;
+        }
+    }
+    t0 = now_ms();
+    size_t m_sum = 0u;
+    for (int i = 0; i < 15; i++) {
+        size_t enc_n = xeno_media_pack_image(m_in, mw, mh, mbpp, m_dst, m_cap);
+        assert(enc_n > 0u);
+        uint32_t ow = 0u, oh = 0u, ob = 0u;
+        assert(xeno_media_unpack_image(m_dst, enc_n, m_out, msz, &ow, &oh, &ob) == 0);
+        assert(ow == mw && oh == mh && ob == mbpp && memcmp(m_in, m_out, msz) == 0);
+        m_sum += enc_n;
+    }
+    double t_med = now_ms() - t0;
+    g_sink += m_sum;
+    printf("BENCH|xeno_media_xmg2|%.3f|%.1f MB/s\n", t_med, ((double)msz * 15.0 / (1024.0 * 1024.0)) / (t_med / 1000.0));
+
+    /* 6. xl_layout_and_cull (10,000 blocks) */
+    const size_t nb = 10000u;
+    float *lh = (float *)malloc(nb * sizeof(float));
+    float *lm = (float *)malloc(nb * sizeof(float));
+    float *lyt = (float *)malloc(nb * sizeof(float));
+    float *lyb = (float *)malloc(nb * sizeof(float));
+    uint8_t *lvis = (uint8_t *)malloc(nb);
+    assert(lh && lm && lyt && lyb && lvis);
+    for (size_t i = 0u; i < nb; i++) {
+        lh[i] = 24.0f + (float)(i % 50u);
+        lm[i] = 8.0f;
+    }
+    t0 = now_ms();
+    size_t l_sum = 0u;
+    for (int i = 0; i < 500; i++) {
+        l_sum += xl_layout_and_cull(lh, lm, lyt, lyb, lvis, nb, 1200.0f, 900.0f);
+    }
+    double t_lay = now_ms() - t0;
+    assert(l_sum > 0u);
+    g_sink += l_sum;
+    printf("BENCH|xl_layout_cull|%.3f|%.1f Mblk/s\n", t_lay, ((double)nb * 500.0 / 1e6) / (t_lay / 1000.0));
+
+    free(html); free(dom_out); free(css); free(css_out); free(fb);
+    free(sh_out); free(m_in); free(m_out); free(m_dst);
+    free(lh); free(lm); free(lyt); free(lyb); free(lvis);
+    printf("ALL_KERNELS_OK|sink=%zu\n", g_sink);
+    return 0;
+}
