@@ -2038,7 +2038,7 @@ unsafe fn create_host_window(
         lpsz_class_name: cls_name.as_ptr(),
     };
     let _ = RegisterClassW(&wc);
-    let title = to_wide_nul("XENO-Browser Native Rust + WebView2 (v7.0)");
+    let title = to_wide_nul("XENO-Browser Native Rust + WebView2 (v7.2.0)");
     let (x, y, w, h) = if smoke_mode { (-32000, -32000, 1080, 680) } else { (100, 80, 1280, 820) };
     let hwnd = CreateWindowExW(
         0,
