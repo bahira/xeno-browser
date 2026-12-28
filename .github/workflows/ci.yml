@@ -220,6 +220,8 @@ jobs:
           gcc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared kernels/xl_css.c -o kernels/xl_css.dll
           gcc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -Ikernels -shared kernels/xl_layout.c kernels/xl_css.c kernels/xl_paint.c -o kernels/xl_layout.dll
           gcc -O2 -Wall -Wextra -Werror -mwindows -municode native_host/xeno_launcher.c -o build/xeno-browser-lite.exe
+          gcc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -Ikernels tools/xeno_xl_cli.c kernels/xl_browser_runtime.c kernels/xl_html_shield.c kernels/xeno_media_codec.c kernels/xl_dom.c kernels/xl_paint.c kernels/xl_css.c kernels/xl_layout.c -o build/xeno-xl-cli.exe
+          .\build\xeno-xl-cli.exe dom index.html
       - name: Run pytest (Windows native C99)
         run: |
           pip install -q pytest pillow
@@ -267,6 +269,12 @@ jobs:
           gcc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -Ikernels $SRCS -o /tmp/bench_gcc
           /tmp/ftlc -O3 -Ikernels $SRCS -o /tmp/bench_ftlc
           /tmp/ftlc -O1 -fsanitize=undefined -Ikernels $SRCS -o /tmp/bench_ftlc_ubsan
+          CLI_SRCS="tools/xeno_xl_cli.c kernels/xl_browser_runtime.c kernels/xl_html_shield.c kernels/xeno_media_codec.c kernels/xl_dom.c kernels/xl_paint.c kernels/xl_css.c kernels/xl_layout.c"
+          /tmp/ftlc -O3 -Ikernels $CLI_SRCS -o /tmp/xeno-xl-cli
+          echo "=== FTLC xeno-xl-cli smoke ==="
+          /tmp/xeno-xl-cli dom index.html
+          /tmp/xeno-xl-cli shield index.html
+          /tmp/xeno-xl-cli render index.html /tmp/index_p2.xmg --size 1200x800
           echo "=== FTLC UBSan ==="
           /tmp/bench_ftlc_ubsan
           echo "=== GCC -O3 ==="

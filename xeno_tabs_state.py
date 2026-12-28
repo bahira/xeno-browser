@@ -8,7 +8,61 @@ tested thoroughly on every OS.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+
+TAB_GROUP_COLORS: Dict[str, Tuple[int, int, int]] = {
+    "brass": (242, 201, 125),
+    "cyan": (56, 189, 248),
+    "emerald": (52, 211, 153),
+    "violet": (167, 139, 250),
+    "coral": (251, 113, 133),
+}
+
+
+def assign_tab_group(tab: Dict[str, Any], name: str, color: str = "cyan") -> Dict[str, Any]:
+    """Attach a sanitized color-coded tab group label to ``tab``."""
+    clean_name = " ".join(str(name or "").split()).strip()[:20]
+    clean_color = str(color or "cyan").strip().lower()
+    if clean_color not in TAB_GROUP_COLORS:
+        clean_color = "cyan"
+    if not clean_name:
+        clear_tab_group(tab)
+    else:
+        tab["group"] = clean_name
+        tab["group_color"] = clean_color
+    return tab
+
+
+def clear_tab_group(tab: Dict[str, Any]) -> None:
+    """Remove tab group metadata from ``tab``."""
+    tab.pop("group", None)
+    tab.pop("group_color", None)
+
+
+def format_grouped_title(title: str, group_name: str = "") -> str:
+    """Prefix a tab title with ``[group] `` when assigned to a tab group."""
+    g = str(group_name or "").strip()
+    t = str(title or "")
+    if not g:
+        return t
+    return f"[{g}] {t}" if t else f"[{g}]"
+
+
+def detach_tab_command(executable: str, script_path: Optional[str], url: str) -> List[str]:
+    """Build a safe ``--new-instance <url>`` command list for detaching an http(s) tab."""
+    u = str(url or "").strip()
+    if not u.lower().startswith(("http://", "https://")):
+        return []
+    if any(ch in u for ch in ("\r", "\n", "\x00")):
+        return []
+    exe = str(executable or "").strip()
+    if not exe:
+        return []
+    cmd = [exe]
+    if script_path:
+        cmd.append(str(script_path))
+    cmd.extend(["--new-instance", u])
+    return cmd
 
 
 def count_pinned(tabs: List[Dict[str, Any]]) -> int:

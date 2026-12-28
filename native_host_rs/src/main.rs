@@ -200,13 +200,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => {
             let portable = args.iter().any(|a| a == "--portable");
+            let new_window = args.iter().any(|a| a == "--new-window");
             let open_url = args
                 .iter()
                 .find(|a| a.starts_with("http://") || a.starts_with("https://"))
                 .map(String::as_str);
-            if let Some(u) = open_url {
-                if ipc::forward_to_running_xeno("default", u) {
-                    return Ok(());
+            if !new_window {
+                if let Some(u) = open_url {
+                    if ipc::forward_to_running_xeno("default", u) {
+                        return Ok(());
+                    }
                 }
             }
             win32_shell::run_shell(false, portable, open_url)?;

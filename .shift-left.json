@@ -81,6 +81,17 @@
         "-Wmissing-prototypes",
         "-Ikernels"
       ]
+    },
+    {
+      "file": "tools/xeno_xl_cli.c",
+      "flags": [
+        "-std=c99",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wmissing-prototypes",
+        "-Ikernels"
+      ]
     }
   ]
 }

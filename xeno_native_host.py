@@ -23,6 +23,7 @@ import ctypes
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -33,10 +34,15 @@ import urllib.request
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from xeno_tabs_state import (
+    TAB_GROUP_COLORS,
+    assign_tab_group,
     clamp_reorder_target,
+    clear_tab_group,
     compute_drop_indicator_x,
     compute_insert_index,
     compute_locked_top_tab_widths,
+    detach_tab_command,
+    format_grouped_title,
     next_active_after_close,
     reconcile_tab_ops,
     should_trigger_middle_close,
@@ -895,6 +901,10 @@ def match_shortcut(ctrl: bool, shift: bool, alt: bool, key_name: str) -> Optiona
             return "toggle_top_tabs"
         if k == "M":
             return "passwords"
+        if k == "J":
+            return "userscripts"
+        if k == "Y":
+            return "sync"
         if k in ("Oemplus", "Add"):
             return "zoom_in"
         return None
@@ -1182,6 +1192,8 @@ PALETTE_COMMANDS: List[Dict[str, str]] = [
     {"kind": "cmd", "id": "open_settings", "label": "⚙ Settings (Ctrl+,)", "keywords": "settings preferences options"},
     {"kind": "cmd", "id": "open_permissions", "label": "🔒 Manage Site Permissions", "keywords": "permissions camera mic allow block site"},
     {"kind": "cmd", "id": "open_passwords", "label": "🔑 Encrypted Password Vault & Generator (Ctrl+Shift+M)", "keywords": "passwords vault autofill login credentials generator"},
+    {"kind": "cmd", "id": "open_userscripts", "label": "🧩 Userscripts Manager (Ctrl+Shift+J)", "keywords": "userscripts extensions js customize"},
+    {"kind": "cmd", "id": "open_sync", "label": "🔐 Encrypted E2EE Sync XSYNC2 (Ctrl+Shift+Y)", "keywords": "sync backup export import xsync encrypted"},
     {"kind": "cmd", "id": "clear_data", "label": "🧹 Clear Browsing Data (Ctrl+Shift+Delete)", "keywords": "clear delete history cache cookies browsing data"},
     {"kind": "cmd", "id": "open_history", "label": "🕘 History (Ctrl+H)", "keywords": "history visited"},
     {"kind": "cmd", "id": "open_downloads", "label": "⬇ Downloads (Ctrl+J)", "keywords": "downloads files"},
@@ -1401,6 +1413,7 @@ def _run_unified_win32_host_sta(
             PictureBox,
             PictureBoxSizeMode,
             Screen,
+            ScrollBars,
             SplitContainer,
             TextBox,
             TextImageRelation,
@@ -1453,6 +1466,10 @@ def _run_unified_win32_host_sta(
     )
 
     pw_vault = PasswordVault(profile_dir)
+
+    from xeno_userscripts import UserScriptStore, wrap_userscript_js
+
+    userscripts = UserScriptStore(profile_dir)
 
     phish_bypass_hosts: set[str] = set()
     ipc_server_holder: List[Any] = [None]
@@ -2949,15 +2966,87 @@ def _run_unified_win32_host_sta(
         def _close_tid() -> None:
             close_tab_by_id(tid, from_mouse=True)
 
+        def _detach_tid() -> None:
+            tl = _cur_tabs()
+            i = _index_of_tab_id(tid)
+            if not (0 <= i < len(tl)):
+                return
+            u_det = str(tl[i].get("url") or "")
+            is_frozen = bool(getattr(sys, "frozen", False))
+            script_p = None if is_frozen else os.path.join(os.path.dirname(os.path.abspath(__file__)), "xeno_browser.py")
+            cmd = detach_tab_command(sys.executable, script_p, u_det)
+            if not cmd:
+                MessageBox.Show("Only http/https tabs can be detached to a new window.", "XENO", MessageBoxButtons.OK, MessageBoxIcon.Information)
+                return
+            try:
+                subprocess.Popen(cmd, close_fds=True)
+                if len(tl) > 1:
+                    close_tab_by_id(tid, from_mouse=True)
+            except Exception as exc:
+                MessageBox.Show(str(exc), "XENO Detach Tab", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+
+        def _group_tid(color_key: str) -> None:
+            tl = _cur_tabs()
+            i = _index_of_tab_id(tid)
+            if not (0 <= i < len(tl)):
+                return
+            t_obj = tl[i]
+            d_g = _dialog_form("Assign Tab Group", 360, 150)
+            lbl_g = Label()
+            lbl_g.Text = f"Group name ({color_key}):"
+            lbl_g.SetBounds(px(14), px(16), px(320), px(20))
+            lbl_g.ForeColor = c_muted
+            tb_g = TextBox()
+            tb_g.SetBounds(px(14), px(42), px(316), px(24))
+            tb_g.BackColor = c_bg
+            tb_g.ForeColor = c_text
+            tb_g.Font = f_mono
+            tb_g.BorderStyle = BorderStyle.FixedSingle
+            tb_g.Text = str(t_obj.get("group") or color_key.capitalize())
+            b_ok = make_btn("Apply", 96, fg=c_emerald, height=28)
+            b_ok.SetBounds(px(130), px(82), px(96), px(28))
+            b_ca = make_btn("Cancel", 96, fg=c_muted, height=28)
+            b_ca.SetBounds(px(234), px(82), px(96), px(28))
+
+            def _apply_grp(_s2: Any = None, _e2: Any = None) -> None:
+                assign_tab_group(t_obj, tb_g.Text, color_key)
+                _update_single_tab_widget(t_obj)
+                d_g.Close()
+
+            b_ok.Click += _apply_grp
+            b_ca.Click += lambda _s2, _e2: d_g.Close()
+            d_g.AcceptButton = b_ok
+            d_g.CancelButton = b_ca
+            d_g.Controls.Add(lbl_g)
+            d_g.Controls.Add(tb_g)
+            d_g.Controls.Add(b_ok)
+            d_g.Controls.Add(b_ca)
+            d_g.ShowDialog(form)
+
+        def _ungroup_tid() -> None:
+            tl = _cur_tabs()
+            i = _index_of_tab_id(tid)
+            if 0 <= i < len(tl):
+                clear_tab_group(tl[i])
+                _update_single_tab_widget(tl[i])
+
         i_now = _index_of_tab_id(tid, ws_id)
         t_now = workspace_tabs.get(ws_id, [])[i_now] if 0 <= i_now < len(workspace_tabs.get(ws_id, [])) else {}
-        return make_dark_menu([
+        entries_m: List[Any] = [
             ("Recharger l'onglet", _reload_tid),
             ("Dupliquer l'onglet", _dup_tid),
+            ("Détacher dans une nouvelle fenêtre", _detach_tid),
             ("Ouvrir dans Split-View", _split_tid),
             ("Détacher en PiP flottant", _pip_tid),
             ("Désépingler" if t_now.get("pinned") else "Épingler (protéger d'Auto-Sleep)", _pin_tid),
             ("Rétablir le son" if t_now.get("muted") else "Couper le son", _mute_tid),
+            ("Grouper (Cyan)…", lambda: _group_tid("cyan")),
+            ("Grouper (Brass)…", lambda: _group_tid("brass")),
+            ("Grouper (Emerald)…", lambda: _group_tid("emerald")),
+        ]
+        if t_now.get("group"):
+            entries_m.append(("Retirer du groupe", _ungroup_tid))
+        entries_m.extend([
             ("Mettre en veille (XVM mmap)", _sleep_tid),
             ("Copier l'URL", _copy_tid),
             None,
@@ -2965,6 +3054,7 @@ def _run_unified_win32_host_sta(
             ("Fermer les autres onglets", _close_others_tid),
             ("Fermer l'onglet", _close_tid),
         ])
+        return make_dark_menu(entries_m)
 
     def _toggle_mute_tab(tab: Dict[str, Any]) -> None:
         want = not bool(tab.get("muted"))
@@ -3220,8 +3310,14 @@ def _run_unified_win32_host_sta(
             pnl.BackColor = target_bg
 
         acc = w["accent"]
+        grp_name = str(tab.get("group") or "")
+        grp_col_key = str(tab.get("group_color") or "")
         if is_loading:
             acc.BackColor = c_cyan
+            acc.Visible = True
+        elif grp_name and grp_col_key in TAB_GROUP_COLORS:
+            gr, gg, gb = TAB_GROUP_COLORS[grp_col_key]
+            acc.BackColor = Color.FromArgb(gr, gg, gb)
             acc.Visible = True
         elif is_cur:
             acc.BackColor = accent
@@ -3232,6 +3328,7 @@ def _run_unified_win32_host_sta(
         badge = format_tab_badge(private=is_private, muted=False, pinned=False)
         title_txt = str(tab.get("title") or tab.get("url") or "Tab")
         want_title = (badge.strip() + " " + title_txt).strip() if badge.strip() else title_txt
+        want_title = format_grouped_title(want_title, grp_name)
         lbl = w["title"]
         if lbl.Text != want_title:
             lbl.Text = want_title
@@ -3983,6 +4080,12 @@ def _run_unified_win32_host_sta(
                                         target=lambda u=u_now, t=hist_title: daily.record_visit(u, t),
                                         daemon=True,
                                     ).start()
+                                if ok and not tab.get("private") and u_now.startswith(("http://", "https://")):
+                                    for _us in userscripts.matching_scripts_for_url(u_now):
+                                        try:
+                                            core.ExecuteScriptAsync(wrap_userscript_js(_us["name"], _us["code"]))
+                                        except Exception:
+                                            pass
                                 # Silent background XPv4 semantic auto-indexing for Ctrl+K (never for private/non-persist tabs!).
                                 now_t = time.time()
                                 if ok and should_index_tab(
@@ -4975,6 +5078,10 @@ def _run_unified_win32_host_sta(
                     open_permissions_dialog()
                 elif cid == "open_passwords":
                     open_passwords_dialog()
+                elif cid == "open_userscripts":
+                    open_userscripts_dialog()
+                elif cid == "open_sync":
+                    open_sync_dialog()
                 elif cid == "clear_data":
                     open_clear_data_dialog()
                 elif cid == "open_history":
@@ -5412,6 +5519,220 @@ def _run_unified_win32_host_sta(
         d.Shown += lambda _s2, _e2: _refresh()
         d.ShowDialog(form)
 
+    def open_userscripts_dialog(_s: Any = None, _e: Any = None) -> None:
+        d = _dialog_form("XENO Userscripts Manager (Ctrl+Shift+J)", 800, 560)
+        top_p = Panel()
+        top_p.Dock = DockStyle.Top
+        top_p.Height = px(154)
+        top_p.BackColor = c_bar
+        lbl_n = Label()
+        lbl_n.Text = "Name"
+        lbl_n.SetBounds(px(10), px(12), px(60), px(20))
+        lbl_n.ForeColor = c_muted
+        tb_n = TextBox()
+        tb_n.SetBounds(px(74), px(8), px(240), px(24))
+        tb_n.BackColor = c_bg
+        tb_n.ForeColor = c_text
+        tb_n.Font = f_mono
+        tb_n.BorderStyle = BorderStyle.FixedSingle
+        lbl_m = Label()
+        lbl_m.Text = "@match"
+        lbl_m.SetBounds(px(330), px(12), px(64), px(20))
+        lbl_m.ForeColor = c_muted
+        tb_m = TextBox()
+        tb_m.SetBounds(px(398), px(8), px(290), px(24))
+        tb_m.BackColor = c_bg
+        tb_m.ForeColor = c_text
+        tb_m.Font = f_mono
+        tb_m.BorderStyle = BorderStyle.FixedSingle
+        tb_m.Text = "*://*.example.com/*"
+        b_save = make_btn("Save", 82, fg=c_emerald, height=26, font=f_small)
+        b_save.SetBounds(px(698), px(7), px(82), px(26))
+        tb_code = TextBox()
+        tb_code.Multiline = True
+        tb_code.ScrollBars = ScrollBars.Vertical
+        tb_code.SetBounds(px(10), px(42), px(770), px(102))
+        tb_code.BackColor = c_bg
+        tb_code.ForeColor = c_cyan
+        tb_code.Font = f_mono
+        tb_code.BorderStyle = BorderStyle.FixedSingle
+        tb_code.Text = "// document.body.style.borderTop = '3px solid #f2c97d';"
+        top_p.Controls.Add(lbl_n)
+        top_p.Controls.Add(tb_n)
+        top_p.Controls.Add(lbl_m)
+        top_p.Controls.Add(tb_m)
+        top_p.Controls.Add(b_save)
+        top_p.Controls.Add(tb_code)
+
+        lb = ListBox()
+        lb.Dock = DockStyle.Fill
+        lb.BackColor = c_bg
+        lb.ForeColor = c_text
+        lb.Font = f_mono
+        lb.BorderStyle = BorderStyle.FixedSingle
+
+        bot = Panel()
+        bot.Dock = DockStyle.Bottom
+        bot.Height = px(44)
+        items_us: List[Dict[str, Any]] = []
+
+        def _refresh() -> None:
+            items_us[:] = userscripts.list_scripts()
+            lb.BeginUpdate()
+            try:
+                lb.Items.Clear()
+                for it in items_us:
+                    st = "ON " if it.get("enabled", True) else "OFF"
+                    lb.Items.Add(f"[{st}]  {str(it.get('name', '')):<24}  {str(it.get('match', ''))}")
+            finally:
+                lb.EndUpdate()
+
+        def _save(_s2: Any = None, _e2: Any = None) -> None:
+            try:
+                userscripts.save_script(tb_n.Text, tb_m.Text, tb_code.Text)
+                _refresh()
+            except Exception as exc:
+                MessageBox.Show(str(exc), "XENO Userscripts", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+
+        def _toggle(_s2: Any = None, _e2: Any = None) -> None:
+            idx = lb.SelectedIndex
+            if 0 <= idx < len(items_us):
+                userscripts.toggle_script(str(items_us[idx].get("id") or ""))
+                _refresh()
+
+        def _del(_s2: Any = None, _e2: Any = None) -> None:
+            idx = lb.SelectedIndex
+            if 0 <= idx < len(items_us):
+                userscripts.delete_script(str(items_us[idx].get("id") or ""))
+                _refresh()
+
+        b_save.Click += _save
+        b_tog = make_btn("Toggle ON/OFF", 128, fg=c_cyan, height=30)
+        b_tog.SetBounds(px(8), px(6), px(128), px(30))
+        b_tog.Click += _toggle
+        b_del = make_btn("Delete", 92, fg=c_amber, height=30)
+        b_del.SetBounds(px(144), px(6), px(92), px(30))
+        b_del.Click += _del
+        b_cls = make_btn("Close", 90, fg=c_muted, height=30)
+        b_cls.SetBounds(px(690), px(6), px(90), px(30))
+        b_cls.Click += lambda _s2, _e2: d.Close()
+        bot.Controls.Add(b_tog)
+        bot.Controls.Add(b_del)
+        bot.Controls.Add(b_cls)
+        d.CancelButton = b_cls
+        d.Controls.Add(lb)
+        d.Controls.Add(bot)
+        d.Controls.Add(top_p)
+        d.Shown += lambda _s2, _e2: _refresh()
+        d.ShowDialog(form)
+
+    def open_sync_dialog(_s: Any = None, _e: Any = None) -> None:
+        from xeno_v5_utils import decrypt_sync_bundle, encrypt_sync_bundle
+
+        d = _dialog_form("XENO Encrypted E2EE Sync (XSYNC2 — Ctrl+Shift+Y)", 760, 480)
+        top_p = Panel()
+        top_p.Dock = DockStyle.Top
+        top_p.Height = px(48)
+        top_p.BackColor = c_bar
+        lbl_pw = Label()
+        lbl_pw.Text = "Passphrase"
+        lbl_pw.SetBounds(px(10), px(14), px(90), px(20))
+        lbl_pw.ForeColor = c_muted
+        tb_pw = TextBox()
+        tb_pw.SetBounds(px(106), px(10), px(320), px(24))
+        tb_pw.BackColor = c_bg
+        tb_pw.ForeColor = c_text
+        tb_pw.Font = f_mono
+        tb_pw.BorderStyle = BorderStyle.FixedSingle
+        tb_pw.UseSystemPasswordChar = True
+        b_exp = make_btn("Export XSYNC2", 140, fg=c_emerald, height=28, font=f_small)
+        b_exp.SetBounds(px(438), px(9), px(140), px(28))
+        b_imp = make_btn("Import & Apply", 140, fg=c_cyan, height=28, font=f_small)
+        b_imp.SetBounds(px(588), px(9), px(140), px(28))
+        top_p.Controls.Add(lbl_pw)
+        top_p.Controls.Add(tb_pw)
+        top_p.Controls.Add(b_exp)
+        top_p.Controls.Add(b_imp)
+
+        tb_blob = TextBox()
+        tb_blob.Multiline = True
+        tb_blob.ScrollBars = ScrollBars.Vertical
+        tb_blob.Dock = DockStyle.Fill
+        tb_blob.BackColor = c_bg
+        tb_blob.ForeColor = c_cyan
+        tb_blob.Font = f_mono
+        tb_blob.BorderStyle = BorderStyle.FixedSingle
+
+        bot = Panel()
+        bot.Dock = DockStyle.Bottom
+        bot.Height = px(44)
+        lbl_st = Label()
+        lbl_st.Text = "AES/PBKDF2-authenticated XSYNC2 bundle (bookmarks, settings, permissions, userscripts)."
+        lbl_st.SetBounds(px(12), px(12), px(610), px(20))
+        lbl_st.ForeColor = c_muted
+        b_cls = make_btn("Close", 90, fg=c_muted, height=30)
+        b_cls.SetBounds(px(646), px(6), px(90), px(30))
+        b_cls.Click += lambda _s2, _e2: d.Close()
+        bot.Controls.Add(lbl_st)
+        bot.Controls.Add(b_cls)
+
+        def _do_export(_s2: Any = None, _e2: Any = None) -> None:
+            pw_s = tb_pw.Text
+            if len(pw_s) < 6:
+                MessageBox.Show("Use a passphrase of at least 6 characters.", "XENO Sync", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+                return
+            try:
+                payload: Dict[str, Any] = {
+                    "version": 2,
+                    "bookmarks": {
+                        wdef["id"]: load_workspace_bookmarks(profile_dir, wdef["id"])
+                        for wdef in WORKSPACE_DEFS
+                    },
+                    "settings": dict(daily.list_settings()) if daily is not None and hasattr(daily, "list_settings") else {},
+                    "permissions": daily.list_permissions() if daily is not None else [],
+                    "userscripts": userscripts.list_scripts(),
+                }
+                blob = encrypt_sync_bundle(payload, pw_s)
+                tb_blob.Text = blob
+                _copy_text(blob)
+                lbl_st.Text = f"Exported & copied ({len(blob)} chars)."
+                lbl_st.ForeColor = c_emerald
+            except Exception as exc:
+                MessageBox.Show(str(exc), "XENO Sync Export", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+
+        def _do_import(_s2: Any = None, _e2: Any = None) -> None:
+            try:
+                dec = decrypt_sync_bundle(tb_blob.Text.strip(), tb_pw.Text)
+                if not isinstance(dec, dict):
+                    raise ValueError("Invalid sync payload")
+                bms_map = dec.get("bookmarks")
+                if isinstance(bms_map, dict):
+                    for wid_i, bm_list in bms_map.items():
+                        if isinstance(bm_list, list):
+                            save_workspace_bookmarks(profile_dir, str(wid_i), bm_list)
+                    refresh_workspace_bookmarks()
+                if daily is not None and isinstance(dec.get("permissions"), list):
+                    for p_it in dec["permissions"]:
+                        if isinstance(p_it, dict) and p_it.get("origin") and p_it.get("kind") and p_it.get("decision"):
+                            try:
+                                daily.set_permission(p_it["origin"], p_it["kind"], p_it["decision"])
+                            except Exception:
+                                pass
+                if isinstance(dec.get("userscripts"), list):
+                    userscripts.replace_all(dec["userscripts"])
+                lbl_st.Text = "Sync bundle decrypted & applied!"
+                lbl_st.ForeColor = c_emerald
+            except Exception as exc:
+                MessageBox.Show(str(exc), "XENO Sync Import", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+
+        b_exp.Click += _do_export
+        b_imp.Click += _do_import
+        d.CancelButton = b_cls
+        d.Controls.Add(tb_blob)
+        d.Controls.Add(bot)
+        d.Controls.Add(top_p)
+        d.ShowDialog(form)
+
     def open_clear_data_dialog(_s: Any = None, _e: Any = None) -> None:
         d = _dialog_form("Clear Browsing Data (Ctrl+Shift+Delete)", 520, 310)
         panel = Panel()
@@ -5712,8 +6033,16 @@ def _run_unified_win32_host_sta(
         b_pw = make_btn("Manage passwords", 160, fg=c_emerald, height=28)
         b_pw.SetBounds(px(172), px(y), px(160), px(28))
         b_pw.Click += lambda _s2, _e2: open_passwords_dialog()
+        b_us = make_btn("Userscripts", 120, fg=c_brass, height=28)
+        b_us.SetBounds(px(340), px(y), px(120), px(28))
+        b_us.Click += lambda _s2, _e2: open_userscripts_dialog()
+        b_sy = make_btn("Encrypted Sync", 140, fg=c_cyan, height=28)
+        b_sy.SetBounds(px(468), px(y), px(140), px(28))
+        b_sy.Click += lambda _s2, _e2: open_sync_dialog()
         panel.Controls.Add(b_perms)
         panel.Controls.Add(b_pw)
+        panel.Controls.Add(b_us)
+        panel.Controls.Add(b_sy)
         y += 42
 
         # --- Per-Workspace Network Privacy Section ---
@@ -6689,6 +7018,10 @@ def _run_unified_win32_host_sta(
             open_settings_dialog()
         elif action == "passwords":
             open_passwords_dialog()
+        elif action == "userscripts":
+            open_userscripts_dialog()
+        elif action == "sync":
+            open_sync_dialog()
         elif action == "zoom_in":
             _zoom_active(+0.1)
         elif action == "zoom_out":

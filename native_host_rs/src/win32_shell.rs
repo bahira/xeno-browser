@@ -34,7 +34,17 @@ const WM_ERASEBKGND: u32 = 0x0014;
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_SYSKEYDOWN: u32 = 0x0104;
 const WM_CHAR: u32 = 0x0102;
+const WM_COMMAND: u32 = 0x0111;
 const WM_CTLCOLOREDIT: u32 = 0x0133;
+const WM_CTLCOLORLISTBOX: u32 = 0x0134;
+const EN_CHANGE: usize = 0x0300;
+const LB_ADDSTRING: u32 = 0x0180;
+const LB_RESETCONTENT: u32 = 0x0184;
+const LB_SETCURSEL: u32 = 0x0186;
+const LB_GETCURSEL: u32 = 0x0188;
+const LB_GETCOUNT: u32 = 0x018B;
+const LBS_NOTIFY: u32 = 0x0001;
+const WS_VSCROLL: u32 = 0x0020_0000;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
@@ -52,13 +62,16 @@ const VK_TAB: usize = 0x09;
 const VK_RETURN: usize = 0x0D;
 const VK_ESCAPE: usize = 0x1B;
 const VK_LEFT: usize = 0x25;
+const VK_UP: usize = 0x26;
 const VK_RIGHT: usize = 0x27;
+const VK_DOWN: usize = 0x28;
 const VK_0: usize = 0x30;
 const VK_1: usize = 0x31;
 const VK_9: usize = 0x39;
 const VK_B: usize = 0x42;
 const VK_D: usize = 0x44;
 const VK_F: usize = 0x46;
+const VK_K: usize = 0x4B;
 const VK_L: usize = 0x4C;
 const VK_M: usize = 0x4D;
 const VK_R: usize = 0x52;
@@ -110,6 +123,7 @@ const CMD_CLOSE_RIGHT: u32 = 105;
 const CMD_CLOSE_OTHERS: u32 = 106;
 const CMD_CLOSE: u32 = 107;
 const CMD_REOPEN: u32 = 108;
+const CMD_DETACH: u32 = 109;
 
 const WORKSPACES: [(&str, &str, u32); 3] = [
     ("perso", "P", rgb(242, 201, 125)),
@@ -382,12 +396,23 @@ fn default_profile_dir(portable: bool) -> PathBuf {
     base.join("XENO-Browser").join("rust_shell_profile")
 }
 
+#[derive(Debug, Clone)]
+enum PaletteTarget {
+    Tab { ws_idx: usize, tab_idx: usize },
+    Url(String),
+}
+
 struct ShellState {
     hwnd: *mut c_void,
     url_edit: *mut c_void,
     orig_edit_proc: Option<WndProcFn>,
     find_edit: *mut c_void,
     orig_find_proc: Option<WndProcFn>,
+    pal_edit: *mut c_void,
+    orig_pal_proc: Option<WndProcFn>,
+    pal_list: *mut c_void,
+    show_palette: bool,
+    pal_items: Vec<PaletteTarget>,
     edit_bg_brush: *mut c_void,
     strips: [TabStrip; 3],
     ws_idx: usize,
@@ -440,6 +465,11 @@ impl ShellState {
             orig_edit_proc: None,
             find_edit: ptr::null_mut(),
             orig_find_proc: None,
+            pal_edit: ptr::null_mut(),
+            orig_pal_proc: None,
+            pal_list: ptr::null_mut(),
+            show_palette: false,
+            pal_items: Vec::new(),
             edit_bg_brush: unsafe { CreateSolidBrush(rgb(10, 12, 18)) },
             strips: [s0, s1, s2],
             ws_idx: 0,
@@ -524,6 +554,24 @@ impl ShellState {
                 }
             } else {
                 unsafe { ShowWindow(self.find_edit, SW_HIDE) };
+            }
+        }
+        if !self.pal_edit.is_null() && !self.pal_list.is_null() {
+            if self.show_palette {
+                let pw = (self.width - 120).clamp(320, 680);
+                let px = (self.width - pw) / 2;
+                let py = TAB_BAR_H + NAV_BAR_H + 10;
+                unsafe {
+                    MoveWindow(self.pal_edit, px, py, pw, 28, 1);
+                    MoveWindow(self.pal_list, px, py + 30, pw, 220, 1);
+                    ShowWindow(self.pal_edit, SW_SHOW);
+                    ShowWindow(self.pal_list, SW_SHOW);
+                }
+            } else {
+                unsafe {
+                    ShowWindow(self.pal_edit, SW_HIDE);
+                    ShowWindow(self.pal_list, SW_HIDE);
+                }
             }
         }
         self.sync_webviews();
@@ -733,6 +781,128 @@ impl ShellState {
         self.layout_children();
     }
 
+    fn toggle_palette(&mut self, open: bool) {
+        self.show_palette = open;
+        self.layout_children();
+        if open && !self.pal_edit.is_null() {
+            unsafe {
+                let empty = to_wide_nul("");
+                SetWindowTextW(self.pal_edit, empty.as_ptr());
+                self.refresh_palette("");
+                SetFocus(self.pal_edit);
+            }
+        }
+        invalidate_chrome(self.hwnd, self.width, self.chrome_h());
+    }
+
+    fn refresh_palette(&mut self, query: &str) {
+        if self.pal_list.is_null() {
+            return;
+        }
+        let q = query.trim().to_ascii_lowercase();
+        self.pal_items.clear();
+        unsafe { SendMessageW(self.pal_list, LB_RESETCONTENT, 0, 0) };
+
+        let mut push_row = |label: &str, target: PaletteTarget| {
+            let wide = to_wide_nul(label);
+            unsafe { SendMessageW(self.pal_list, LB_ADDSTRING, 0, wide.as_ptr() as isize) };
+            self.pal_items.push(target);
+        };
+
+        for (wi, (_wid, glyph, _col)) in WORKSPACES.iter().enumerate() {
+            for (ti, tab) in self.strips[wi].tabs().iter().enumerate() {
+                if q.is_empty()
+                    || tab.title.to_ascii_lowercase().contains(&q)
+                    || tab.url.to_ascii_lowercase().contains(&q)
+                {
+                    push_row(
+                        &format!("[{glyph}] {}  —  {}", tab.title, tab.url),
+                        PaletteTarget::Tab { ws_idx: wi, tab_idx: ti },
+                    );
+                }
+            }
+        }
+        for (wi, (wid, glyph, _col)) in WORKSPACES.iter().enumerate() {
+            let _ = wi;
+            if let Some(list) = self.store.bookmarks.get(*wid) {
+                for bm in list {
+                    if q.is_empty()
+                        || bm.title.to_ascii_lowercase().contains(&q)
+                        || bm.url.to_ascii_lowercase().contains(&q)
+                    {
+                        push_row(
+                            &format!("[★ {glyph}] {}  —  {}", bm.title, bm.url),
+                            PaletteTarget::Url(bm.url.clone()),
+                        );
+                    }
+                }
+            }
+        }
+        for h in self.store.history.iter().take(20) {
+            if !q.is_empty()
+                && !h.title.to_ascii_lowercase().contains(&q)
+                && !h.url.to_ascii_lowercase().contains(&q)
+            {
+                continue;
+            }
+            push_row(
+                &format!("[H] {}  —  {}", h.title, h.url),
+                PaletteTarget::Url(h.url.clone()),
+            );
+        }
+        if !self.pal_items.is_empty() {
+            unsafe { SendMessageW(self.pal_list, LB_SETCURSEL, 0, 0) };
+        }
+    }
+
+    fn accept_palette(&mut self) {
+        let sel = if self.pal_list.is_null() {
+            -1
+        } else {
+            unsafe { SendMessageW(self.pal_list, LB_GETCURSEL, 0, 0) as i32 }
+        };
+        let chosen = if sel >= 0 {
+            self.pal_items.get(sel as usize).cloned()
+        } else {
+            None
+        };
+        let typed = if !self.pal_edit.is_null() {
+            let len = unsafe { GetWindowTextLengthW(self.pal_edit) };
+            if len > 0 {
+                let mut buf = vec![0_u16; (len + 1) as usize];
+                let got = unsafe { GetWindowTextW(self.pal_edit, buf.as_mut_ptr(), len + 1) };
+                if got > 0 {
+                    String::from_utf16_lossy(&buf[..got as usize])
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        self.toggle_palette(false);
+        match chosen {
+            Some(PaletteTarget::Tab { ws_idx, tab_idx }) => {
+                if ws_idx != self.ws_idx {
+                    self.switch_workspace(ws_idx);
+                }
+                self.strip_mut().select(tab_idx);
+                #[cfg(feature_webview2)]
+                if let Some(aid) = self.strip().active_tab().map(|t| t.id) {
+                    self.ensure_tab_webview(aid);
+                }
+                self.sync_webviews();
+                self.sync_url_bar();
+                invalidate_chrome(self.hwnd, self.width, self.chrome_h());
+            }
+            Some(PaletteTarget::Url(u)) => self.navigate_active(&u),
+            None if !typed.trim().is_empty() => self.navigate_active(&typed),
+            None => {}
+        }
+    }
+
     fn toggle_find(&mut self, open: bool) {
         self.show_find = open;
         if !open {
@@ -813,6 +983,7 @@ impl ShellState {
             let entries = [
                 (MF_STRING, CMD_NEW_RIGHT as usize, "New tab to the right"),
                 (MF_STRING, CMD_DUPLICATE as usize, "Duplicate tab"),
+                (MF_STRING, CMD_DETACH as usize, "Detach to new window"),
                 (MF_STRING, CMD_PIN as usize, pin_lbl),
                 (MF_STRING, CMD_MUTE as usize, mute_lbl),
                 (MF_SEPARATOR, 0, ""),
@@ -848,6 +1019,22 @@ impl ShellState {
                         self.sync_webviews();
                         self.sync_url_bar();
                         invalidate_chrome(self.hwnd, self.width, self.chrome_h());
+                    }
+                }
+                CMD_DETACH => {
+                    if let Some(url) = self.strip().tabs().get(idx).map(|t| t.url.clone()) {
+                        if url.starts_with("http://") || url.starts_with("https://") {
+                            if let Ok(exe) = env::current_exe() {
+                                if std::process::Command::new(exe)
+                                    .args(["--new-window", &url])
+                                    .spawn()
+                                    .is_ok()
+                                    && self.strip().tabs().len() > 1
+                                {
+                                    self.close_tab_and_webview(idx, true);
+                                }
+                            }
+                        }
                     }
                 }
                 CMD_PIN => {
@@ -1133,6 +1320,53 @@ unsafe extern "system" fn find_proc(
     DefWindowProcW(hwnd, msg, w_param, l_param)
 }
 
+unsafe extern "system" fn pal_proc(
+    hwnd: *mut c_void,
+    msg: u32,
+    w_param: usize,
+    l_param: isize,
+) -> isize {
+    let parent = GetParent(hwnd);
+    let ptr_state = if parent.is_null() {
+        ptr::null_mut()
+    } else {
+        GetWindowLongPtrW(parent, GWLP_USERDATA) as *mut ShellState
+    };
+    if !ptr_state.is_null() {
+        let state = &mut *ptr_state;
+        if msg == WM_KEYDOWN {
+            if w_param == VK_ESCAPE {
+                state.toggle_palette(false);
+                return 0;
+            }
+            if w_param == VK_RETURN {
+                state.accept_palette();
+                return 0;
+            }
+            if w_param == VK_DOWN || w_param == VK_UP {
+                let cnt = SendMessageW(state.pal_list, LB_GETCOUNT, 0, 0) as i32;
+                if cnt > 0 {
+                    let cur = SendMessageW(state.pal_list, LB_GETCURSEL, 0, 0) as i32;
+                    let next = if w_param == VK_DOWN {
+                        (cur + 1).min(cnt - 1)
+                    } else {
+                        (cur - 1).max(0)
+                    };
+                    SendMessageW(state.pal_list, LB_SETCURSEL, next as usize, 0);
+                }
+                return 0;
+            }
+        }
+        if msg == WM_CHAR && (w_param == VK_RETURN || w_param == VK_ESCAPE) {
+            return 0;
+        }
+        if let Some(orig) = state.orig_pal_proc {
+            return CallWindowProcW(orig, hwnd, msg, w_param, l_param);
+        }
+    }
+    DefWindowProcW(hwnd, msg, w_param, l_param)
+}
+
 fn tab_strip_x(x: i32) -> i32 {
     x - WS_PILLS_W
 }
@@ -1392,11 +1626,31 @@ unsafe extern "system" fn wnd_proc(
     let state = &mut *ptr_state;
     match msg {
         WM_ERASEBKGND => 1,
-        WM_CTLCOLOREDIT => {
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
             let hdc = w_param as *mut c_void;
             SetTextColor(hdc, rgb(243, 239, 230));
             SetBkColor(hdc, rgb(10, 12, 18));
             state.edit_bg_brush as isize
+        }
+        WM_COMMAND => {
+            let code = (w_param >> 16) & 0xFFFF;
+            let ctrl_hwnd = l_param as *mut c_void;
+            if code == EN_CHANGE && !state.pal_edit.is_null() && ctrl_hwnd == state.pal_edit && state.show_palette {
+                let len = GetWindowTextLengthW(state.pal_edit);
+                let q = if len > 0 {
+                    let mut buf = vec![0_u16; (len + 1) as usize];
+                    let got = GetWindowTextW(state.pal_edit, buf.as_mut_ptr(), len + 1);
+                    if got > 0 {
+                        String::from_utf16_lossy(&buf[..got as usize])
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                };
+                state.refresh_palette(&q);
+            }
+            0
         }
         WM_SIZE => {
             let mut rc = Rect::default();
@@ -1680,6 +1934,8 @@ unsafe extern "system" fn wnd_proc(
             } else if ctrl && w_param == VK_L && !state.url_edit.is_null() {
                 SetFocus(state.url_edit);
                 SendMessageW(state.url_edit, EM_SETSEL, 0, -1);
+            } else if ctrl && w_param == VK_K {
+                state.toggle_palette(!state.show_palette);
             } else if ctrl && w_param == VK_F {
                 state.toggle_find(!state.show_find);
             } else if ctrl && w_param == VK_D {
@@ -1737,7 +1993,9 @@ unsafe extern "system" fn wnd_proc(
                 state.sync_url_bar();
                 invalidate_chrome(hwnd, state.width, state.chrome_h());
             } else if w_param == VK_ESCAPE {
-                if state.show_find {
+                if state.show_palette {
+                    state.toggle_palette(false);
+                } else if state.show_find {
                     state.toggle_find(false);
                 } else {
                     #[cfg(feature_webview2)]
@@ -1854,6 +2112,47 @@ unsafe fn create_host_window(
         }
     }
 
+    let pal_edit = CreateWindowExW(
+        0,
+        edit_cls.as_ptr(),
+        empty.as_ptr(),
+        WS_CHILD | WS_BORDER | ES_AUTOHSCROLL,
+        240,
+        84,
+        520,
+        28,
+        hwnd,
+        ptr::null_mut(),
+        h_inst,
+        ptr::null_mut(),
+    );
+    state.pal_edit = pal_edit;
+    if !pal_edit.is_null() {
+        let prev = GetWindowLongPtrW(pal_edit, GWLP_WNDPROC);
+        if prev != 0 {
+            let fn_ptr: WndProcFn = std::mem::transmute(prev);
+            state.orig_pal_proc = Some(fn_ptr);
+            SetWindowLongPtrW(pal_edit, GWLP_WNDPROC, pal_proc as *const () as isize);
+        }
+    }
+
+    let lb_cls = to_wide_nul("LISTBOX");
+    let pal_list = CreateWindowExW(
+        0,
+        lb_cls.as_ptr(),
+        empty.as_ptr(),
+        WS_CHILD | WS_BORDER | WS_VSCROLL | LBS_NOTIFY,
+        240,
+        114,
+        520,
+        220,
+        hwnd,
+        ptr::null_mut(),
+        h_inst,
+        ptr::null_mut(),
+    );
+    state.pal_list = pal_list;
+
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *state as *mut ShellState) as isize);
     state.sync_url_bar();
     apply_dwm_dark(hwnd);
@@ -1897,6 +2196,9 @@ pub fn run_shell(smoke_mode: bool, portable: bool, open_url: Option<&str>) -> Re
             state.toggle_find(true);
             let find_on = state.show_find;
             state.toggle_find(false);
+            state.toggle_palette(true);
+            let pal_on = state.show_palette && !state.pal_items.is_empty();
+            state.toggle_palette(false);
             state.render_fallback_viewport();
             let fb_ok = !state.viewport_fb.is_empty();
 
@@ -1904,7 +2206,7 @@ pub fn run_shell(smoke_mode: bool, portable: bool, open_url: Option<&str>) -> Re
             drop(state);
             DestroyWindow(hwnd);
             let _ = fs::remove_dir_all(&profile_dir);
-            if !stayed_on_active || !width_locked || !width_unlocked || !reopened || !ws_ok || !find_on || !fb_ok {
+            if !stayed_on_active || !width_locked || !width_unlocked || !reopened || !ws_ok || !find_on || !pal_on || !fb_ok {
                 return Err("smoke invariant failed");
             }
             return Ok(());

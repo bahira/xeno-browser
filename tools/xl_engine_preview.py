@@ -62,6 +62,18 @@ def _paint_lib():
     return _load_lib(("xl_paint.dll", "libxl_paint.so", "libxl_paint.dylib"), cfg)
 
 
+def _layout_p2_lib():
+    def cfg(lib):
+        lib.xl_layout_paint_doc.argtypes = [
+            ctypes.c_char_p, ctypes.c_size_t,
+            ctypes.c_char_p, ctypes.c_size_t,
+            ctypes.c_char_p, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_float, ctypes.POINTER(ctypes.c_size_t),
+        ]
+        lib.xl_layout_paint_doc.restype = ctypes.c_int
+    return _load_lib(("xl_layout.dll", "libxl_layout.so", "libxl_layout.dylib"), cfg)
+
+
 def dom_dump(lib, html: bytes) -> str:
     cap = len(html) * 4 + 65536
     out = ctypes.create_string_buffer(cap)
@@ -133,11 +145,41 @@ def main(argv=None) -> int:
     ap.add_argument("--viewport", default="1200x1600", help="WxH framebuffer size (default 1200x1600)")
     ap.add_argument("--scroll", type=float, default=0.0, help="viewport scroll offset")
     ap.add_argument("--xmg", action="store_true", help="also write the XMG2-encoded framebuffer next to the PNG")
+    ap.add_argument("--p2", action="store_true", help="render via real C99 P2 xl_layout_paint_doc (HTML+CSS -> paint)")
+    ap.add_argument("--css", default="", help="optional CSS stylesheet path when --p2 is set")
     args = ap.parse_args(argv)
 
     width, height = (int(v) for v in args.viewport.lower().split("x"))
     with open(args.html, "rb") as fh:
         html = fh.read()
+
+    if args.p2:
+        css_bytes = b""
+        if args.css:
+            with open(args.css, "rb") as cfh:
+                css_bytes = cfh.read()
+        fb = bytearray(width * height * 4)
+        fbuf = (ctypes.c_char * len(fb)).from_buffer(fb)
+        vis_c = ctypes.c_size_t(0)
+        p2 = _layout_p2_lib()
+        t0 = time.perf_counter()
+        painted = int(p2.xl_layout_paint_doc(
+            html, len(html),
+            css_bytes if css_bytes else None, len(css_bytes),
+            fbuf, width, height, args.scroll, ctypes.byref(vis_c),
+        ))
+        t_p2 = (time.perf_counter() - t0) * 1e3
+        fb_sha = hashlib.sha256(bytes(fb)).hexdigest()[:16]
+        xmg = xeno_media.pack_image(bytes(fb), width, height, 4) if xeno_media.is_native_available() else b""
+        from PIL import Image
+        os.makedirs(os.path.dirname(os.path.abspath(args.png)), exist_ok=True)
+        Image.frombytes("RGBA", (width, height), bytes(fb)).save(args.png)
+        if args.xmg and xmg:
+            with open(os.path.splitext(args.png)[0] + ".xmg", "wb") as fh:
+                fh.write(xmg)
+        print(f"{args.html} -> {args.png} (P2 C99 layout+paint)")
+        print(f"  visible={vis_c.value} painted={painted} p2_ms={t_p2:.2f} sha256={fb_sha} xmg={len(xmg)}B")
+        return 0
 
     t0 = time.perf_counter()
     dump = dom_dump(_dom_lib(), html)

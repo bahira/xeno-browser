@@ -64,6 +64,7 @@ _hiddenimports = [
     "xeno_tabs_state",
     "xeno_single_instance",
     "xeno_password_vault",
+    "xeno_userscripts",
     "xeno_daily_driver",
     "xeno_network_profile",
     "xeno_icons",
