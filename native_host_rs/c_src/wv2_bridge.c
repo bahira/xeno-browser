@@ -172,6 +172,7 @@ typedef struct {
     xw2_str_cb on_source;
     xw2_str_cb on_new_win;
     xw2_block_cb on_blocked;
+    xw2_loading_cb on_loading;
 } xw2_tab_sink;
 
 typedef struct {
@@ -422,6 +423,108 @@ static ICoreWebView2WebResourceRequestedEventHandlerVtbl g_shield_vtbl = {
     sh_qi, sh_addref, sh_release, sh_invoke,
 };
 
+/* ---------------- NavigationStarting / NavigationCompleted handlers ---------------- */
+
+typedef struct {
+    ICoreWebView2NavigationStartingEventHandler iface;
+    LONG ref;
+    xw2_tab_sink sink;
+} xw2_nav_start_handler;
+
+static HRESULT STDMETHODCALLTYPE ns_qi(
+    ICoreWebView2NavigationStartingEventHandler *self,
+    REFIID riid,
+    void **ppv
+) {
+    if (!ppv) return E_POINTER;
+    *ppv = NULL;
+    if (IsEqualIID(riid, &IID_IUnknown)) {
+        *ppv = self;
+        self->lpVtbl->AddRef(self);
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE ns_addref(ICoreWebView2NavigationStartingEventHandler *self) {
+    return (ULONG)InterlockedIncrement(&((xw2_nav_start_handler *)self)->ref);
+}
+
+static ULONG STDMETHODCALLTYPE ns_release(ICoreWebView2NavigationStartingEventHandler *self) {
+    xw2_nav_start_handler *h = (xw2_nav_start_handler *)self;
+    LONG r = InterlockedDecrement(&h->ref);
+    if (r == 0) free(h);
+    return (ULONG)r;
+}
+
+static HRESULT STDMETHODCALLTYPE ns_invoke(
+    ICoreWebView2NavigationStartingEventHandler *self,
+    ICoreWebView2 *sender,
+    ICoreWebView2NavigationStartingEventArgs *args
+) {
+    (void)sender;
+    (void)args;
+    xw2_nav_start_handler *h = (xw2_nav_start_handler *)self;
+    if (h->sink.on_loading) {
+        h->sink.on_loading(h->sink.ctx, h->sink.tab_id, 1);
+    }
+    return S_OK;
+}
+
+static ICoreWebView2NavigationStartingEventHandlerVtbl g_nav_start_vtbl = {
+    ns_qi, ns_addref, ns_release, ns_invoke,
+};
+
+typedef struct {
+    ICoreWebView2NavigationCompletedEventHandler iface;
+    LONG ref;
+    xw2_tab_sink sink;
+} xw2_nav_done_handler;
+
+static HRESULT STDMETHODCALLTYPE nd_qi(
+    ICoreWebView2NavigationCompletedEventHandler *self,
+    REFIID riid,
+    void **ppv
+) {
+    if (!ppv) return E_POINTER;
+    *ppv = NULL;
+    if (IsEqualIID(riid, &IID_IUnknown)) {
+        *ppv = self;
+        self->lpVtbl->AddRef(self);
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE nd_addref(ICoreWebView2NavigationCompletedEventHandler *self) {
+    return (ULONG)InterlockedIncrement(&((xw2_nav_done_handler *)self)->ref);
+}
+
+static ULONG STDMETHODCALLTYPE nd_release(ICoreWebView2NavigationCompletedEventHandler *self) {
+    xw2_nav_done_handler *h = (xw2_nav_done_handler *)self;
+    LONG r = InterlockedDecrement(&h->ref);
+    if (r == 0) free(h);
+    return (ULONG)r;
+}
+
+static HRESULT STDMETHODCALLTYPE nd_invoke(
+    ICoreWebView2NavigationCompletedEventHandler *self,
+    ICoreWebView2 *sender,
+    ICoreWebView2NavigationCompletedEventArgs *args
+) {
+    (void)sender;
+    (void)args;
+    xw2_nav_done_handler *h = (xw2_nav_done_handler *)self;
+    if (h->sink.on_loading) {
+        h->sink.on_loading(h->sink.ctx, h->sink.tab_id, 0);
+    }
+    return S_OK;
+}
+
+static ICoreWebView2NavigationCompletedEventHandlerVtbl g_nav_done_vtbl = {
+    nd_qi, nd_addref, nd_release, nd_invoke,
+};
+
 /* ---------------- Controller completed handler ---------------- */
 
 typedef struct {
@@ -502,6 +605,24 @@ static HRESULT STDMETHODCALLTYPE ctrl_invoke(
             sh->sink = h->sink;
             ICoreWebView2_add_SourceChanged(wv, &sh->iface, &tok);
             sh->iface.lpVtbl->Release(&sh->iface);
+        }
+
+        xw2_nav_start_handler *nsh = (xw2_nav_start_handler *)calloc(1, sizeof(*nsh));
+        if (nsh) {
+            nsh->iface.lpVtbl = &g_nav_start_vtbl;
+            nsh->ref = 1;
+            nsh->sink = h->sink;
+            ICoreWebView2_add_NavigationStarting(wv, &nsh->iface, &tok);
+            nsh->iface.lpVtbl->Release(&nsh->iface);
+        }
+
+        xw2_nav_done_handler *ndh = (xw2_nav_done_handler *)calloc(1, sizeof(*ndh));
+        if (ndh) {
+            ndh->iface.lpVtbl = &g_nav_done_vtbl;
+            ndh->ref = 1;
+            ndh->sink = h->sink;
+            ICoreWebView2_add_NavigationCompleted(wv, &ndh->iface, &tok);
+            ndh->iface.lpVtbl->Release(&ndh->iface);
         }
 
         xw2_newwin_handler *nwh = (xw2_newwin_handler *)calloc(1, sizeof(*nwh));
@@ -589,6 +710,7 @@ int xw2_create_tab(
     xw2_str_cb on_source,
     xw2_str_cb on_new_win,
     xw2_block_cb on_blocked,
+    xw2_loading_cb on_loading,
     void *ctx
 ) {
     if (!env_ptr || !hwnd_ptr) return -1;
@@ -605,6 +727,7 @@ int xw2_create_tab(
     ch->sink.on_source = on_source;
     ch->sink.on_new_win = on_new_win;
     ch->sink.on_blocked = on_blocked;
+    ch->sink.on_loading = on_loading;
     ch->bounds.left = x;
     ch->bounds.top = y;
     ch->bounds.right = x + (w > 1 ? w : 1);
@@ -638,6 +761,13 @@ void xw2_tab_set_visible(void *ctrl_ptr, int visible) {
     ICoreWebView2Controller_put_IsVisible((ICoreWebView2Controller *)ctrl_ptr, visible ? TRUE : FALSE);
 }
 
+void xw2_tab_set_zoom(void *ctrl_ptr, double zoom) {
+    if (!ctrl_ptr) return;
+    if (zoom < 0.25) zoom = 0.25;
+    if (zoom > 5.0) zoom = 5.0;
+    ICoreWebView2Controller_put_ZoomFactor((ICoreWebView2Controller *)ctrl_ptr, zoom);
+}
+
 void xw2_tab_navigate(void *wv_ptr, const wchar_t *url) {
     if (!wv_ptr || !url || url[0] == L'\0') return;
     ICoreWebView2_Navigate((ICoreWebView2 *)wv_ptr, url);
@@ -656,6 +786,31 @@ void xw2_tab_go_forward(void *wv_ptr) {
 void xw2_tab_reload(void *wv_ptr) {
     if (!wv_ptr) return;
     ICoreWebView2_Reload((ICoreWebView2 *)wv_ptr);
+}
+
+void xw2_tab_stop(void *wv_ptr) {
+    if (!wv_ptr) return;
+    ICoreWebView2_Stop((ICoreWebView2 *)wv_ptr);
+}
+
+void xw2_tab_set_muted(void *wv_ptr, int muted) {
+    if (!wv_ptr) return;
+    ICoreWebView2_8 *wv8 = NULL;
+    if (SUCCEEDED(ICoreWebView2_QueryInterface(
+            (ICoreWebView2 *)wv_ptr, &IID_ICoreWebView2_8, (void **)&wv8)) && wv8) {
+        ICoreWebView2_8_put_IsMuted(wv8, muted ? TRUE : FALSE);
+        ICoreWebView2_8_Release(wv8);
+    }
+}
+
+void xw2_tab_exec_script(void *wv_ptr, const wchar_t *js) {
+    if (!wv_ptr || !js || js[0] == L'\0') return;
+    ICoreWebView2_ExecuteScript((ICoreWebView2 *)wv_ptr, js, NULL);
+}
+
+void xw2_tab_open_devtools(void *wv_ptr) {
+    if (!wv_ptr) return;
+    ICoreWebView2_OpenDevToolsWindow((ICoreWebView2 *)wv_ptr);
 }
 
 void xw2_tab_close(void *ctrl_ptr, void *wv_ptr) {

@@ -8,6 +8,7 @@ pub struct Tab {
     pub pinned: bool,
     pub muted: bool,
     pub playing_audio: bool,
+    pub loading: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,8 +20,16 @@ pub enum TabHit {
 }
 
 #[derive(Debug, Clone)]
+pub struct ClosedTab {
+    pub title: String,
+    pub url: String,
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct TabStrip {
     tabs: Vec<Tab>,
+    closed_tabs: Vec<ClosedTab>,
     active_idx: usize,
     next_id: u64,
     locked_normal_w: Option<i32>,
@@ -44,6 +53,7 @@ impl TabStrip {
     pub fn new() -> Self {
         Self {
             tabs: Vec::new(),
+            closed_tabs: Vec::new(),
             active_idx: 0,
             next_id: 1,
             locked_normal_w: None,
@@ -101,6 +111,7 @@ impl TabStrip {
                 pinned,
                 muted: false,
                 playing_audio: false,
+                loading: false,
             },
         );
         if switch {
@@ -129,6 +140,106 @@ impl TabStrip {
         }
     }
 
+    pub fn set_loading(&mut self, idx: usize, loading: bool) {
+        if let Some(tab) = self.tabs.get_mut(idx) {
+            tab.loading = loading;
+        }
+    }
+
+    pub fn toggle_mute(&mut self, idx: usize) -> Option<bool> {
+        let tab = self.tabs.get_mut(idx)?;
+        tab.muted = !tab.muted;
+        Some(tab.muted)
+    }
+
+    pub fn toggle_pin(&mut self, idx: usize) -> Option<bool> {
+        let tab = self.tabs.get(idx)?;
+        let new_pin = !tab.pinned;
+        let active_id = self.tabs.get(self.active_idx).map(|t| t.id);
+        let mut moved = self.tabs.remove(idx);
+        moved.pinned = new_pin;
+        let n_pinned = self.count_pinned();
+        self.tabs.insert(n_pinned, moved);
+        if let Some(aid) = active_id {
+            if let Some(pos) = self.tabs.iter().position(|t| t.id == aid) {
+                self.active_idx = pos;
+            }
+        }
+        Some(new_pin)
+    }
+
+    pub fn duplicate_tab(&mut self, idx: usize) -> Option<u64> {
+        let src = self.tabs.get(idx)?;
+        let title = src.title.clone();
+        let url = src.url.clone();
+        let pinned = src.pinned;
+        self.active_idx = idx;
+        Some(self.add_tab(&title, &url, pinned, !pinned, true))
+    }
+
+    pub fn reopen_closed(&mut self) -> Option<u64> {
+        let rec = self.closed_tabs.pop()?;
+        Some(self.add_tab(&rec.title, &rec.url, rec.pinned, false, true))
+    }
+
+    pub fn close_right(&mut self, idx: usize) -> Vec<Tab> {
+        if idx >= self.tabs.len() {
+            return Vec::new();
+        }
+        let active_id = self.tabs.get(self.active_idx).map(|t| t.id);
+        let mut removed = Vec::new();
+        let mut i = self.tabs.len();
+        while i > idx + 1 && self.tabs.len() > 1 {
+            i -= 1;
+            if !self.tabs[i].pinned {
+                let c = self.tabs.remove(i);
+                self.push_closed(&c);
+                removed.push(c);
+            }
+        }
+        if let Some(aid) = active_id {
+            if let Some(pos) = self.tabs.iter().position(|t| t.id == aid) {
+                self.active_idx = pos;
+            } else {
+                self.active_idx = self.active_idx.min(self.tabs.len().saturating_sub(1));
+            }
+        }
+        removed
+    }
+
+    pub fn close_others(&mut self, keep_idx: usize) -> Vec<Tab> {
+        let Some(keep_id) = self.tabs.get(keep_idx).map(|t| t.id) else {
+            return Vec::new();
+        };
+        let mut removed = Vec::new();
+        let mut i = self.tabs.len();
+        while i > 0 && self.tabs.len() > 1 {
+            i -= 1;
+            if self.tabs[i].id != keep_id && !self.tabs[i].pinned {
+                let c = self.tabs.remove(i);
+                self.push_closed(&c);
+                removed.push(c);
+            }
+        }
+        if let Some(pos) = self.tabs.iter().position(|t| t.id == keep_id) {
+            self.active_idx = pos;
+        }
+        removed
+    }
+
+    fn push_closed(&mut self, tab: &Tab) {
+        if tab.url.starts_with("http://") || tab.url.starts_with("https://") {
+            self.closed_tabs.push(ClosedTab {
+                title: tab.title.clone(),
+                url: tab.url.clone(),
+                pinned: tab.pinned,
+            });
+            if self.closed_tabs.len() > 32 {
+                self.closed_tabs.remove(0);
+            }
+        }
+    }
+
     pub fn close_tab(&mut self, idx: usize, from_mouse: bool) -> Option<Tab> {
         if self.tabs.len() <= 1 || idx >= self.tabs.len() {
             return None;
@@ -137,6 +248,7 @@ impl TabStrip {
             self.locked_normal_w = Some(self.last_normal_w);
         }
         let closed = self.tabs.remove(idx);
+        self.push_closed(&closed);
         let rem = self.tabs.len();
         if idx < self.active_idx {
             self.active_idx = self.active_idx.saturating_sub(1).min(rem - 1);
@@ -297,5 +409,33 @@ mod tests {
         assert!(strip.reorder(1, 2));
         assert_eq!(strip.tabs()[2].title, "N1");
         assert_eq!(strip.active_idx(), 2);
+    }
+
+    #[test]
+    fn reopen_pin_mute_duplicate_and_batch_close() {
+        let mut strip = TabStrip::new();
+        strip.add_tab("P1", "https://p1.example", true, false, false);
+        strip.add_tab("A", "https://a.example", false, false, true);
+        strip.add_tab("B", "https://b.example", false, false, false);
+        strip.add_tab("C", "https://c.example", false, false, false);
+
+        assert_eq!(strip.toggle_mute(1), Some(true));
+        assert!(strip.tabs()[1].muted);
+
+        let closed = strip.close_tab(2, false).unwrap();
+        assert_eq!(closed.title, "B");
+        let reopened_id = strip.reopen_closed().unwrap();
+        assert_eq!(strip.active_tab().unwrap().id, reopened_id);
+        assert_eq!(strip.active_tab().unwrap().url, "https://b.example");
+
+        let dup_id = strip.duplicate_tab(1).unwrap();
+        assert_eq!(strip.active_tab().unwrap().id, dup_id);
+
+        assert_eq!(strip.toggle_pin(strip.active_idx()), Some(true));
+        assert_eq!(strip.count_pinned(), 2);
+
+        let removed = strip.close_right(1);
+        assert!(!removed.is_empty());
+        assert_eq!(strip.count_pinned(), 2);
     }
 }

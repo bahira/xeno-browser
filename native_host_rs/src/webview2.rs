@@ -9,6 +9,7 @@ pub type TabReadyCb =
     extern "C" fn(ctx: *mut c_void, tab_id: u64, ctrl: *mut c_void, wv: *mut c_void, hr: i32);
 pub type StrCb = extern "C" fn(ctx: *mut c_void, tab_id: u64, utf8: *const u8, len: usize);
 pub type BlockCb = extern "C" fn(ctx: *mut c_void, tab_id: u64);
+pub type LoadingCb = extern "C" fn(ctx: *mut c_void, tab_id: u64, is_loading: i32);
 
 extern "C" {
     fn xw2_init() -> i32;
@@ -28,14 +29,20 @@ extern "C" {
         on_source: StrCb,
         on_new_win: StrCb,
         on_blocked: BlockCb,
+        on_loading: LoadingCb,
         ctx: *mut c_void,
     ) -> i32;
     fn xw2_tab_set_bounds(ctrl_ptr: *mut c_void, x: i32, y: i32, w: i32, h: i32);
     fn xw2_tab_set_visible(ctrl_ptr: *mut c_void, visible: i32);
+    fn xw2_tab_set_zoom(ctrl_ptr: *mut c_void, zoom: f64);
     fn xw2_tab_navigate(wv_ptr: *mut c_void, url: *const u16);
     fn xw2_tab_go_back(wv_ptr: *mut c_void);
     fn xw2_tab_go_forward(wv_ptr: *mut c_void);
     fn xw2_tab_reload(wv_ptr: *mut c_void);
+    fn xw2_tab_stop(wv_ptr: *mut c_void);
+    fn xw2_tab_set_muted(wv_ptr: *mut c_void, muted: i32);
+    fn xw2_tab_exec_script(wv_ptr: *mut c_void, js: *const u16);
+    fn xw2_tab_open_devtools(wv_ptr: *mut c_void);
     fn xw2_tab_close(ctrl_ptr: *mut c_void, wv_ptr: *mut c_void);
     fn xw2_env_release(env_ptr: *mut c_void);
 }
@@ -90,6 +97,7 @@ impl WebViewEnv {
         on_source: StrCb,
         on_new_win: StrCb,
         on_blocked: BlockCb,
+        on_loading: LoadingCb,
         ctx: *mut c_void,
     ) -> Result<(), i32> {
         let wide_url = to_wide_nul(url);
@@ -109,6 +117,7 @@ impl WebViewEnv {
                 on_source,
                 on_new_win,
                 on_blocked,
+                on_loading,
                 ctx,
             )
         };
@@ -164,6 +173,27 @@ impl WebViewTab {
 
     pub fn reload(&self) {
         unsafe { xw2_tab_reload(self.wv) };
+    }
+
+    pub fn stop(&self) {
+        unsafe { xw2_tab_stop(self.wv) };
+    }
+
+    pub fn set_zoom(&self, zoom: f64) {
+        unsafe { xw2_tab_set_zoom(self.ctrl, zoom.clamp(0.25, 5.0)) };
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        unsafe { xw2_tab_set_muted(self.wv, i32::from(muted)) };
+    }
+
+    pub fn exec_script(&self, js: &str) {
+        let wide = to_wide_nul(js);
+        unsafe { xw2_tab_exec_script(self.wv, wide.as_ptr()) };
+    }
+
+    pub fn open_devtools(&self) {
+        unsafe { xw2_tab_open_devtools(self.wv) };
     }
 }
 

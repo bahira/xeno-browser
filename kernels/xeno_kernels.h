@@ -88,6 +88,45 @@ XENO_KERNEL_API int xl_paint_boxes(
     size_t n_boxes
 );
 
+/* kernels/xl_layout.c (XL-Engine P2 — DOM + CSS -> block/inline box layout) */
+XENO_KERNEL_API size_t xl_layout_collapse_margins(
+    const float *mt,
+    const float *mb,
+    const float *heights,
+    float *y_top,
+    float *y_bot,
+    size_t n
+);
+
+XENO_KERNEL_API size_t xl_layout_doc_boxes(
+    const uint8_t *html,
+    size_t html_n,
+    const uint8_t *css,
+    size_t css_n,
+    float viewport_w,
+    float scroll_y,
+    float view_h,
+    float *x_out,
+    float *y_out,
+    float *w_out,
+    float *h_out,
+    uint32_t *rgba_out,
+    uint8_t *visible_out,
+    size_t cap
+);
+
+XENO_KERNEL_API int xl_layout_paint_doc(
+    const uint8_t *html,
+    size_t html_n,
+    const uint8_t *css,
+    size_t css_n,
+    uint8_t *fb,
+    uint32_t fb_w,
+    uint32_t fb_h,
+    float scroll_y,
+    size_t *visible_out
+);
+
 /* kernels/xeno_media_codec.c */
 XENO_KERNEL_API size_t xeno_media_image_bound(uint32_t w, uint32_t h, uint32_t bpp);
 

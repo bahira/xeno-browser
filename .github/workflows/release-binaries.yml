@@ -67,6 +67,7 @@ jobs:
             cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xl_dom.c -o kernels/libxl_dom.dylib
             cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xl_paint.c -o kernels/libxl_paint.dylib
             cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xl_css.c -o kernels/libxl_css.dylib
+            cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -Ikernels -shared -fPIC kernels/xl_layout.c kernels/xl_css.c kernels/xl_paint.c -o kernels/libxl_layout.dylib
           else
             cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xl_browser_runtime.c -o kernels/libxl_browser.so
             cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xl_html_shield.c -o kernels/libxl_html_shield.so
@@ -74,6 +75,7 @@ jobs:
             cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xl_dom.c -o kernels/libxl_dom.so
             cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xl_paint.c -o kernels/libxl_paint.so
             cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xl_css.c -o kernels/libxl_css.so
+            cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -Ikernels -shared -fPIC kernels/xl_layout.c kernels/xl_css.c kernels/xl_paint.c -o kernels/libxl_layout.so
           fi
       - name: Compile native C99 XL, HTML-Shield & XENO-Media runtimes (Windows)
         if: ${{ matrix.is_win }}
@@ -85,6 +87,7 @@ jobs:
           gcc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared kernels/xl_dom.c -o kernels/xl_dom.dll
           gcc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared kernels/xl_paint.c -o kernels/xl_paint.dll
           gcc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared kernels/xl_css.c -o kernels/xl_css.dll
+          gcc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -Ikernels -shared kernels/xl_layout.c kernels/xl_css.c kernels/xl_paint.c -o kernels/xl_layout.dll
       - name: Build standalone single-file binary via PyInstaller
         shell: bash
         run: |

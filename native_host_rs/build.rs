@@ -25,6 +25,7 @@ fn main() {
         "xl_dom.c",
         "xl_paint.c",
         "xl_css.c",
+        "xl_layout.c",
     ];
 
     println!("cargo:rerun-if-changed={}", kernels_dir.join("xeno_kernels.h").display());

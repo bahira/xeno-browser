@@ -1,5 +1,6 @@
 mod ipc;
 mod kernels;
+mod store;
 mod tabs;
 #[cfg(feature_webview2)]
 mod webview2;
@@ -22,6 +23,15 @@ fn run_self_check() -> Result<(), Box<dyn std::error::Error>> {
     let css_matched = kernels::css_match_style(css_in, "h1", "", "a")?;
     let mut fb = vec![0_u8; 4 * 4 * 4];
     let painted = kernels::paint_boxes(&mut fb, 4, 4, &[0.0], &[0.0], &[2.0], &[2.0], &[0xFF112233])?;
+    let mut lfb = vec![0_u8; 200 * 120 * 4];
+    let (l_painted, l_vis) = kernels::layout_paint_doc(
+        b"<body><div style='width:100px;height:40px;background:#f2c97d;'></div></body>",
+        b"",
+        &mut lfb,
+        200,
+        120,
+        0.0,
+    )?;
     let sample = b"XENO static C99 roundtrip check!".repeat(16);
     let packed = kernels::pack_bytes(&sample)?;
     let unpacked = kernels::unpack_bytes(&packed, sample.len())?;
@@ -50,13 +60,15 @@ fn run_self_check() -> Result<(), Box<dyn std::error::Error>> {
         || css_rules != 2
         || !css_matched.contains("gold")
         || painted != 1
+        || l_painted != 2
+        || l_vis != 2
         || unpacked != sample
         || !active_preserved
     {
         return Err("self-check invariant mismatch".into());
     }
     println!(
-        "RUST_SELF_CHECK=PASS (exe={} KB, 6x C99 static kernels OK, TabStrip OK)",
+        "RUST_SELF_CHECK=PASS (exe={} KB, 7x C99 static kernels OK, TabStrip+Store OK)",
         exe_kb
     );
     Ok(())
@@ -160,7 +172,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("--self-check") => run_self_check(),
         Some("--bench") => run_bench(),
         Some("--smoke-gui") => {
-            win32_shell::run_shell(true)?;
+            win32_shell::run_shell(true, false, None)?;
             println!("RUST_GUI_SMOKE=PASS");
             Ok(())
         }
@@ -187,7 +199,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         _ => {
-            win32_shell::run_shell(false)?;
+            let portable = args.iter().any(|a| a == "--portable");
+            let open_url = args
+                .iter()
+                .find(|a| a.starts_with("http://") || a.starts_with("https://"))
+                .map(String::as_str);
+            if let Some(u) = open_url {
+                if ipc::forward_to_running_xeno("default", u) {
+                    return Ok(());
+                }
+            }
+            win32_shell::run_shell(false, portable, open_url)?;
             Ok(())
         }
     }

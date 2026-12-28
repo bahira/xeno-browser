@@ -200,6 +200,23 @@ int main(void) {
     g_sink += l_sum;
     printf("BENCH|xl_layout_cull|%.3f|%.1f Mblk/s\n", t_lay, ((double)nb * 500.0 / 1e6) / (t_lay / 1000.0));
 
+    /* 7. xl_layout P2 (HTML + CSS -> block/inline layout + paint) */
+    const char *p2_css = ".card { padding: 10px; margin-bottom: 12px; background: #141a26; } p { height: 22px; }";
+    size_t p2_vis = 0u;
+    t0 = now_ms();
+    int p2_sum = 0;
+    for (int i = 0; i < 20; i++) {
+        p2_sum += xl_layout_paint_doc(
+            html, hlen,
+            (const uint8_t *)p2_css, strlen(p2_css),
+            fb, fb_w, fb_h, 0.0f, &p2_vis
+        );
+    }
+    double t_p2 = now_ms() - t0;
+    assert(p2_sum > 0 && p2_vis > 0u);
+    g_sink += (size_t)p2_sum;
+    printf("BENCH|xl_layout_p2|%.3f|%.1f fps\n", t_p2, 20.0 / (t_p2 / 1000.0));
+
     free(html); free(dom_out); free(css); free(css_out); free(fb);
     free(sh_out); free(m_in); free(m_out); free(m_dst);
     free(lh); free(lm); free(lyt); free(lyb); free(lvis);

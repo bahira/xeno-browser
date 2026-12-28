@@ -64,6 +64,27 @@ extern "C" {
         n_boxes: usize,
     ) -> i32;
 
+    fn xl_layout_collapse_margins(
+        mt: *const f32,
+        mb: *const f32,
+        heights: *const f32,
+        y_top: *mut f32,
+        y_bot: *mut f32,
+        n: usize,
+    ) -> usize;
+
+    fn xl_layout_paint_doc(
+        html: *const u8,
+        html_n: usize,
+        css: *const u8,
+        css_n: usize,
+        fb: *mut u8,
+        fb_w: u32,
+        fb_h: u32,
+        scroll_y: f32,
+        visible_out: *mut usize,
+    ) -> i32;
+
     fn xeno_media_bytes_bound(n: usize) -> usize;
     fn xeno_media_pack_bytes(src: *const u8, n: usize, dst: *mut u8, dst_cap: usize) -> usize;
     fn xeno_media_unpack_bytes(src: *const u8, src_len: usize, out: *mut u8, out_cap: usize) -> i32;
@@ -239,6 +260,67 @@ pub fn paint_boxes(
     Ok(painted)
 }
 
+#[allow(dead_code)]
+pub fn layout_collapse_margins(
+    mt: &[f32],
+    mb: &[f32],
+    heights: &[f32],
+) -> Result<(Vec<f32>, Vec<f32>), KernelError> {
+    let n = heights.len();
+    if mt.len() != n || mb.len() != n {
+        return Err(KernelError("margin slice length mismatch"));
+    }
+    let mut y_top = vec![0.0_f32; n];
+    let mut y_bot = vec![0.0_f32; n];
+    if n == 0 {
+        return Ok((y_top, y_bot));
+    }
+    unsafe {
+        xl_layout_collapse_margins(
+            mt.as_ptr(),
+            mb.as_ptr(),
+            heights.as_ptr(),
+            y_top.as_mut_ptr(),
+            y_bot.as_mut_ptr(),
+            n,
+        );
+    }
+    Ok((y_top, y_bot))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn layout_paint_doc(
+    html: &[u8],
+    css: &[u8],
+    fb: &mut [u8],
+    fb_w: u32,
+    fb_h: u32,
+    scroll_y: f32,
+) -> Result<(i32, usize), KernelError> {
+    let expected = (fb_w as usize)
+        .checked_mul(fb_h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or(KernelError("framebuffer dimension overflow"))?;
+    if fb.len() < expected {
+        return Err(KernelError("framebuffer slice too small"));
+    }
+    let mut vis = 0_usize;
+    let painted = unsafe {
+        xl_layout_paint_doc(
+            html.as_ptr(),
+            html.len(),
+            if css.is_empty() { std::ptr::null() } else { css.as_ptr() },
+            css.len(),
+            fb.as_mut_ptr(),
+            fb_w,
+            fb_h,
+            scroll_y,
+            &mut vis,
+        )
+    };
+    Ok((painted, vis))
+}
+
 pub fn pack_bytes(input: &[u8]) -> Result<Vec<u8>, KernelError> {
     let bound = unsafe { xeno_media_bytes_bound(input.len()) };
     if bound == 0 {
@@ -313,5 +395,21 @@ mod tests {
         let packed = pack_bytes(&raw).unwrap();
         let unpacked = unpack_bytes(&packed, raw.len()).unwrap();
         assert_eq!(unpacked, raw);
+    }
+
+    #[test]
+    fn p2_layout_and_paint_doc_work() {
+        let (yt, yb) = layout_collapse_margins(&[10.0, 12.0], &[24.0, 8.0], &[30.0, 20.0]).unwrap();
+        assert!((yt[0] - 10.0).abs() < f32::EPSILON);
+        assert!((yb[0] - 40.0).abs() < f32::EPSILON);
+        assert!((yt[1] - 64.0).abs() < f32::EPSILON);
+
+        let html = b"<body><div style='width:120px;height:40px;background:#f2c97d;'></div></body>";
+        let mut fb = vec![0_u8; 200 * 120 * 4];
+        let (painted, vis) = layout_paint_doc(html, b"", &mut fb, 200, 120, 0.0).unwrap();
+        assert_eq!(vis, 2);
+        assert_eq!(painted, 2);
+        let off = (20 * 200 + 30) * 4;
+        assert_eq!(&fb[off..off + 4], &[0xF2, 0xC9, 0x7D, 0xFF]);
     }
 }
