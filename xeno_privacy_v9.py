@@ -26,10 +26,12 @@ import ssl
 import stat
 import sys
 import tempfile
+import threading
+import time
 import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple, Union
 
 ALLOWED_STORAGE_SCHEMES = frozenset({"http", "https"})
 ALLOWED_TLS_SCHEMES = frozenset({"https", "wss", "tls"})
@@ -102,11 +104,16 @@ COOKIE_REJECT_KEYWORDS: Dict[str, Tuple[str, ...]] = {
 __all__ = [
     "ALLOWED_STORAGE_SCHEMES",
     "COOKIE_REJECT_KEYWORDS",
+    "VALID_REFERRER_POLICIES",
+    "BounceTrackingDetector",
     "BurnOnCloseRegistry",
     "build_cookie_auto_reject_js",
     "build_fingerprint_guard_js",
+    "build_referrer_policy_js",
     "build_storage_inspect_js",
     "build_storage_purge_js",
+    "build_webrtc_device_mask_js",
+    "enforce_referrer_header",
     "generate_integrity_manifest",
     "get_process_gui_resources",
     "inspect_tls_certificate",
@@ -1178,3 +1185,365 @@ def get_process_gui_resources(pid: Optional[int] = None) -> Dict[str, Any]:
                 close_handle(ctypes.c_void_p(handle))
             except Exception:
                 pass
+
+
+# ---------------------------------------------------------------------------
+# v10.0.0 (#267, #272, #276) Bounce Tracking, Referrer-Policy & WebRTC Mask
+# ---------------------------------------------------------------------------
+
+VALID_REFERRER_POLICIES: frozenset[str] = frozenset({
+    "no-referrer",
+    "no-referrer-when-downgrade",
+    "origin",
+    "origin-when-cross-origin",
+    "same-origin",
+    "strict-origin",
+    "strict-origin-when-cross-origin",
+    "unsafe-url",
+})
+
+
+def _extract_http_origin(url_or_origin: str) -> Optional[str]:
+    if not isinstance(url_or_origin, str):
+        return None
+    raw = url_or_origin.strip()
+    if not raw or len(raw) > MAX_ORIGIN_LEN or _CTRL_RE.search(raw):
+        return None
+    try:
+        parsed = urllib.parse.urlparse(raw)
+    except ValueError:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ALLOWED_STORAGE_SCHEMES:
+        return None
+    host = (parsed.hostname or "").rstrip(".").lower()
+    if not host or len(host) > MAX_HOST_LEN:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is not None and not (1 <= port <= 65535):
+        return None
+    host_fmt = _format_host_for_url(host)
+    if port is None or (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+        candidate = f"{scheme}://{host_fmt}"
+    else:
+        candidate = f"{scheme}://{host_fmt}:{port}"
+    try:
+        return validate_storage_origin(candidate)
+    except ValueError:
+        return None
+
+
+def _parse_http_url_parts(url: str) -> Optional[Tuple[str, str, int, str, str]]:
+    if not isinstance(url, str):
+        return None
+    raw = url.strip()
+    if not raw or len(raw) > 8192 or _CTRL_RE.search(raw):
+        return None
+    try:
+        parsed = urllib.parse.urlparse(raw)
+    except ValueError:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ALLOWED_STORAGE_SCHEMES:
+        return None
+    host = (parsed.hostname or "").rstrip(".").lower()
+    if not host or len(host) > MAX_HOST_LEN:
+        return None
+    try:
+        raw_port = parsed.port
+    except ValueError:
+        return None
+    if raw_port is not None and not (1 <= raw_port <= 65535):
+        return None
+    eff_port = raw_port if raw_port is not None else (443 if scheme == "https" else 80)
+    host_fmt = _format_host_for_url(host)
+    if raw_port is None or (scheme == "http" and raw_port == 80) or (scheme == "https" and raw_port == 443):
+        origin_base = f"{scheme}://{host_fmt}"
+    else:
+        origin_base = f"{scheme}://{host_fmt}:{raw_port}"
+    path = parsed.path or "/"
+    full_stripped = f"{origin_base}{path}" + (f"?{parsed.query}" if parsed.query else "")
+    origin_only = f"{origin_base}/"
+    return scheme, host, eff_port, origin_only, full_stripped
+
+
+class BounceTrackingDetector:
+    """Detects intermediate redirect-only bounce tracking origins and builds purge plans (#267)."""
+
+    def __init__(
+        self,
+        *,
+        bounce_window_s: float = 30.0,
+        interaction_ttl_s: float = 3600.0,
+        min_bounce_count: int = 1,
+        clock: Optional[Callable[[], float]] = None,
+    ) -> None:
+        self._lock = threading.RLock()
+        self._bounce_window_s = max(0.1, float(bounce_window_s))
+        self._interaction_ttl_s = max(1.0, float(interaction_ttl_s))
+        self._min_bounce_count = max(1, int(min_bounce_count))
+        self._clock: Callable[[], float] = clock or time.time
+        self._interacted: Dict[str, float] = {}
+        self._last_incoming: Dict[str, Tuple[str, float]] = {}
+        self._bounces: Dict[str, Dict[str, Any]] = {}
+
+    def _prune_locked(self, now: float) -> None:
+        expired_int = [o for o, ts in self._interacted.items() if now - ts > self._interaction_ttl_s]
+        for o in expired_int:
+            self._interacted.pop(o, None)
+        expired_in = [o for o, (_src, ts) in self._last_incoming.items() if now - ts > self._bounce_window_s]
+        for o in expired_in:
+            self._last_incoming.pop(o, None)
+
+    def record_interaction(self, origin: str) -> bool:
+        """Mark an origin as having received direct user interaction (exempt from bounce purge)."""
+        canon = _extract_http_origin(origin)
+        if canon is None:
+            return False
+        now = self._clock()
+        with self._lock:
+            self._prune_locked(now)
+            self._interacted[canon] = now
+            self._bounces.pop(canon, None)
+        return True
+
+    def record_redirect(
+        self,
+        from_origin: str,
+        to_origin: str,
+        had_user_interaction: bool = False,
+    ) -> bool:
+        """Record a cross-origin redirect hop; returns True if ``from_origin`` is flagged as a bouncer."""
+        src = _extract_http_origin(from_origin)
+        dst = _extract_http_origin(to_origin)
+        if src is None or dst is None or src == dst:
+            return False
+        now = self._clock()
+        flagged = False
+        with self._lock:
+            self._prune_locked(now)
+            if had_user_interaction:
+                self._interacted[src] = now
+                self._bounces.pop(src, None)
+                self._last_incoming[dst] = (src, now)
+                return False
+
+            incoming = self._last_incoming.get(src)
+            if incoming is not None and src not in self._interacted:
+                prev_from, in_ts = incoming
+                if now - in_ts <= self._bounce_window_s and prev_from != src:
+                    entry = self._bounces.get(src)
+                    if entry is None:
+                        entry = {
+                            "count": 0,
+                            "first_seen": now,
+                            "last_seen": now,
+                            "from_origins": set(),
+                            "to_origins": set(),
+                        }
+                        self._bounces[src] = entry
+                    entry["count"] = int(entry["count"]) + 1
+                    entry["last_seen"] = now
+                    entry["from_origins"].add(prev_from)
+                    entry["to_origins"].add(dst)
+                    flagged = True
+
+            self._last_incoming[dst] = (src, now)
+        return flagged
+
+    def get_bounce_origins(self) -> List[str]:
+        """Return sorted list of redirect-only tracking origins awaiting purge."""
+        now = self._clock()
+        with self._lock:
+            self._prune_locked(now)
+            return sorted(
+                origin
+                for origin, info in self._bounces.items()
+                if origin not in self._interacted and int(info["count"]) >= self._min_bounce_count
+            )
+
+    def build_bounce_purge_plan(self) -> List[Dict[str, Any]]:
+        """Emit targeted site-data purge actions for every detected bounce tracking origin."""
+        now = self._clock()
+        plan: List[Dict[str, Any]] = []
+        with self._lock:
+            self._prune_locked(now)
+            for origin in sorted(self._bounces.keys()):
+                if origin in self._interacted:
+                    continue
+                info = self._bounces[origin]
+                if int(info["count"]) < self._min_bounce_count:
+                    continue
+                plan.append({
+                    "origin": origin,
+                    "action": "purge_site_data",
+                    "bounce_count": int(info["count"]),
+                    "targets": ["cookies", "localStorage", "sessionStorage", "indexedDB", "caches"],
+                    "from_origins": sorted(info["from_origins"]),
+                    "to_origins": sorted(info["to_origins"]),
+                    "purge_js": build_storage_purge_js(origin, include_indexeddb=True, include_caches=True),
+                })
+        return plan
+
+    def clear(self, origins: Optional[Iterable[str]] = None) -> None:
+        """Clear recorded bounce state (all origins, or only the provided subset)."""
+        with self._lock:
+            if origins is None:
+                self._bounces.clear()
+                self._last_incoming.clear()
+                return
+            for raw in origins:
+                canon = _extract_http_origin(raw)
+                if canon is not None:
+                    self._bounces.pop(canon, None)
+                    self._last_incoming.pop(canon, None)
+
+
+def _normalize_referrer_policy(policy: str) -> str:
+    if not isinstance(policy, str):
+        raise ValueError("Referrer policy must be a string")
+    pol = policy.strip().lower()
+    if pol not in VALID_REFERRER_POLICIES:
+        raise ValueError(f"Invalid referrer policy: {policy!r}")
+    return pol
+
+
+def enforce_referrer_header(
+    source_url: str,
+    target_url: str,
+    policy: str = "strict-origin-when-cross-origin",
+) -> Optional[str]:
+    """Compute the outgoing ``Referer`` header value per W3C Referrer Policy (#272)."""
+    pol = _normalize_referrer_policy(policy)
+    if pol == "no-referrer":
+        return None
+    src = _parse_http_url_parts(source_url)
+    dst = _parse_http_url_parts(target_url)
+    if src is None or dst is None:
+        return None
+
+    src_scheme, src_host, src_port, origin_only, full_stripped = src
+    dst_scheme, dst_host, dst_port, _dst_origin, _dst_full = dst
+    same_origin = (src_scheme == dst_scheme and src_host == dst_host and src_port == dst_port)
+    is_downgrade = (src_scheme == "https" and dst_scheme == "http")
+
+    if pol == "unsafe-url":
+        return full_stripped
+    if pol == "origin":
+        return origin_only
+    if pol == "same-origin":
+        return full_stripped if same_origin else None
+    if pol == "origin-when-cross-origin":
+        return full_stripped if same_origin else origin_only
+    if pol == "no-referrer-when-downgrade":
+        return None if is_downgrade else full_stripped
+    if pol == "strict-origin":
+        return None if is_downgrade else origin_only
+    # strict-origin-when-cross-origin
+    if same_origin:
+        return full_stripped
+    return None if is_downgrade else origin_only
+
+
+def build_referrer_policy_js(policy: str = "strict-origin-when-cross-origin") -> str:
+    """Build idempotent JS enforcing a document-level Referrer-Policy meta tag & fetch default (#272)."""
+    pol = _normalize_referrer_policy(policy)
+    pol_json = json.dumps(pol)
+    return (
+        "(() => {\n"
+        "  try {\n"
+        f"    const policy = {pol_json};\n"
+        "    window.__xenoReferrerPolicy = policy;\n"
+        "    if (document && typeof document.querySelector === 'function') {\n"
+        "      let meta = document.querySelector('meta[name=\"referrer\" i]');\n"
+        "      if (!meta && typeof document.createElement === 'function') {\n"
+        "        meta = document.createElement('meta');\n"
+        "        meta.setAttribute('name', 'referrer');\n"
+        "        const parent = document.head || document.documentElement;\n"
+        "        if (parent && typeof parent.appendChild === 'function') parent.appendChild(meta);\n"
+        "      }\n"
+        "      if (meta && typeof meta.setAttribute === 'function') meta.setAttribute('content', policy);\n"
+        "    }\n"
+        "    if (window.__xenoReferrerPolicyInstalled) return;\n"
+        "    window.__xenoReferrerPolicyInstalled = true;\n"
+        "    if (typeof window.fetch === 'function') {\n"
+        "      const origFetch = window.fetch.bind(window);\n"
+        "      window.fetch = function (input, init) {\n"
+        "        const opts = init ? Object.assign({}, init) : {};\n"
+        "        if (!opts.referrerPolicy) opts.referrerPolicy = window.__xenoReferrerPolicy || policy;\n"
+        "        return origFetch(input, opts);\n"
+        "      };\n"
+        "    }\n"
+        "    const applyAttr = (root) => {\n"
+        "      if (!root || typeof root.querySelectorAll !== 'function') return;\n"
+        "      const nodes = root.querySelectorAll('a[href], area[href], img[src], iframe[src], script[src], link[href]');\n"
+        "      for (const el of nodes) {\n"
+        "        if (!el.getAttribute('referrerpolicy')) {\n"
+        "          el.setAttribute('referrerpolicy', window.__xenoReferrerPolicy || policy);\n"
+        "        }\n"
+        "      }\n"
+        "    };\n"
+        "    applyAttr(document);\n"
+        "  } catch (_err) {}\n"
+        "})()"
+    )
+
+
+def build_webrtc_device_mask_js(enabled: bool = True) -> str:
+    """Build idempotent JS masking ``mediaDevices.enumerateDevices()`` until permission is granted (#276)."""
+    if not enabled:
+        return (
+            "(() => {\n"
+            "  try { window.__xenoWebRTCDeviceMaskEnabled = false; } catch (_err) {}\n"
+            "})()"
+        )
+
+    return (
+        "(() => {\n"
+        "  try {\n"
+        "    window.__xenoWebRTCDeviceMaskEnabled = true;\n"
+        "    if (window.__xenoWebRTCDeviceMaskInstalled) return;\n"
+        "    window.__xenoWebRTCDeviceMaskInstalled = true;\n"
+        "    window.__xenoWebRTCPermissionGranted = Boolean(window.__xenoWebRTCPermissionGranted);\n"
+        "    const md = (typeof navigator !== 'undefined' && navigator.mediaDevices) ? navigator.mediaDevices : null;\n"
+        "    if (!md) return;\n"
+        "    if (typeof md.getUserMedia === 'function') {\n"
+        "      const origGetUserMedia = md.getUserMedia.bind(md);\n"
+        "      md.getUserMedia = function () {\n"
+        "        return origGetUserMedia.apply(md, arguments).then((stream) => {\n"
+        "          window.__xenoWebRTCPermissionGranted = true;\n"
+        "          return stream;\n"
+        "        });\n"
+        "      };\n"
+        "    }\n"
+        "    if (typeof md.enumerateDevices === 'function') {\n"
+        "      const origEnumerate = md.enumerateDevices.bind(md);\n"
+        "      md.enumerateDevices = function () {\n"
+        "        return origEnumerate().then((devices) => {\n"
+        "          if (!window.__xenoWebRTCDeviceMaskEnabled || window.__xenoWebRTCPermissionGranted) {\n"
+        "            return devices;\n"
+        "          }\n"
+        "          const seenKinds = new Set();\n"
+        "          const masked = [];\n"
+        "          for (const d of (devices || [])) {\n"
+        "            const kind = String((d && d.kind) || '');\n"
+        "            if (!kind || seenKinds.has(kind)) continue;\n"
+        "            seenKinds.add(kind);\n"
+        "            masked.push({\n"
+        "              deviceId: '',\n"
+        "              kind: kind,\n"
+        "              label: '',\n"
+        "              groupId: '',\n"
+        "              toJSON() { return { deviceId: '', kind: this.kind, label: '', groupId: '' }; }\n"
+        "            });\n"
+        "          }\n"
+        "          return masked;\n"
+        "        });\n"
+        "      };\n"
+        "    }\n"
+        "  } catch (_err) {}\n"
+        "})()"
+    )

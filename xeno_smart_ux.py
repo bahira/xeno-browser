@@ -1381,3 +1381,303 @@ def dev_tool_transform(mode: str, text: str) -> Dict[str, Any]:
         f"Unsupported dev tool mode: {mode!r} "
         "(expected jwt_decode, base64_encode, base64_decode, xml_pretty, or json_pretty)"
     )
+
+
+# ---------------------------------------------------------------------------
+# v10.0.0 (#297, #298) UnifiedKnowledgeIndex & Safe Declarative Page Transforms
+# ---------------------------------------------------------------------------
+
+_MAX_SNIPPET_LEN = 180
+
+
+def _make_snippet(text: str, terms: Sequence[str]) -> str:
+    clean = " ".join(str(text or "").split())
+    if not clean:
+        return ""
+    if len(clean) <= _MAX_SNIPPET_LEN:
+        return clean
+    low = clean.lower()
+    hit = -1
+    for term in terms:
+        pos = low.find(term)
+        if pos >= 0:
+            hit = pos
+            break
+    if hit <= 0:
+        return clean[: _MAX_SNIPPET_LEN - 3].rstrip() + "..."
+    start = max(0, hit - 45)
+    end = min(len(clean), start + _MAX_SNIPPET_LEN - 6)
+    prefix = "..." if start > 0 else ""
+    suffix = "..." if end < len(clean) else ""
+    return f"{prefix}{clean[start:end].strip()}{suffix}"
+
+
+class UnifiedKnowledgeIndex:
+    """Federated ranked search across bookmarks, reading list, notes, and history (#297)."""
+
+    _KIND_BASE_BOOST: Dict[str, float] = {
+        "bookmark": 3.0,
+        "reading_list": 2.0,
+        "note": 2.5,
+        "history": 1.0,
+    }
+
+    def search(
+        self,
+        query: str,
+        bookmarks: Optional[Sequence[Mapping[str, Any]]] = None,
+        reading_list: Optional[Sequence[Mapping[str, Any]]] = None,
+        notes: Optional[Any] = None,
+        history: Optional[Sequence[Mapping[str, Any]]] = None,
+        limit: int = 20,
+    ) -> List[Dict[str, Any]]:
+        cap = max(0, int(limit))
+        if cap == 0:
+            return []
+        q_raw = str(query or "").strip().lower()
+        terms = [t for t in q_raw.split() if t]
+
+        candidates: List[Dict[str, Any]] = []
+        for item in bookmarks or ():
+            if isinstance(item, Mapping):
+                tags = item.get("tags")
+                tags_txt = " ".join(str(t) for t in tags) if isinstance(tags, (list, tuple)) else str(tags or "")
+                folder = str(item.get("folder") or "")
+                candidates.append({
+                    "kind": "bookmark",
+                    "title": str(item.get("title") or item.get("url") or ""),
+                    "url": str(item.get("url") or ""),
+                    "body": " ".join(part for part in (folder, tags_txt, str(item.get("description") or "")) if part),
+                    "frecency_bonus": 0.0,
+                })
+
+        for item in reading_list or ():
+            if isinstance(item, Mapping):
+                body = " ".join(
+                    str(item.get(k) or "")
+                    for k in ("excerpt", "summary", "content", "description", "status")
+                    if item.get(k)
+                )
+                candidates.append({
+                    "kind": "reading_list",
+                    "title": str(item.get("title") or item.get("url") or ""),
+                    "url": str(item.get("url") or ""),
+                    "body": body,
+                    "frecency_bonus": 0.0,
+                })
+
+        if isinstance(notes, Mapping):
+            for key, val in notes.items():
+                if isinstance(val, Mapping):
+                    text = str(val.get("text") or val.get("body") or val.get("note") or val.get("content") or "")
+                    title = str(val.get("title") or key)
+                    url = str(val.get("url") or (key if "://" in str(key) else f"https://{key}"))
+                else:
+                    text = str(val or "")
+                    title = str(key)
+                    url = str(key) if "://" in str(key) else f"https://{key}"
+                candidates.append({
+                    "kind": "note",
+                    "title": title,
+                    "url": url,
+                    "body": text,
+                    "frecency_bonus": 0.0,
+                })
+        elif notes is not None:
+            for item in notes:
+                if isinstance(item, Mapping):
+                    domain_or_url = str(item.get("url") or item.get("domain") or "")
+                    body = str(item.get("text") or item.get("body") or item.get("note") or item.get("content") or "")
+                    candidates.append({
+                        "kind": "note",
+                        "title": str(item.get("title") or domain_or_url or "Note"),
+                        "url": domain_or_url,
+                        "body": body,
+                        "frecency_bonus": 0.0,
+                    })
+
+        for item in history or ():
+            if isinstance(item, Mapping):
+                try:
+                    visits = int(item.get("visits", 1))
+                except (TypeError, ValueError):
+                    visits = 1
+                try:
+                    age_h = float(item.get("age_hours", 24.0))
+                except (TypeError, ValueError):
+                    age_h = 24.0
+                frec = score_frecency(
+                    visits=visits,
+                    age_hours=age_h,
+                    typed=bool(item.get("typed", False)),
+                    bookmarked=bool(item.get("bookmarked", False)),
+                )
+                candidates.append({
+                    "kind": "history",
+                    "title": str(item.get("title") or item.get("url") or ""),
+                    "url": str(item.get("url") or ""),
+                    "body": str(item.get("snippet") or item.get("description") or ""),
+                    "frecency_bonus": min(12.0, frec * 0.12),
+                })
+
+        best_by_key: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+        for cand in candidates:
+            kind = cand["kind"]
+            title = cand["title"]
+            url = cand["url"]
+            body = cand["body"]
+            t_low = title.lower()
+            u_low = url.lower()
+            b_low = body.lower()
+
+            if not q_raw:
+                score = self._KIND_BASE_BOOST.get(kind, 1.0) + float(cand["frecency_bonus"])
+            else:
+                score = 0.0
+                matched_terms = 0
+                if q_raw in t_low:
+                    score += 40.0
+                    if t_low.startswith(q_raw):
+                        score += 12.0
+                if q_raw in u_low:
+                    score += 25.0
+                if q_raw in b_low:
+                    score += 20.0
+                for term in terms:
+                    hit = False
+                    if term in t_low:
+                        score += 14.0 if t_low.startswith(term) else 10.0
+                        hit = True
+                    if term in u_low:
+                        score += 7.0
+                        hit = True
+                    if term in b_low:
+                        score += 5.0
+                        hit = True
+                    if hit:
+                        matched_terms += 1
+                if matched_terms == 0:
+                    continue
+                if matched_terms == len(terms):
+                    score += 15.0
+                score += self._KIND_BASE_BOOST.get(kind, 1.0) + float(cand["frecency_bonus"])
+
+            snippet_src = body if body else url
+            record = {
+                "kind": kind,
+                "title": title,
+                "url": url,
+                "snippet": _make_snippet(snippet_src, terms),
+                "score": round(score, 4),
+            }
+            dedupe_key = (kind, url.lower(), title.lower())
+            prev = best_by_key.get(dedupe_key)
+            if prev is None or record["score"] > prev["score"]:
+                best_by_key[dedupe_key] = record
+
+        ranked = sorted(
+            best_by_key.values(),
+            key=lambda r: (-float(r["score"]), str(r["kind"]), str(r["title"]).lower()),
+        )
+        return ranked[:cap]
+
+
+SAFE_PAGE_TRANSFORMS: Dict[str, Dict[str, str]] = {
+    "readable_width": {
+        "name": "readable_width",
+        "label": "Readable Width",
+        "description": "Centers main reading content to a comfortable 72ch measure.",
+        "css": (
+            "main, article, [role='main'], .content, .post, .article { "
+            "max-width: 72ch !important; margin-left: auto !important; margin-right: auto !important; "
+            "padding-left: 1.5rem !important; padding-right: 1.5rem !important; line-height: 1.65 !important; }\n"
+            "p, li, blockquote { max-width: 72ch !important; line-height: 1.65 !important; }"
+        ),
+    },
+    "strip_sticky": {
+        "name": "strip_sticky",
+        "label": "Strip Sticky Chrome",
+        "description": "Converts fixed/sticky bars to static flow and hides common floating overlays.",
+        "css": (
+            "header, nav, footer, [style*='position: fixed'], [style*='position:fixed'], "
+            "[style*='position: sticky'], [style*='position:sticky'], .sticky, .fixed-top, .fixed-bottom, "
+            "[data-sticky], .floating-bar { position: static !important; top: auto !important; bottom: auto !important; }\n"
+            ".cookie-banner, .newsletter-popup, .paywall-overlay { display: none !important; }"
+        ),
+    },
+    "high_contrast_prose": {
+        "name": "high_contrast_prose",
+        "label": "High Contrast Prose",
+        "description": "Applies high-contrast Obsidian & Warm Brass colors to prose and links.",
+        "css": (
+            "html, body, main, article { background: #0a0b0e !important; color: #f5f2ea !important; }\n"
+            "p, li, dd, dt, td, th, h1, h2, h3, h4, h5, h6, blockquote { color: #f5f2ea !important; }\n"
+            "a { color: #f0c46c !important; text-decoration: underline !important; }\n"
+            "a:focus, button:focus { outline: 2px solid #f0c46c !important; outline-offset: 2px !important; }"
+        ),
+    },
+    "print_clean": {
+        "name": "print_clean",
+        "label": "Print Clean",
+        "description": "Applies decluttered print-friendly styling hiding ads, nav, and sidebars.",
+        "css": (
+            "nav, aside, .navbar, .nav, .sidebar, .ad, .ads, .ad-banner, .advertisement, "
+            ".cookie-banner, .newsletter-popup, .social-share { display: none !important; }\n"
+            + build_clean_print_css()
+        ),
+    },
+    "outline_headings": {
+        "name": "outline_headings",
+        "label": "Outline Headings",
+        "description": "Highlights document heading hierarchy with left brass accent rules.",
+        "css": (
+            "h1, h2, h3, h4, h5, h6 { border-left: 4px solid #e0b05c !important; "
+            "padding: 4px 10px !important; margin-top: 1.2em !important; "
+            "background: rgba(224, 176, 92, 0.12) !important; }\n"
+            "h1 { border-left-width: 6px !important; }\n"
+            "h3, h4, h5, h6 { border-left-color: #9c7a3e !important; }"
+        ),
+    },
+    "hide_images": {
+        "name": "hide_images",
+        "label": "Hide Images",
+        "description": "Hides images and video frames for calm, low-distraction reading.",
+        "css": (
+            "img, picture, video, canvas.hero-media { display: none !important; }\n"
+            "figure > figcaption { display: block !important; font-style: italic !important; opacity: 0.85 !important; }"
+        ),
+    },
+}
+
+
+def get_safe_page_transform_js(name: str) -> str:
+    """Return static declarative CSS injection JS for a built-in safe page transform (#298)."""
+    key = str(name or "").strip().lower()
+    spec = SAFE_PAGE_TRANSFORMS.get(key)
+    if spec is None:
+        raise ValueError(
+            f"Unknown safe page transform: {name!r} "
+            f"(available: {', '.join(sorted(SAFE_PAGE_TRANSFORMS.keys()))})"
+        )
+    style_id_json = json.dumps(f"xeno-transform-{key}")
+    css_json = json.dumps(spec["css"])
+    return (
+        "(() => {\n"
+        "  try {\n"
+        f"    const id = {style_id_json};\n"
+        f"    const css = {css_json};\n"
+        "    if (!document || typeof document.createElement !== 'function') return false;\n"
+        "    let el = document.getElementById(id);\n"
+        "    if (!el) {\n"
+        "      el = document.createElement('style');\n"
+        "      el.id = id;\n"
+        "      el.setAttribute('data-xeno-transform', id);\n"
+        "      const parent = document.head || document.documentElement;\n"
+        "      if (!parent || typeof parent.appendChild !== 'function') return false;\n"
+        "      parent.appendChild(el);\n"
+        "    }\n"
+        "    el.textContent = css;\n"
+        "    return true;\n"
+        "  } catch (_err) { return false; }\n"
+        "})()"
+    )
