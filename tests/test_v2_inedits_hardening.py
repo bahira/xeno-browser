@@ -28,7 +28,7 @@ import xeno_pdf_shield
 from xeno_password_vault import PasswordVault, build_autofill_login_js, _hmac_ctr_encrypt
 from xeno_userscripts import UserScriptStore, match_url_pattern
 from xvm_arena import XVMPageArena
-from xvm_mmap_vault import HEADER_STRUCT, XVMMmapVault
+from xvm_mmap_vault import XVMMmapVault
 
 
 def _load_c_lib(stem: str) -> ctypes.CDLL | None:
@@ -364,14 +364,18 @@ def test_im046_paint_inf_porter_duff_and_layout_script():
     assert paint.xl_paint_boxes(fbuf, 16, 16, xs, ys, ws, hs, cs, 1) == 0
 
     # Alpha 128 onto transparent (0,0,0,0) yields dst_a == 128
-    xs[0] = 0.0; ws[0] = 4.0; hs[0] = 4.0; cs[0] = 0x80FF0000
+    xs[0] = 0.0
+    ws[0] = 4.0
+    hs[0] = 4.0
+    cs[0] = 0x80FF0000
     assert paint.xl_paint_boxes(fbuf, 16, 16, xs, ys, ws, hs, cs, 1) == 1
     assert tuple(fb[:4]) == (128, 0, 0, 128)
 
     # Symmetric rounding: x=0.6, w=0.4 -> x0=1, x1=1 (empty)
     fb2 = bytearray(16 * 16 * 4)
     fbuf2 = (ctypes.c_char * len(fb2)).from_buffer(fb2)
-    xs[0] = 0.6; ws[0] = 0.4
+    xs[0] = 0.6
+    ws[0] = 0.4
     assert paint.xl_paint_boxes(fbuf2, 16, 16, xs, ys, ws, hs, cs, 1) == 0
 
     # <script> containing "</div>" must NOT close outer <div>
