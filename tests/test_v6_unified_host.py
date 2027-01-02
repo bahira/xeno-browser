@@ -137,6 +137,7 @@ def test_v62_workspaces_isolation_bookmarks_and_host_prefs(tmp_path):
         "window_bounds": {},
         "strip_tracking_params": True,
         "force_dark_origins": [],
+        "mute_background_tabs": False,
     }
 
 

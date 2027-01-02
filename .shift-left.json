@@ -95,7 +95,9 @@
     }
   ],
   "python_modules": [
-    "xeno_power_features.py"
+    "xeno_power_features.py",
+    "xeno_security_audit.py",
+    "xeno_smart_ux.py"
   ],
   "v8_tests": [
     "tests/test_adblock_v2.py",
@@ -104,5 +106,14 @@
     "tests/test_power_features.py",
     "tests/test_xl_p3_render.py",
     "tests/test_v8_integration.py"
+  ],
+  "v81_tests": [
+    "tests/test_security_audit_v81.py",
+    "tests/test_smart_ux_v81.py",
+    "tests/test_mcp_v2_resources.py",
+    "tests/test_chaos_faults_v81.py",
+    "tests/test_xl_v81_engine.py",
+    "tests/test_v81_integration.py",
+    "tests/test_parity_contract.py"
   ]
 }

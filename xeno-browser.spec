@@ -78,6 +78,8 @@ _hiddenimports = [
     "xeno_v5_utils",
     "xeno_adblock",
     "xeno_power_features",
+    "xeno_security_audit",
+    "xeno_smart_ux",
     "xeno_modules",
     "session_recorder",
     "prefs_store",

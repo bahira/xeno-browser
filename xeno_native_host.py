@@ -56,7 +56,7 @@ except Exception:
 try:
     from xeno_updater import CURRENT_VERSION as XENO_CURRENT_VERSION
 except Exception:
-    XENO_CURRENT_VERSION = "v8.0.0"
+    XENO_CURRENT_VERSION = "v8.1.0"
 
 try:
     from xeno_power_features import (
@@ -100,6 +100,38 @@ try:
     from xeno_network_profile import strip_tracking_params as _np_strip_tracking_params
 except Exception:
     _np_strip_tracking_params = None  # type: ignore[assignment]
+
+try:
+    from xeno_security_audit import (
+        check_navigation_firewall as _sa_check_navigation_firewall,
+        detect_homograph_spoof as _sa_detect_homograph_spoof,
+        grade_security_headers as _sa_grade_security_headers,
+        inspect_download_filename as _sa_inspect_download_filename,
+        redact_secrets as _sa_redact_secrets,
+    )
+except Exception:
+    _sa_check_navigation_firewall = None  # type: ignore[assignment]
+    _sa_detect_homograph_spoof = None  # type: ignore[assignment]
+    _sa_grade_security_headers = None  # type: ignore[assignment]
+    _sa_inspect_download_filename = None  # type: ignore[assignment]
+    _sa_redact_secrets = None  # type: ignore[assignment]
+
+try:
+    from xeno_smart_ux import (
+        build_clean_print_css as _ux_build_clean_print_css,
+        build_diagnostics_html as _ux_build_diagnostics_html,
+        eval_omnibox_instant as _ux_eval_omnibox_instant,
+        rank_omnibox_frecency as _ux_rank_omnibox_frecency,
+        should_exempt_from_sleep as _ux_should_exempt_from_sleep,
+        unwrap_redirect_url as _ux_unwrap_redirect_url,
+    )
+except Exception:
+    _ux_build_clean_print_css = None  # type: ignore[assignment]
+    _ux_build_diagnostics_html = None  # type: ignore[assignment]
+    _ux_eval_omnibox_instant = None  # type: ignore[assignment]
+    _ux_rank_omnibox_frecency = None  # type: ignore[assignment]
+    _ux_should_exempt_from_sleep = None  # type: ignore[assignment]
+    _ux_unwrap_redirect_url = None  # type: ignore[assignment]
 
 
 AUTO_SLEEP_CHOICES: Tuple[int, ...] = (5, 10, 15, 30, 0)  # 0 = Off
@@ -333,27 +365,45 @@ CLEAR_FIND_IN_PAGE_JS = (
 )
 
 
-def build_find_in_page_js(query: str, direction: int = 0) -> str:
+def build_find_in_page_js(
+    query: str,
+    direction: int = 0,
+    case_sensitive: bool = False,
+    use_regex: bool = False,
+) -> str:
     """Build safe JS for XENO dark in-page Find using CSS Custom Highlights API.
 
     Encodes ``query`` with ``json.dumps`` (escaping ``<``) and never interpolates raw text.
+    Supports optional ``case_sensitive`` (``Aa``) and safe ``try/catch`` ``use_regex`` (``.*``).
     Returns JSON ``{total, current}`` where ``current`` is 1-based (0 when no matches).
     """
     q_json = json.dumps(str(query or "")).replace("<", "\\u003c")
     dir_int = -1 if direction < 0 else (1 if direction > 0 else 0)
+    cs_js = "true" if case_sensitive else "false"
+    rx_js = "true" if use_regex else "false"
     return (
         "(() => {"
         f" const q = {q_json};"
         f" const dir = {dir_int};"
+        f" const cs = {cs_js};"
+        f" const rx = {rx_js};"
         " if (!q || !document.body) {"
         "  try { if (window.CSS && CSS.highlights) { CSS.highlights.delete('xeno-find'); CSS.highlights.delete('xeno-find-cur'); } } catch (_) {}"
-        "  window.__xenoFindState = {q: '', idx: 0};"
+        "  window.__xenoFindState = {q: '', cs: false, rx: false, idx: 0};"
         "  return JSON.stringify({total: 0, current: 0});"
         " }"
-        " const qLow = q.toLowerCase();"
-        " const qLen = qLow.length;"
+        " let re = null;"
+        " if (rx) {"
+        "  try { re = new RegExp(q, cs ? 'g' : 'gi'); }"
+        "  catch (_) {"
+        "   try { if (window.CSS && CSS.highlights) { CSS.highlights.delete('xeno-find'); CSS.highlights.delete('xeno-find-cur'); } } catch (_e) {}"
+        "   return JSON.stringify({total: 0, current: 0, invalid_regex: true});"
+        "  }"
+        " }"
+        " const qNeedle = cs ? q : q.toLowerCase();"
+        " const qLen = qNeedle.length;"
         " if (!window.CSS || !CSS.highlights || typeof Highlight === 'undefined') {"
-        "  const ok = !!(window.find && window.find(q, false, dir < 0, true));"
+        "  const ok = !rx && !!(window.find && window.find(q, cs, dir < 0, true));"
         "  return JSON.stringify({total: ok ? 1 : 0, current: ok ? 1 : 0});"
         " }"
         " if (!document.getElementById('__xeno_find_style')) {"
@@ -374,30 +424,45 @@ def build_find_in_page_js(query: str, direction: int = 0) -> str:
         " let node;"
         " while ((node = walker.nextNode()) && ranges.length < 2000) {"
         "  const val = node.nodeValue || '';"
-        "  const low = val.toLowerCase();"
-        "  let pos = 0;"
-        "  while (ranges.length < 2000) {"
-        "   const hit = low.indexOf(qLow, pos);"
-        "   if (hit < 0) break;"
-        "   try {"
-        "    const r = new Range();"
-        "    r.setStart(node, hit);"
-        "    r.setEnd(node, Math.min(val.length, hit + qLen));"
-        "    ranges.push(r);"
-        "   } catch (_) {}"
-        "   pos = hit + Math.max(1, qLen);"
+        "  if (re) {"
+        "   re.lastIndex = 0;"
+        "   let m;"
+        "   while (ranges.length < 2000 && (m = re.exec(val)) !== null) {"
+        "    if (!m[0].length) { if (re.lastIndex >= val.length) break; re.lastIndex++; continue; }"
+        "    try {"
+        "     const r = new Range();"
+        "     r.setStart(node, m.index);"
+        "     r.setEnd(node, Math.min(val.length, m.index + m[0].length));"
+        "     ranges.push(r);"
+        "    } catch (_) {}"
+        "   }"
+        "  } else {"
+        "   const hay = cs ? val : val.toLowerCase();"
+        "   let pos = 0;"
+        "   while (ranges.length < 2000) {"
+        "    const hit = hay.indexOf(qNeedle, pos);"
+        "    if (hit < 0) break;"
+        "    try {"
+        "     const r = new Range();"
+        "     r.setStart(node, hit);"
+        "     r.setEnd(node, Math.min(val.length, hit + qLen));"
+        "     ranges.push(r);"
+        "    } catch (_) {}"
+        "    pos = hit + Math.max(1, qLen);"
+        "   }"
         "  }"
         " }"
         " CSS.highlights.delete('xeno-find');"
         " CSS.highlights.delete('xeno-find-cur');"
         " if (!ranges.length) {"
-        "  window.__xenoFindState = {q, idx: 0};"
+        "  window.__xenoFindState = {q, cs, rx, idx: 0};"
         "  return JSON.stringify({total: 0, current: 0});"
         " }"
-        " const prev = window.__xenoFindState || {q: '', idx: 0};"
-        " let idx = (prev.q === q) ? (prev.idx + dir) : 0;"
+        " const prev = window.__xenoFindState || {q: '', cs: false, rx: false, idx: 0};"
+        " const same = (prev.q === q && prev.cs === cs && prev.rx === rx);"
+        " let idx = same ? (prev.idx + dir) : 0;"
         " idx = ((idx % ranges.length) + ranges.length) % ranges.length;"
-        " window.__xenoFindState = {q, idx};"
+        " window.__xenoFindState = {q, cs, rx, idx};"
         " const active = ranges[idx];"
         " CSS.highlights.set('xeno-find', new Highlight(...ranges));"
         " CSS.highlights.set('xeno-find-cur', new Highlight(active));"
@@ -408,6 +473,167 @@ def build_find_in_page_js(query: str, direction: int = 0) -> str:
         " return JSON.stringify({total: ranges.length, current: idx + 1});"
         "})()"
     )
+
+
+def eval_instant_answer(query: str) -> Optional[Dict[str, str]]:
+    """Evaluate omnibox math/base/percent/unit instant answer via xeno_smart_ux (no eval)."""
+    if _ux_eval_omnibox_instant is None:
+        return None
+    try:
+        return _ux_eval_omnibox_instant(str(query or ""))
+    except Exception:
+        return None
+
+
+def check_host_navigation_firewall(url: str) -> Tuple[bool, str]:
+    """Validate a navigation URL against dangerous schemes and embedded userinfo phishing."""
+    if _sa_check_navigation_firewall is None:
+        raw = str(url or "").strip().lower()
+        if raw.startswith(("javascript:", "vbscript:", "file:")):
+            return False, "blocked_scheme"
+        return True, "ok"
+    try:
+        ok, reason = _sa_check_navigation_firewall(str(url or ""))
+        return bool(ok), str(reason)
+    except Exception:
+        return False, "firewall_error"
+
+
+def build_site_security_audit(
+    url: str,
+    headers: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """Combine IDN homograph check and HTTP security header grade for Site Info popover."""
+    raw_url = str(url or "")
+    homograph: Dict[str, Any] = {
+        "suspicious": False,
+        "punycode": False,
+        "mixed_scripts": False,
+        "display_host": "",
+        "scripts": [],
+        "warning": "",
+    }
+    if _sa_detect_homograph_spoof is not None and raw_url:
+        try:
+            homograph = dict(_sa_detect_homograph_spoof(raw_url))
+        except Exception:
+            pass
+    header_grade: Dict[str, Any] = {
+        "grade": "N/A",
+        "score": 0,
+        "findings": [],
+        "present": [],
+        "missing": [],
+    }
+    if _sa_grade_security_headers is not None and headers is not None:
+        try:
+            header_grade = dict(_sa_grade_security_headers(headers, url=raw_url))
+        except Exception:
+            pass
+    return {"homograph": homograph, "headers": header_grade}
+
+
+def build_print_inject_js() -> str:
+    """Return JS that injects clean @media print CSS into the active document before printing."""
+    css = ""
+    if _ux_build_clean_print_css is not None:
+        try:
+            css = _ux_build_clean_print_css()
+        except Exception:
+            css = ""
+    if not css:
+        return "(() => false)()"
+    css_json = json.dumps(css).replace("<", "\\u003c")
+    return (
+        "(() => {"
+        " try {"
+        "  let st = document.getElementById('__xeno_clean_print_css');"
+        "  if (!st) {"
+        "   st = document.createElement('style');"
+        "   st.id = '__xeno_clean_print_css';"
+        "   (document.head || document.documentElement).appendChild(st);"
+        "  }"
+        f"  st.textContent = {css_json};"
+        "  return true;"
+        " } catch (_) { return false; }"
+        "})()"
+    )
+
+
+def sanitize_diagnostics_text(text: str) -> Tuple[str, int]:
+    """Redact API keys, tokens, PEM keys, and password parameters from exported diagnostics."""
+    if _sa_redact_secrets is None:
+        return str(text or ""), 0
+    try:
+        return _sa_redact_secrets(str(text or ""))
+    except Exception:
+        return str(text or ""), 0
+
+
+def _redact_diagnostics_value(val: Any) -> Any:
+    if isinstance(val, str):
+        redacted, _n = sanitize_diagnostics_text(val)
+        return redacted
+    if isinstance(val, Mapping):
+        return {str(k): _redact_diagnostics_value(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_redact_diagnostics_value(v) for v in val]
+    if isinstance(val, tuple):
+        return [_redact_diagnostics_value(v) for v in val]
+    return val
+
+
+def render_diagnostics_page(info: Optional[Mapping[str, Any]] = None) -> str:
+    """Render CSP-locked Obsidian & Warm Brass HTML for ``xeno://diagnostics`` with redacted secrets."""
+    payload: Dict[str, Any] = (
+        dict(_redact_diagnostics_value(dict(info)))
+        if info is not None
+        else {
+            "version": XENO_CURRENT_VERSION,
+            "platform": sys.platform,
+            "python": sys.version.split()[0],
+        }
+    )
+    if _ux_build_diagnostics_html is not None:
+        try:
+            return _ux_build_diagnostics_html(payload)
+        except Exception:
+            pass
+    import html as _html
+
+    rows = "".join(
+        f"<tr><th>{_html.escape(str(k), quote=True)}</th><td><code>{_html.escape(str(v), quote=True)}</code></td></tr>"
+        for k, v in payload.items()
+    )
+    return (
+        "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+        "<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">"
+        "<title>XENO Diagnostics</title></head>"
+        "<body style='background:#06070a;color:#ece6da;font-family:system-ui'>"
+        f"<h1>xeno://diagnostics</h1><table>{rows}</table></body></html>"
+    )
+
+
+def inspect_host_download(path: str, mime_type: str = "") -> Dict[str, Any]:
+    """Inspect a download filename for RTL override, double extensions, and MIME mismatch."""
+    raw = str(path or "")
+    if _sa_inspect_download_filename is not None:
+        try:
+            return dict(_sa_inspect_download_filename(raw, mime_type=mime_type))
+        except Exception:
+            pass
+    ext = os.path.splitext(raw.strip())[1].lower() if raw.strip() else ""
+    dangerous = ext in DANGEROUS_DOWNLOAD_EXTS
+    return {
+        "safe": not dangerous,
+        "risk": "high" if dangerous else "low",
+        "filename": os.path.basename(raw),
+        "reasons": [f"Dangerous executable/script extension: {ext}."] if dangerous else [],
+        "double_extension": False,
+        "rtl_override": "\u202e" in raw,
+        "dangerous_extension": dangerous,
+        "mime_mismatch": False,
+    }
 
 
 def normalize_nav_url_with_meta(
@@ -423,6 +649,8 @@ def normalize_nav_url_with_meta(
         return "https://www.google.com/", []
     if s.lower().startswith("xeno://newtab"):
         return "xeno://newtab", []
+    if s.lower().startswith("xeno://diagnostics"):
+        return "xeno://diagnostics", []
     engine = bangs_engine if bangs_engine is not None else _DEFAULT_BANGS_ENGINE
     if engine is not None and "!" in s and not s.startswith(("http://", "https://")):
         try:
@@ -439,6 +667,13 @@ def normalize_nav_url_with_meta(
     else:
         tpl = search_template if "{q}" in (search_template or "") else "https://www.google.com/search?q={q}"
         url = tpl.replace("{q}", urllib.parse.quote_plus(s))
+    if _ux_unwrap_redirect_url is not None and url.lower().startswith(("http://", "https://")):
+        try:
+            unwrapped, did_unwrap = _ux_unwrap_redirect_url(url)
+            if did_unwrap and str(unwrapped).lower().startswith(("http://", "https://")):
+                url = str(unwrapped)
+        except Exception:
+            pass
     removed: List[str] = []
     if strip_trackers and _np_strip_tracking_params is not None:
         try:
@@ -749,13 +984,19 @@ def clamp_window_bounds(
     }
 
 
-def filter_history_suggestions(rows: List[Dict[str, Any]], limit: int = 8) -> List[Tuple[str, str]]:
-    """Deduplicate history rows by URL and format up to ``limit`` (label, url) suggestions."""
+def filter_history_suggestions(
+    rows: List[Dict[str, Any]],
+    limit: int = 8,
+    query: str = "",
+) -> List[Tuple[str, str]]:
+    """Deduplicate history rows by URL, rank by frecency, and format up to ``limit`` (label, url) suggestions."""
     out: List[Tuple[str, str]] = []
     seen = set()
     cap = max(0, int(limit))
     if cap == 0:
         return out
+    deduped: List[Dict[str, Any]] = []
+    now_ts = time.time()
     for row in rows:
         if not isinstance(row, dict):
             continue
@@ -763,10 +1004,41 @@ def filter_history_suggestions(rows: List[Dict[str, Any]], limit: int = 8) -> Li
         if not u or u in seen:
             continue
         seen.add(u)
-        label = str(row.get("title") or "").strip()[:48] or u
+        title = str(row.get("title") or "").strip()
+        raw_visits = row.get("visits", row.get("visit_count", 1))
+        try:
+            visits = max(1, int(raw_visits or 1))
+        except (TypeError, ValueError):
+            visits = 1
+        age_hours = 0.0
+        if "age_hours" in row:
+            try:
+                age_hours = max(0.0, float(row.get("age_hours") or 0.0))
+            except (TypeError, ValueError):
+                age_hours = 0.0
+        else:
+            ts_val = row.get("last_visit", row.get("visited_at", row.get("ts")))
+            if isinstance(ts_val, (int, float)) and ts_val > 0:
+                age_hours = max(0.0, (now_ts - float(ts_val)) / 3600.0)
+        deduped.append({
+            "url": u,
+            "title": title,
+            "visits": visits,
+            "age_hours": age_hours,
+            "typed": bool(row.get("typed", False)),
+            "bookmarked": bool(row.get("bookmarked", False)),
+        })
+    if _ux_rank_omnibox_frecency is not None and deduped:
+        try:
+            ranked = _ux_rank_omnibox_frecency(deduped, query=query, limit=cap)
+        except Exception:
+            ranked = deduped[:cap]
+    else:
+        ranked = deduped[:cap]
+    for item in ranked[:cap]:
+        u = str(item.get("url") or "")
+        label = str(item.get("title") or "").strip()[:48] or u
         out.append((label, u))
-        if len(out) >= cap:
-            break
     return out
 
 
@@ -843,11 +1115,14 @@ def sanitize_hover_url(raw: Any) -> str:
     return cleaned[:240]
 
 
-def is_dangerous_download_ext(path: str) -> bool:
-    """Return True for executable/script extensions requiring confirmation before open."""
+def is_dangerous_download_ext(path: str, mime_type: str = "") -> bool:
+    """Return True for executable/script extensions, RTL override, double ext, or MIME mismatch."""
     if not isinstance(path, str) or not path.strip():
         return False
-    return os.path.splitext(path.strip())[1].lower() in DANGEROUS_DOWNLOAD_EXTS
+    if os.path.splitext(path.strip())[1].lower() in DANGEROUS_DOWNLOAD_EXTS:
+        return True
+    info = inspect_host_download(path, mime_type=mime_type)
+    return not bool(info.get("safe", True))
 
 
 def _build_ingest_dom_payload(url: str, title: str, html: str, max_bytes: int = MAX_INGEST_DOM_BYTES) -> bytes:
@@ -1116,6 +1391,8 @@ def match_shortcut(ctrl: bool, shift: bool, alt: bool, key_name: str) -> Optiona
             return "private_tab"
         if k == "T":
             return "reopen_tab"
+        if k == "H":
+            return "closed_tabs_picker"
         if k == "Tab":
             return "prev_tab"
         if k == "Delete":
@@ -1212,6 +1489,7 @@ def load_host_prefs(base_profile_dir: str) -> Dict[str, Any]:
         "window_bounds": {},
         "strip_tracking_params": True,
         "force_dark_origins": [],
+        "mute_background_tabs": False,
     }
     if not os.path.isfile(path):
         return dict(defaults)
@@ -1229,6 +1507,8 @@ def load_host_prefs(base_profile_dir: str) -> Dict[str, Any]:
             out["top_tabs_visible"] = data["top_tabs_visible"]
         if isinstance(data.get("strip_tracking_params"), bool):
             out["strip_tracking_params"] = data["strip_tracking_params"]
+        if isinstance(data.get("mute_background_tabs"), bool):
+            out["mute_background_tabs"] = data["mute_background_tabs"]
         if isinstance(data.get("force_dark_origins"), list):
             out["force_dark_origins"] = [
                 str(o).strip() for o in data["force_dark_origins"] if isinstance(o, str) and str(o).strip()
@@ -1305,6 +1585,7 @@ def find_idle_tabs_to_sleep(
     now_ts: float,
     idle_minutes: int,
     protected_urls_prefix: str = "",
+    sleep_whitelist: Optional[Sequence[str]] = None,
 ) -> List[int]:
     """Return tab indices eligible for automatic XVM mmap hibernation."""
     if idle_minutes <= 0:
@@ -1319,6 +1600,12 @@ def find_idle_tabs_to_sleep(
         url = str(t.get("url") or "")
         if protected_urls_prefix and url.startswith(protected_urls_prefix):
             continue
+        if _ux_should_exempt_from_sleep is not None and url:
+            try:
+                if _ux_should_exempt_from_sleep(url, custom_whitelist=sleep_whitelist):
+                    continue
+            except Exception:
+                pass
         last_ts = float(t.get("last_active_ts", now_ts))
         if (now_ts - last_ts) >= threshold_sec:
             due.append(idx)
@@ -1459,6 +1746,8 @@ PALETTE_COMMANDS: List[Dict[str, str]] = [
     {"kind": "cmd", "id": "session_snapshots", "label": "💾 Named Session Snapshots", "keywords": "session snapshots save restore workspace"},
     {"kind": "cmd", "id": "media_hub", "label": "🎵 Media Controls Hub (Audio Tabs)", "keywords": "media audio mute playing sound hub"},
     {"kind": "cmd", "id": "qr_share", "label": "▣ Share Page via QR Code", "keywords": "qr code share mobile scan link"},
+    {"kind": "cmd", "id": "closed_tabs_picker", "label": "↺ Recently Closed Tabs Picker (Ctrl+Shift+H)", "keywords": "closed tabs restore reopen history picker"},
+    {"kind": "cmd", "id": "open_diagnostics", "label": "🩺 Open System Diagnostics (xeno://diagnostics)", "keywords": "diagnostics health system info status"},
 ]
 
 
@@ -1467,9 +1756,20 @@ def build_command_palette_results(
     workspace_tabs: Dict[str, List[Dict[str, Any]]],
     history_hits: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
-    """Merge matching tabs across all workspaces, XPv4 semantic history, and quick commands."""
+    """Merge instant calc answers, open tabs across workspaces, XPv4 semantic history, and quick commands."""
     q = (query or "").strip().lower()
     out: List[Dict[str, Any]] = []
+
+    # 0. Instant math / base / percent / unit calculator (#203)
+    if q:
+        instant = eval_instant_answer(query)
+        if instant is not None:
+            out.append({
+                "kind": "calc",
+                "result": instant["result"],
+                "expression": instant["expression"],
+                "label": f"= {instant['result']}   [{instant['kind']} · {instant['expression']}]",
+            })
 
     # 1. Matching open/sleeping tabs across all workspaces
     for ws_id, tlist in workspace_tabs.items():
@@ -2286,7 +2586,7 @@ def _run_unified_win32_host_sta(
     find_bar.Visible = False
 
     find_box = TextBox()
-    find_box.Width = px(260)
+    find_box.Width = px(220)
     find_box.Height = px(24)
     find_box.Location = Point(px(8), px(6))
     find_box.BackColor = c_bg
@@ -2294,22 +2594,30 @@ def _run_unified_win32_host_sta(
     find_box.BorderStyle = BorderStyle.FixedSingle
     find_box.Font = f_mono
 
+    find_case_sensitive = [False]
+    find_use_regex = [False]
+
+    btn_find_cs = make_btn("Aa", 34, fg=c_muted, height=26, font=f_small)
+    btn_find_cs.Location = Point(px(234), px(5))
+    btn_find_rx = make_btn(".*", 34, fg=c_muted, height=26, font=f_small)
+    btn_find_rx.Location = Point(px(272), px(5))
+
     find_count_lbl = Label()
     find_count_lbl.Text = "0 / 0"
-    find_count_lbl.Location = Point(px(276), px(7))
-    find_count_lbl.Size = Size(px(76), px(22))
+    find_count_lbl.Location = Point(px(312), px(7))
+    find_count_lbl.Size = Size(px(86), px(22))
     find_count_lbl.ForeColor = c_muted
     find_count_lbl.Font = f_small
     find_count_lbl.TextAlign = ContentAlignment.MiddleCenter
 
     btn_find_prev = make_btn("▲", 32, fg=c_text, height=26, font=f_small)
-    btn_find_prev.Location = Point(px(358), px(5))
+    btn_find_prev.Location = Point(px(402), px(5))
     btn_find_next = make_btn("▼", 32, fg=c_text, height=26, font=f_small)
-    btn_find_next.Location = Point(px(394), px(5))
+    btn_find_next.Location = Point(px(438), px(5))
     btn_find_close = make_btn("×", 28, fg=c_muted, height=26, font=f_small)
-    btn_find_close.Location = Point(px(430), px(5))
+    btn_find_close.Location = Point(px(474), px(5))
 
-    for _fc in (find_box, find_count_lbl, btn_find_prev, btn_find_next, btn_find_close):
+    for _fc in (find_box, btn_find_cs, btn_find_rx, find_count_lbl, btn_find_prev, btn_find_next, btn_find_close):
         find_bar.Controls.Add(_fc)
     primary_host.Controls.Add(find_bar)
 
@@ -2449,6 +2757,8 @@ def _run_unified_win32_host_sta(
     tracker_stripped_by_origin: Dict[str, int] = {}
     force_dark_origins: set[str] = set(host_prefs.get("force_dark_origins") or [])
     strip_trackers_enabled = [bool(host_prefs.get("strip_tracking_params", True))]
+    mute_background_tabs_enabled = [bool(host_prefs.get("mute_background_tabs", False))]
+    security_headers_by_origin: Dict[str, Dict[str, str]] = {}
     vault_totp_secrets: Dict[str, str] = {}
     split_wv_holder: Dict[str, Any] = {"wv": None, "ws": None}
     pip_forms: List[Any] = []
@@ -2718,9 +3028,36 @@ def _run_unified_win32_host_sta(
             if tlist and _cur_idx() < len(tlist):
                 wv = tlist[_cur_idx()].get("wv")
                 if wv is not None and wv.CoreWebView2 is not None:
+                    try:
+                        wv.CoreWebView2.ExecuteScriptAsync(build_print_inject_js())
+                    except Exception:
+                        pass
                     wv.CoreWebView2.ShowPrintUI()
         except Exception as exc:
             print(f"[xeno-host] print error: {exc}", flush=True)
+
+    def _build_current_diagnostics_html() -> str:
+        t_counts = {wid: len(tl) for wid, tl in workspace_tabs.items()}
+        sleeping_cnt = sum(1 for tl in workspace_tabs.values() for t in tl if t.get("sleeping"))
+        info_map: Dict[str, Any] = {
+            "version": XENO_CURRENT_VERSION,
+            "platform": sys.platform,
+            "python": sys.version.split()[0],
+            "active_workspace": current_ws[0],
+            "tabs_by_workspace": t_counts,
+            "sleeping_tabs": sleeping_cnt,
+            "closed_tabs_history": len(closed_tabs),
+            "shield_enabled": bool(shield_enabled[0]),
+            "shield_blocked_total": int(shield_blocked[0]),
+            "trackers_stripped_total": int(tracker_stripped_total[0]),
+            "strip_tracking_params": bool(strip_trackers_enabled[0]),
+            "mute_background_tabs": bool(mute_background_tabs_enabled[0]),
+            "auto_sleep_minutes": int(host_prefs.get("auto_sleep_minutes", 10)),
+            "force_dark_origins": len(force_dark_origins),
+            "profile_dir": profile_dir,
+            "dpi_scale": round(float(dpi_scale), 2),
+        }
+        return render_diagnostics_page(info_map)
 
     def _check_updates_interactive() -> None:
         def _worker() -> None:
@@ -4012,6 +4349,15 @@ def _run_unified_win32_host_sta(
             except Exception:
                 req_uri = ""
             if req_uri:
+                fw_ok, fw_reason = check_host_navigation_firewall(req_uri)
+                if not fw_ok:
+                    try:
+                        args.Cancel = True
+                    except Exception:
+                        pass
+                    msg_fw = f"Navigation blocked by XENO Firewall ({fw_reason})."
+                    _ui_dispatch(eff_form, lambda m=msg_fw: MessageBox.Show(m, "XENO Security Firewall", MessageBoxButtons.OK, MessageBoxIcon.Warning))
+                    return
                 allowed_onion, onion_reason = _check_onion_nav(req_uri, ws_id)
                 if not allowed_onion:
                     try:
@@ -4158,6 +4504,17 @@ def _run_unified_win32_host_sta(
                 if state_holder is not None:
                     state_holder["_last_download_ts"] = time.time()
                 path_holder = [str(args.ResultFilePath or "")]
+                if path_holder[0]:
+                    dl_check = inspect_host_download(path_holder[0])
+                    if dl_check.get("rtl_override") or dl_check.get("double_extension"):
+                        dl_warn = (
+                            f"Suspicious download filename detected: {dl_check.get('filename')}\n\n"
+                            + "\n".join(str(r) for r in dl_check.get("reasons") or [])
+                        )
+                        _ui_dispatch_async(
+                            eff_form,
+                            lambda m=dl_warn: MessageBox.Show(m, "XENO Download Guard", MessageBoxButtons.OK, MessageBoxIcon.Warning),
+                        )
                 dl_handlers = state_holder.setdefault("_dl_handlers", []) if state_holder is not None else []
                 state_cb_ref: List[Any] = []
 
@@ -4233,18 +4590,40 @@ def _run_unified_win32_host_sta(
                 _ui_dispatch(eff_form, _apply_pip_fs)
 
         def _on_resp_received(_s: Any, args: Any) -> None:
-            if _netprof is None or not hasattr(_netprof, "parse_onion_location_header"):
-                return
             try:
                 req_obj = getattr(args, "Request", None)
                 resp_obj = getattr(args, "Response", None)
                 if req_obj is None or resp_obj is None:
                     return
                 src_uri = str(getattr(req_obj, "Uri", "") or "")
-                if not src_uri.lower().startswith("https://"):
-                    return
                 hdrs = getattr(resp_obj, "Headers", None)
                 if hdrs is None:
+                    return
+                orig_r = _site_origin(src_uri)
+                if orig_r and src_uri.lower().startswith(("http://", "https://")):
+                    captured: Dict[str, str] = {}
+                    for _hn in (
+                        "Strict-Transport-Security",
+                        "Content-Security-Policy",
+                        "X-Frame-Options",
+                        "X-Content-Type-Options",
+                        "Referrer-Policy",
+                        "Permissions-Policy",
+                        "Cross-Origin-Opener-Policy",
+                        "Cross-Origin-Embedder-Policy",
+                    ):
+                        try:
+                            if hdrs.Contains(_hn):
+                                captured[_hn] = str(hdrs.GetHeader(_hn) or "")
+                        except Exception:
+                            pass
+                    if captured or orig_r not in security_headers_by_origin:
+                        if len(security_headers_by_origin) >= 256 and orig_r not in security_headers_by_origin:
+                            security_headers_by_origin.pop(next(iter(security_headers_by_origin)), None)
+                        security_headers_by_origin[orig_r] = captured
+                if _netprof is None or not hasattr(_netprof, "parse_onion_location_header"):
+                    return
+                if not src_uri.lower().startswith("https://"):
                     return
                 onion_hdr = ""
                 try:
@@ -4719,6 +5098,10 @@ def _run_unified_win32_host_sta(
                                 tab["url"] = "xeno://newtab"
                                 tab["title"] = "XENO — New Tab"
                                 core.NavigateToString(_build_current_ntp_html())
+                            elif str(initial_url or "").lower().startswith("xeno://diagnostics"):
+                                tab["url"] = "xeno://diagnostics"
+                                tab["title"] = "XENO — Diagnostics"
+                                core.NavigateToString(_build_current_diagnostics_html())
                             else:
                                 core.Navigate(initial_url)
                     except Exception as exc:
@@ -4834,7 +5217,13 @@ def _run_unified_win32_host_sta(
 
     def _dispose_closed_tab(t: Dict[str, Any], ws_id: str) -> None:
         if not t.get("private") and _ws_persist_allowed(ws_id):
-            closed_tabs.append({"url": str(t.get("url") or ""), "ws_id": ws_id, "private": False})
+            closed_tabs.append({
+                "url": str(t.get("url") or ""),
+                "title": str(t.get("title") or ""),
+                "ws_id": ws_id,
+                "private": False,
+                "closed_at": time.time(),
+            })
             del closed_tabs[:-25]
         t.pop("_handlers", None)
         t.pop("_sec_handlers", None)
@@ -4952,6 +5341,7 @@ def _run_unified_win32_host_sta(
             "sleeping": False,
             "pinned": False,
             "private": private,
+            "muted": bool((not switch) and mute_background_tabs_enabled[0]),
             "playing_audio": False,
             "loading": False,
             "last_active_ts": time.time(),
@@ -5045,6 +5435,33 @@ def _run_unified_win32_host_sta(
                     cur["wv"].CoreWebView2.NavigateToString(_build_current_ntp_html())
             except Exception:
                 pass
+            return
+        if u.lower().startswith("xeno://diagnostics"):
+            cur = tlist[_cur_idx()]
+            cur["last_active_ts"] = time.time()
+            cur["url"] = "xeno://diagnostics"
+            cur["title"] = "XENO — Diagnostics"
+            cur["_err_page_for"] = ""
+            url_box.Text = "xeno://diagnostics"
+            _update_lock("xeno://diagnostics")
+            _update_star_btn("xeno://diagnostics")
+            if cur.get("sleeping"):
+                wake_tab(cur, current_ws[0])
+                return
+            try:
+                if cur["wv"] is not None and cur["wv"].CoreWebView2 is not None:
+                    cur["wv"].CoreWebView2.NavigateToString(_build_current_diagnostics_html())
+            except Exception:
+                pass
+            return
+        fw_ok, fw_reason = check_host_navigation_firewall(u)
+        if not fw_ok:
+            MessageBox.Show(
+                f"Navigation blocked by XENO Security Firewall ({fw_reason}).",
+                "XENO Security Firewall",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning,
+            )
             return
         allowed_onion, onion_reason = _check_onion_nav(u, current_ws[0])
         if not allowed_onion:
@@ -5531,6 +5948,13 @@ def _run_unified_win32_host_sta(
             item = items_state[idx]
             pal.Close()
             kind = item.get("kind")
+            if kind == "calc":
+                try:
+                    from System.Windows.Forms import Clipboard
+                    Clipboard.SetText(str(item.get("result") or ""))
+                except Exception:
+                    pass
+                return
             if kind == "tab":
                 ws_t = item["ws_id"]
                 if ws_t != current_ws[0]:
@@ -5614,6 +6038,10 @@ def _run_unified_win32_host_sta(
                     open_media_hub_dialog()
                 elif cid == "qr_share":
                     open_qr_share_dialog()
+                elif cid == "closed_tabs_picker":
+                    open_closed_tabs_picker_dialog()
+                elif cid == "open_diagnostics":
+                    add_tab("xeno://diagnostics", switch=True)
                 elif cid and cid.startswith("ws_"):
                     switch_workspace(cid[3:])
 
@@ -5801,17 +6229,30 @@ def _run_unified_win32_host_sta(
             force_dark=(orig in force_dark_origins),
             tracker_stripped=tracker_stripped_by_origin.get(orig, 0),
         )
-        d = _dialog_form("XENO Site Info & Shield", 460, 320)
+        d = _dialog_form("XENO Site Info & Shield", 460, 380)
         p_main = Panel()
         p_main.Dock = DockStyle.Fill
         p_main.Padding = Padding(px(14), px(12), px(14), px(12))
         d.Controls.Add(p_main)
 
+        sec_audit = build_site_security_audit(cur_u, security_headers_by_origin.get(orig))
+        hdr_audit = sec_audit.get("headers") or {}
+        homo_audit = sec_audit.get("homograph") or {}
+        hdr_grade = str(hdr_audit.get("grade") or "N/A")
+        hdr_score = int(hdr_audit.get("score") or 0)
+        hdr_note = ""
+        if homo_audit.get("suspicious"):
+            hdr_note = f"\n⚠ IDN SPOOF RISK: {homo_audit.get('warning') or homo_audit.get('display_host')}"
+        elif homo_audit.get("punycode"):
+            hdr_note = f"\nℹ Punycode: {homo_audit.get('display_host')}"
+        elif hdr_audit.get("findings"):
+            hdr_note = f"\n• {str(hdr_audit['findings'][0])[:64]}"
+
         lbl_conn = Label()
         lbl_conn.SetBounds(px(14), px(12), px(420), px(24))
         lbl_conn.Font = f_ui
-        lbl_conn.ForeColor = c_emerald if info["is_secure"] else c_amber
-        lbl_conn.Text = f"●  {info['connection_label']}"
+        lbl_conn.ForeColor = c_amber if homo_audit.get("suspicious") else (c_emerald if info["is_secure"] else c_amber)
+        lbl_conn.Text = f"●  {info['connection_label']}   ·   Headers: {hdr_grade} ({hdr_score}/100)"
 
         lbl_host = Label()
         lbl_host.SetBounds(px(14), px(38), px(420), px(22))
@@ -5820,14 +6261,15 @@ def _run_unified_win32_host_sta(
         lbl_host.Text = info["origin"] or info["host"] or cur_u[:60]
 
         lbl_stats = Label()
-        lbl_stats.SetBounds(px(14), px(68), px(420), px(64))
+        lbl_stats.SetBounds(px(14), px(68), px(420), px(82))
         lbl_stats.Font = f_small
-        lbl_stats.ForeColor = c_muted
+        lbl_stats.ForeColor = c_amber if homo_audit.get("suspicious") else c_muted
         lbl_stats.Text = (
             f"Ads/trackers blocked (site): {info['blocked_count']}  (total: {shield_blocked[0]})\n"
             f"Tracking params stripped (site): {info['tracker_stripped']}  (total: {tracker_stripped_total[0]})\n"
             f"Global Privacy Control: {'Sec-GPC: 1' if info['gpc_enabled'] else 'Off'}   ·   "
             f"Zoom: {int(round(info['zoom'] * 100))}%"
+            f"{hdr_note}"
         )
 
         b_pause = make_btn(
@@ -5836,7 +6278,7 @@ def _run_unified_win32_host_sta(
             fg=c_emerald if info["adblock_paused"] else c_amber,
             height=30,
         )
-        b_pause.SetBounds(px(14), px(142), px(140), px(30))
+        b_pause.SetBounds(px(14), px(162), px(140), px(30))
 
         def _do_pause(_s2: Any = None, _e2: Any = None) -> None:
             now_paused = toggle_adblock_site_pause(adblock_engine, cur_u)
@@ -5851,7 +6293,7 @@ def _run_unified_win32_host_sta(
             fg=c_brass if info["force_dark"] else c_muted,
             height=30,
         )
-        b_dark.SetBounds(px(164), px(142), px(140), px(30))
+        b_dark.SetBounds(px(164), px(162), px(140), px(30))
 
         def _do_dark(_s2: Any = None, _e2: Any = None) -> None:
             toggle_force_dark_active()
@@ -5862,11 +6304,11 @@ def _run_unified_win32_host_sta(
         b_dark.Click += _do_dark
 
         b_zreset = make_btn("Reset Zoom", 118, fg=c_cyan, height=30)
-        b_zreset.SetBounds(px(314), px(142), px(118), px(30))
+        b_zreset.SetBounds(px(314), px(162), px(118), px(30))
         b_zreset.Click += lambda _s2, _e2: _zoom_active(0.0)
 
         b_qr = make_btn("QR Code Share", 140, fg=c_brass, height=30)
-        b_qr.SetBounds(px(14), px(184), px(140), px(30))
+        b_qr.SetBounds(px(14), px(204), px(140), px(30))
 
         def _open_qr_from_info(_s2: Any = None, _e2: Any = None) -> None:
             d.Close()
@@ -5875,7 +6317,7 @@ def _run_unified_win32_host_sta(
         b_qr.Click += _open_qr_from_info
 
         b_perms_open = make_btn("Open Permissions Manager", 200, fg=c_cyan, height=30)
-        b_perms_open.SetBounds(px(164), px(184), px(200), px(30))
+        b_perms_open.SetBounds(px(164), px(204), px(200), px(30))
 
         def _open_perms_from_info(_s2: Any = None, _e2: Any = None) -> None:
             d.Close()
@@ -5884,11 +6326,84 @@ def _run_unified_win32_host_sta(
         b_perms_open.Click += _open_perms_from_info
 
         b_cl = make_btn("Close", 96, fg=c_muted, height=30)
-        b_cl.SetBounds(px(336), px(236), px(96), px(30))
+        b_cl.SetBounds(px(336), px(262), px(96), px(30))
         b_cl.Click += lambda _s2, _e2: d.Close()
         d.CancelButton = b_cl
         for _ctrl_s in (lbl_conn, lbl_host, lbl_stats, b_pause, b_dark, b_zreset, b_qr, b_perms_open, b_cl):
             p_main.Controls.Add(_ctrl_s)
+        d.ShowDialog(form)
+
+    def open_closed_tabs_picker_dialog(_s: Any = None, _e: Any = None) -> None:
+        d = _dialog_form("XENO Recently Closed Tabs (Ctrl+Shift+H)", 720, 440)
+        lb = ListBox()
+        lb.Dock = DockStyle.Fill
+        lb.BackColor = c_bg
+        lb.ForeColor = c_text
+        lb.Font = f_mono
+        lb.BorderStyle = BorderStyle.FixedSingle
+        bot = Panel()
+        bot.Dock = DockStyle.Bottom
+        bot.Height = px(44)
+        idx_map: List[int] = []
+
+        def _refresh() -> None:
+            lb.Items.Clear()
+            idx_map.clear()
+            for orig_i in range(len(closed_tabs) - 1, -1, -1):
+                rec = closed_tabs[orig_i]
+                u = str(rec.get("url") or "")
+                ttl = str(rec.get("title") or u)[:38]
+                ws = str(rec.get("ws_id") or current_ws[0]).upper()
+                lb.Items.Add(f"[{ws}] {ttl} — {u[:64]}")
+                idx_map.append(orig_i)
+            if lb.Items.Count > 0:
+                lb.SelectedIndex = 0
+            else:
+                lb.Items.Add("(No recently closed tabs)")
+
+        def _restore_selected(_s2: Any = None, _e2: Any = None) -> None:
+            sel = lb.SelectedIndex
+            if not (0 <= sel < len(idx_map)):
+                return
+            orig_i = idx_map[sel]
+            if not (0 <= orig_i < len(closed_tabs)):
+                return
+            rec = closed_tabs.pop(orig_i)
+            u = str(rec.get("url") or "")
+            ws = str(rec.get("ws_id") or current_ws[0])
+            d.Close()
+            if u:
+                if ws != current_ws[0]:
+                    switch_workspace(ws)
+                add_tab(u, switch=True, private=bool(rec.get("private")))
+
+        def _clear_closed(_s2: Any = None, _e2: Any = None) -> None:
+            closed_tabs.clear()
+            _refresh()
+
+        def _on_key(_s2: Any, e2: Any) -> None:
+            if e2.KeyCode == Keys.Enter:
+                e2.SuppressKeyPress = True
+                _restore_selected()
+
+        lb.DoubleClick += _restore_selected
+        lb.KeyDown += _on_key
+        b_res = make_btn("Restore Tab", 120, fg=c_brass, height=30)
+        b_res.SetBounds(px(12), px(7), px(120), px(30))
+        b_res.Click += _restore_selected
+        b_clr = make_btn("Clear List", 110, fg=c_amber, height=30)
+        b_clr.SetBounds(px(140), px(7), px(110), px(30))
+        b_clr.Click += _clear_closed
+        b_cl = make_btn("Close", 90, fg=c_muted, height=30)
+        b_cl.SetBounds(px(610), px(7), px(90), px(30))
+        b_cl.Click += lambda _s2, _e2: d.Close()
+        d.CancelButton = b_cl
+        bot.Controls.Add(b_res)
+        bot.Controls.Add(b_clr)
+        bot.Controls.Add(b_cl)
+        d.Controls.Add(lb)
+        d.Controls.Add(bot)
+        _refresh()
         d.ShowDialog(form)
 
     def open_reading_list_dialog(_s: Any = None, _e: Any = None) -> None:
@@ -7454,6 +7969,14 @@ def _run_unified_win32_host_sta(
         chk_strip.ForeColor = c_text
         chk_strip.Checked = bool(strip_trackers_enabled[0])
         panel.Controls.Add(chk_strip)
+        y += 28
+
+        chk_mute_bg = CheckBox()
+        chk_mute_bg.Text = "Mute newly opened background tabs"
+        chk_mute_bg.SetBounds(px(210), px(y), px(440), px(24))
+        chk_mute_bg.ForeColor = c_text
+        chk_mute_bg.Checked = bool(mute_background_tabs_enabled[0])
+        panel.Controls.Add(chk_mute_bg)
         y += 32
 
         lbl_ab_rules = Label()
@@ -7895,6 +8418,8 @@ def _run_unified_win32_host_sta(
                         return
             strip_trackers_enabled[0] = bool(chk_strip.Checked)
             host_prefs["strip_tracking_params"] = strip_trackers_enabled[0]
+            mute_background_tabs_enabled[0] = bool(chk_mute_bg.Checked)
+            host_prefs["mute_background_tabs"] = mute_background_tabs_enabled[0]
             save_host_prefs(profile_dir, host_prefs)
             if adblock_engine is not None:
                 try:
@@ -8054,8 +8579,11 @@ def _run_unified_win32_host_sta(
                 try:
                     if os.path.isfile(p):
                         if is_dangerous_download_ext(p):
+                            dl_audit = inspect_host_download(p)
+                            dl_reasons = "\n".join(str(r) for r in (dl_audit.get("reasons") or []))
+                            warn_detail = f"\n{dl_reasons}" if dl_reasons else ""
                             if MessageBox.Show(
-                                f"This file is an executable or script ({os.path.basename(p)}).\nOpen it anyway?",
+                                f"This file triggered a security warning ({os.path.basename(p)}).{warn_detail}\n\nOpen it anyway?",
                                 "XENO Security Warning",
                                 MessageBoxButtons.YesNo,
                                 MessageBoxIcon.Warning,
@@ -8378,6 +8906,7 @@ def _run_unified_win32_host_sta(
     url_suggest.ItemHeight = px(22)
     form.Controls.Add(url_suggest)
     url_suggest_urls: List[str] = []
+    url_suggest_calcs: Dict[int, str] = {}
 
     def _hide_suggest() -> None:
         url_suggest.Visible = False
@@ -8396,7 +8925,7 @@ def _run_unified_win32_host_sta(
             pass
 
     def _update_suggest() -> None:
-        if daily is None or not url_box.Focused:
+        if not url_box.Focused:
             _hide_suggest()
             return
         q = url_box.Text.strip()
@@ -8407,15 +8936,23 @@ def _run_unified_win32_host_sta(
         if tl and q == str(tl[_cur_idx()].get("url") or ""):
             _hide_suggest()
             return
-        try:
-            rows = daily.list_history(limit=200, query=q)
-        except Exception:
-            rows = []
-        suggestions = filter_history_suggestions(rows, limit=8)
+        instant = eval_instant_answer(q)
+        rows: List[Dict[str, Any]] = []
+        if daily is not None:
+            try:
+                rows = daily.list_history(limit=200, query=q)
+            except Exception:
+                rows = []
+        suggestions = filter_history_suggestions(rows, limit=8, query=q)
         url_suggest.BeginUpdate()
         try:
             url_suggest.Items.Clear()
             url_suggest_urls.clear()
+            url_suggest_calcs.clear()
+            if instant is not None:
+                url_suggest_calcs[0] = instant["result"]
+                url_suggest.Items.Add(f"= {instant['result']}  [{instant['kind']}]")
+                url_suggest_urls.append("")
             for label, u in suggestions:
                 url_suggest.Items.Add(label)
                 url_suggest_urls.append(u)
@@ -8432,6 +8969,17 @@ def _run_unified_win32_host_sta(
         i = url_suggest.SelectedIndex
         if not url_suggest.Visible or not (0 <= i < len(url_suggest_urls)):
             return False
+        if i in url_suggest_calcs:
+            calc_val = url_suggest_calcs[i]
+            try:
+                from System.Windows.Forms import Clipboard
+                Clipboard.SetText(calc_val)
+            except Exception:
+                pass
+            _hide_suggest()
+            url_box.Text = calc_val
+            url_box.SelectAll()
+            return True
         u = url_suggest_urls[i]
         _hide_suggest()
         navigate_active(u)
@@ -8477,7 +9025,16 @@ def _run_unified_win32_host_sta(
             find_count_lbl.Text = "0 / 0"
             return
         q = find_box.Text
-        js = build_find_in_page_js(q, direction) if q else CLEAR_FIND_IN_PAGE_JS
+        js = (
+            build_find_in_page_js(
+                q,
+                direction,
+                case_sensitive=find_case_sensitive[0],
+                use_regex=find_use_regex[0],
+            )
+            if q
+            else CLEAR_FIND_IN_PAGE_JS
+        )
         try:
             tk = core.ExecuteScriptAsync(js)
 
@@ -8485,11 +9042,13 @@ def _run_unified_win32_host_sta(
                 try:
                     raw_r = json.loads(str(res_tk.Result or '""'))
                     info = json.loads(raw_r) if isinstance(raw_r, str) and raw_r else {}
+                    bad_rx = bool(info.get("invalid_regex"))
                     tot = int(info.get("total") or 0)
                     cur = int(info.get("current") or 0)
                 except Exception:
-                    tot, cur = 0, 0
-                _ui_dispatch(form, lambda c=cur, t=tot: setattr(find_count_lbl, "Text", f"{c} / {t}") if not find_count_lbl.IsDisposed else None)
+                    bad_rx, tot, cur = False, 0, 0
+                label_txt = "bad regex" if bad_rx else f"{cur} / {tot}"
+                _ui_dispatch(form, lambda txt=label_txt: setattr(find_count_lbl, "Text", txt) if not find_count_lbl.IsDisposed else None)
 
             tk.ContinueWith(System.Action[System.Threading.Tasks.Task[System.String]](_on_find_res))
         except Exception:
@@ -8537,9 +9096,23 @@ def _run_unified_win32_host_sta(
             e.SuppressKeyPress = True
             close_find_bar()
 
+    def _toggle_find_cs(_s: Any = None, _e: Any = None) -> None:
+        find_case_sensitive[0] = not find_case_sensitive[0]
+        btn_find_cs.ForeColor = c_brass if find_case_sensitive[0] else c_muted
+        if find_box.Text:
+            _run_find(0)
+
+    def _toggle_find_rx(_s: Any = None, _e: Any = None) -> None:
+        find_use_regex[0] = not find_use_regex[0]
+        btn_find_rx.ForeColor = c_brass if find_use_regex[0] else c_muted
+        if find_box.Text:
+            _run_find(0)
+
     find_timer.Tick += _on_find_tick
     find_box.TextChanged += _on_find_text
     find_box.KeyDown += _on_find_key
+    btn_find_cs.Click += _toggle_find_cs
+    btn_find_rx.Click += _toggle_find_rx
     btn_find_prev.Click += lambda _s, _e: _run_find(-1)
     btn_find_next.Click += lambda _s, _e: _run_find(1)
     btn_find_close.Click += lambda _s, _e: close_find_bar()
@@ -8557,6 +9130,8 @@ def _run_unified_win32_host_sta(
             open_private_tab()
         elif action == "reopen_tab":
             reopen_closed_tab()
+        elif action == "closed_tabs_picker":
+            open_closed_tabs_picker_dialog()
         elif action == "clear_data":
             open_clear_data_dialog()
         elif action == "history":
