@@ -12,8 +12,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-pub const SHELL_VERSION: &str = "v9.0.0";
-pub const SHELL_VERSION_NUM: &str = "9.0.0";
+pub const SHELL_VERSION: &str = "v10.0.0";
+pub const SHELL_VERSION_NUM: &str = "10.0.0";
 const EPHEMERAL_DIR_PREFIX: &str = "xeno_ephemeral_";
 static EPHEMERAL_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -187,7 +187,10 @@ fn check_profile_writable(dir: &std::path::Path) -> bool {
     ok
 }
 
-fn run_doctor_report(profile_dir: &std::path::Path) -> Result<String, Box<dyn std::error::Error>> {
+fn run_doctor_report(
+    profile_dir: &std::path::Path,
+    startup_ms: f64,
+) -> Result<String, Box<dyn std::error::Error>> {
     let loader = find_webview2_loader();
     let loader_ok = loader.is_some();
     let kernels_ok = run_self_check_quiet().is_ok();
@@ -201,10 +204,13 @@ fn run_doctor_report(profile_dir: &std::path::Path) -> Result<String, Box<dyn st
         .unwrap_or(0);
 
     let (gdi_objects, user_objects) = win32_shell::get_gui_resources();
+    let rss_kb = win32_shell::get_process_rss_kb();
 
     let report = format!(
         "doctor.version={SHELL_VERSION}\n\
          doctor.exe_bytes={exe_bytes}\n\
+         doctor.rss_kb={rss_kb}\n\
+         doctor.startup_ms={startup_ms:.2}\n\
          doctor.webview2_loader={}\n\
          doctor.c99_kernels={}\n\
          doctor.gdi_objects={gdi_objects}\n\
@@ -233,12 +239,21 @@ fn run_doctor_report(profile_dir: &std::path::Path) -> Result<String, Box<dyn st
     Ok(report)
 }
 
-fn run_doctor() -> Result<(), Box<dyn std::error::Error>> {
+fn run_doctor(start_qpc: Option<i64>) -> Result<(), Box<dyn std::error::Error>> {
     let portable = env::args().any(|a| a == "--portable");
     let profile_dir = win32_shell::default_profile_dir(portable);
-    let report = run_doctor_report(&profile_dir)?;
+    let startup_ms = match (start_qpc, win32_shell::qpc_now(), win32_shell::qpc_freq()) {
+        (Some(s), Some(e), Some(f)) => win32_shell::qpc_elapsed_ms(s, e, f),
+        _ => 0.0,
+    };
+    let report = run_doctor_report(&profile_dir, startup_ms)?;
     println!("{report}");
     Ok(())
+}
+
+fn run_jumplist() {
+    let aumid_ok = win32_shell::set_app_user_model_id(win32_shell::APP_USER_MODEL_ID);
+    println!("{}", win32_shell::format_jumplist_report(aumid_ok));
 }
 
 fn run_self_check_quiet() -> Result<u64, Box<dyn std::error::Error>> {
@@ -449,6 +464,27 @@ fn parse_proxy_arg(args: &[String]) -> Result<Option<String>, String> {
     Ok(None)
 }
 
+fn parse_url_arg(args: &[String]) -> Result<Option<String>, String> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--url" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| "--url requires an http:// or https:// argument".to_owned())?;
+            return win32_shell::validate_detach_url(val)
+                .map(Some)
+                .ok_or_else(|| "--url must be a valid http:// or https:// URL".to_owned());
+        }
+        if let Some(val) = args[i].strip_prefix("--url=") {
+            return win32_shell::validate_detach_url(val)
+                .map(Some)
+                .ok_or_else(|| "--url must be a valid http:// or https:// URL".to_owned());
+        }
+        i += 1;
+    }
+    Ok(None)
+}
+
 fn find_open_url(args: &[String]) -> Option<&str> {
     let mut skip_next = false;
     for a in args {
@@ -456,7 +492,7 @@ fn find_open_url(args: &[String]) -> Option<&str> {
             skip_next = false;
             continue;
         }
-        if a == "--proxy-server" || a == "--forward" || a == "--cmd" {
+        if a == "--proxy-server" || a == "--forward" || a == "--cmd" || a == "--url" {
             skip_next = true;
             continue;
         }
@@ -468,13 +504,18 @@ fn find_open_url(args: &[String]) -> Option<&str> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let start_qpc = win32_shell::qpc_now();
     let args: Vec<String> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("--self-check") => run_self_check(),
-        Some("--doctor") => run_doctor(),
+        Some("--doctor") => run_doctor(start_qpc),
+        Some("--jumplist") => {
+            run_jumplist();
+            Ok(())
+        }
         Some("--bench") => run_bench(),
         Some("--smoke-gui") => {
-            win32_shell::run_shell(true, false, None, None, false, None)?;
+            win32_shell::run_shell(true, false, None, None, false, None, false)?;
             println!("RUST_GUI_SMOKE=PASS");
             Ok(())
         }
@@ -514,9 +555,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let portable = args.iter().any(|a| a == "--portable");
             let new_window = args.iter().any(|a| a == "--new-window");
             let ephemeral = args.iter().any(|a| a == "--ephemeral");
+            let open_reader = args.iter().any(|a| a == "--reader");
             let proxy_server = parse_proxy_arg(&args)?;
-            let open_url = find_open_url(&args);
-            if !new_window && !ephemeral && proxy_server.is_none() {
+            let explicit_url = parse_url_arg(&args)?;
+            let has_url_flag = explicit_url.is_some();
+            let open_url = explicit_url.as_deref().or_else(|| find_open_url(&args));
+            if !new_window && !ephemeral && !has_url_flag && !open_reader && proxy_server.is_none() {
                 if let Some(u) = open_url {
                     if ipc::forward_to_running_xeno("default", u) {
                         return Ok(());
@@ -532,6 +576,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     proxy_server.as_deref(),
                     true,
                     Some(guard.path()),
+                    open_reader,
                 );
                 drop(guard);
                 res?;
@@ -543,6 +588,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     proxy_server.as_deref(),
                     false,
                     None,
+                    open_reader,
                 )?;
             }
             Ok(())
@@ -564,10 +610,12 @@ mod tests {
         st.settings.auto_sleep_minutes = 12;
         st.save_settings();
 
-        let report = run_doctor_report(&dir);
+        let report = run_doctor_report(&dir, 4.25);
         let _ = fs::remove_dir_all(&dir);
         let text = report.unwrap();
-        assert!(text.contains("doctor.version=v9.0.0"));
+        assert!(text.contains("doctor.version=v10.0.0"));
+        assert!(text.contains("doctor.rss_kb="));
+        assert!(text.contains("doctor.startup_ms=4.25"));
         assert!(text.contains("doctor.c99_kernels=OK (7/7)"));
         assert!(text.contains("doctor.gdi_objects="));
         assert!(text.contains("doctor.user_objects="));
@@ -577,9 +625,42 @@ mod tests {
     }
 
     #[test]
-    fn shell_version_is_v9_0_0() {
-        assert_eq!(SHELL_VERSION, "v9.0.0");
-        assert_eq!(SHELL_VERSION_NUM, "9.0.0");
+    fn shell_version_is_v10_0_0() {
+        assert_eq!(SHELL_VERSION, "v10.0.0");
+        assert_eq!(SHELL_VERSION_NUM, "10.0.0");
+    }
+
+    #[test]
+    fn parse_cli_url_supports_space_and_equals_and_rejects_unsafe_schemes() {
+        let a = vec!["--url".to_owned(), "https://example.com/a".to_owned()];
+        assert_eq!(parse_url_arg(&a), Ok(Some("https://example.com/a".to_owned())));
+        assert_eq!(find_open_url(&a), None);
+
+        let b = vec!["--url=http://localhost:8080/".to_owned()];
+        assert_eq!(parse_url_arg(&b), Ok(Some("http://localhost:8080/".to_owned())));
+
+        let bad_scheme = vec!["--url".to_owned(), "javascript:alert(1)".to_owned()];
+        assert!(parse_url_arg(&bad_scheme).is_err());
+
+        let missing = vec!["--url".to_owned()];
+        assert!(parse_url_arg(&missing).is_err());
+    }
+
+    #[test]
+    fn jumplist_cli_report_lists_all_required_tasks() {
+        let report = win32_shell::format_jumplist_report(true);
+        assert!(report.contains("jumplist.aumid=Bahira.XenoBrowser"));
+        assert!(report.contains("jumplist.aumid_status=OK"));
+        assert!(report.contains("jumplist.task_count=4"));
+        assert!(report.contains("new-tab|"));
+        assert!(report.contains("inprivate|"));
+        assert!(report.contains("ephemeral|"));
+        assert!(report.contains("offline-reader|"));
+        assert!(report.contains("RUST_JUMPLIST=PASS"));
+
+        let fallback = win32_shell::format_jumplist_report(false);
+        assert!(fallback.contains("jumplist.aumid_status=FALLBACK"));
+        assert!(fallback.contains("RUST_JUMPLIST=PASS"));
     }
 
     #[test]

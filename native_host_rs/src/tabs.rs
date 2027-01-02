@@ -140,6 +140,7 @@ pub struct TabStrip {
     pub pin_w: i32,
     pub gap: i32,
     pub new_tab_w: i32,
+    pub close_w: i32,
 }
 
 impl Default for TabStrip {
@@ -164,7 +165,26 @@ impl TabStrip {
             pin_w: 58,
             gap: 3,
             new_tab_w: 30,
+            close_w: 22,
         }
+    }
+
+    pub fn apply_dpi_metrics(
+        &mut self,
+        min_w: i32,
+        max_w: i32,
+        pin_w: i32,
+        gap: i32,
+        new_tab_w: i32,
+        close_w: i32,
+    ) {
+        self.min_w = min_w.max(40);
+        self.max_w = max_w.max(self.min_w);
+        self.pin_w = pin_w.max(28);
+        self.gap = gap.max(1);
+        self.new_tab_w = new_tab_w.max(20);
+        self.close_w = close_w.max(16);
+        self.locked_normal_w = None;
     }
 
     pub fn tabs(&self) -> &[Tab] {
@@ -665,6 +685,43 @@ impl TabStrip {
         (widths, overflow)
     }
 
+    /// Scrolls the tab strip horizontally by `delta`, clamped to `[0, max_scroll]`.
+    /// Returns `true` when `scroll_x` actually changed.
+    pub fn scroll_by(&mut self, delta: i32, available_width: i32) -> bool {
+        let prev = self.scroll_x;
+        let (widths, _overflow) = self.compute_widths(available_width);
+        if widths.is_empty() {
+            return false;
+        }
+        let avail = (available_width - self.new_tab_w - 16).max(0);
+        let gaps = (widths.len().saturating_sub(1) as i32) * self.gap;
+        let total: i32 = widths.iter().sum::<i32>() + gaps;
+        let max_scroll = (total - avail).max(0);
+        self.scroll_x = (prev + delta).clamp(0, max_scroll);
+        self.scroll_x != prev
+    }
+
+    /// Returns strip-local `(left, right)` pixel span for tab `idx`, clipped to `[0, available_width]`.
+    /// Returns `None` if `idx` is out of range or scrolled completely outside the visible strip.
+    pub fn tab_span(&mut self, idx: usize, available_width: i32) -> Option<(i32, i32)> {
+        if idx >= self.tabs.len() || available_width <= 0 {
+            return None;
+        }
+        let (widths, _overflow) = self.compute_widths(available_width);
+        let mut cursor = 8 - self.scroll_x;
+        for (i, w) in widths.iter().enumerate() {
+            let right = cursor + *w;
+            if i == idx {
+                if right <= 0 || cursor >= available_width {
+                    return None;
+                }
+                return Some((cursor.max(0), right.min(available_width)));
+            }
+            cursor = right + self.gap;
+        }
+        None
+    }
+
     pub fn hit_test(&mut self, x: i32, y: i32, bar_width: i32, bar_height: i32) -> TabHit {
         if y < 0 || y >= bar_height {
             return TabHit::None;
@@ -674,7 +731,7 @@ impl TabStrip {
         let can_close = self.tabs.len() > 1;
         for (idx, (tab, w)) in self.tabs.iter().zip(widths.iter()).enumerate() {
             if x >= cursor && x < cursor + *w {
-                if can_close && !tab.pinned && x >= cursor + *w - 22 {
+                if can_close && !tab.pinned && x >= cursor + *w - self.close_w {
                     return TabHit::Close(idx);
                 }
                 return TabHit::Select(idx);
@@ -926,5 +983,34 @@ mod tests {
         assert_eq!(strip.tabs()[0].favicon_uri, "https://github.com/favicon.ico");
         strip.set_favicon_uri(0, "javascript:alert(1)");
         assert!(strip.tabs()[0].favicon_uri.is_empty());
+    }
+
+    #[test]
+    fn tab_span_returns_visible_bounds_and_none_when_offscreen() {
+        let mut strip = TabStrip::new();
+        for i in 0..8 {
+            strip.add_tab(&format!("Tab{i}"), &format!("https://t{i}.example"), false, false, i == 0);
+        }
+        let (l0, r0) = strip.tab_span(0, 320).unwrap();
+        assert_eq!(l0, 8);
+        assert!(r0 > l0);
+        assert_eq!(strip.tab_span(99, 320), None);
+        assert_eq!(strip.tab_span(7, 320), None);
+        assert!(strip.scroll_by(500, 320));
+        assert_eq!(strip.tab_span(0, 320), None);
+        assert!(strip.tab_span(7, 320).is_some());
+        assert!(!strip.scroll_by(500, 320));
+    }
+
+    #[test]
+    fn apply_dpi_metrics_scales_hit_test_close_zone() {
+        let mut strip = TabStrip::new();
+        strip.add_tab("One", "https://one.example", false, false, true);
+        strip.add_tab("Two", "https://two.example", false, false, false);
+        strip.apply_dpi_metrics(184, 432, 116, 6, 60, 44);
+        assert_eq!(strip.close_w, 44);
+        let (l0, r0) = strip.tab_span(0, 960).unwrap();
+        assert_eq!(strip.hit_test(r0 - 10, 10, 960, 76), TabHit::Close(0));
+        assert_eq!(strip.hit_test(l0 + 10, 10, 960, 76), TabHit::Select(0));
     }
 }
