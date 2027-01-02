@@ -702,6 +702,265 @@ int main(void) {
     printf("BENCH|xl_paint_resample_lanczos2|%.3f|%.1f Mpx/s\n", t_rs, (15.0 * (double)rs_dw * (double)rs_dh / 1e6) / ((t_rs > 0.0 ? t_rs : 0.001) / 1000.0));
     free(rs_bil); free(rs_l2);
 
+    /* 32. xl_js_eval (v12.0 #101 minimal JS-subset interpreter) */
+    const char *js_src = "let s = 0; let i = 1; while (i <= 20) { s += i; i++; } document.title = \"XENO12\"; s;";
+    const size_t js_len = strlen(js_src);
+    uint8_t js_dom[64];
+    uint8_t js_out[64];
+    t0 = now_ms();
+    size_t js_sum = 0u;
+    for (int i = 0; i < 200; i++) {
+        memcpy(js_dom, "Init", 5u);
+        int jrc = xl_js_eval((const uint8_t *)js_src, js_len, js_dom, sizeof(js_dom), js_out, sizeof(js_out));
+        assert(jrc == 3 && memcmp(js_out, "210", 3u) == 0 && strcmp((const char *)js_dom, "XENO12") == 0);
+        js_sum += (size_t)jrc + (size_t)js_out[0] + (size_t)js_dom[0];
+    }
+    double t_js = now_ms() - t0;
+    g_sink += js_sum;
+    printf("BENCH|xl_js_eval|%.3f|%.0f ops/ms\n", t_js, 200.0 / (t_js > 0.0 ? t_js : 0.001));
+
+    /* 33. xl_wasm_run (v12.0 #119 Wasm MVP interpreter: store/load + loop sum) */
+    static const uint8_t wasm_calc[] = {
+        0x00u, 0x61u, 0x73u, 0x6Du, 0x01u, 0x00u, 0x00u, 0x00u, /* \0asm v1 */
+        0x01u, 0x07u, 0x01u, 0x60u, 0x02u, 0x7Fu, 0x7Fu, 0x01u, 0x7Fu, /* Type (i32,i32)->i32 */
+        0x03u, 0x02u, 0x01u, 0x00u,                                   /* Function [0] */
+        0x05u, 0x03u, 0x01u, 0x00u, 0x01u,                            /* Memory min=1 */
+        0x07u, 0x08u, 0x01u, 0x04u, 'c', 'a', 'l', 'c', 0x00u, 0x00u, /* Export "calc" */
+        0x0Au, 0x36u, 0x01u, 0x34u,                                   /* Code: 1 body, 52 bytes */
+        0x01u, 0x02u, 0x7Fu,                                          /* locals: 2 i32 */
+        0x41u, 0x00u,                                                 /* i32.const 0 */
+        0x20u, 0x00u, 0x20u, 0x01u, 0x6Au,                            /* local.get 0 + local.get 1 */
+        0x36u, 0x02u, 0x00u,                                          /* i32.store off=0 */
+        0x41u, 0x01u, 0x21u, 0x02u,                                   /* i = 1 */
+        0x41u, 0x00u, 0x21u, 0x03u,                                   /* acc = 0 */
+        0x03u, 0x40u,                                                 /* loop void */
+        0x20u, 0x03u, 0x20u, 0x02u, 0x6Au, 0x21u, 0x03u,              /* acc += i */
+        0x20u, 0x02u, 0x41u, 0x01u, 0x6Au, 0x22u, 0x02u,              /* i = i + 1; tee */
+        0x41u, 0x05u, 0x4Cu,                                          /* i <= 5 */
+        0x0Du, 0x00u,                                                 /* br_if 0 */
+        0x0Bu,                                                        /* end loop */
+        0x41u, 0x00u, 0x28u, 0x02u, 0x00u,                            /* i32.load off=0 */
+        0x20u, 0x03u, 0x6Au,                                          /* + acc */
+        0x0Bu                                                         /* end func */
+    };
+    t0 = now_ms();
+    size_t wm_sum = 0u;
+    for (int i = 0; i < 200; i++) {
+        int32_t wres = 0;
+        int wrc = xl_wasm_run(wasm_calc, sizeof(wasm_calc), "calc", 17, 25, &wres);
+        assert(wrc == 0 && wres == 57);
+        wm_sum += (size_t)wres;
+    }
+    double t_wm = now_ms() - t0;
+    g_sink += wm_sum;
+    printf("BENCH|xl_wasm_run|%.3f|%.0f ops/ms\n", t_wm, 200.0 / (t_wm > 0.0 ? t_wm : 0.001));
+
+    /* 34. xl_arena (v12.0 #341 + #349 bump arena + hugepage hint) */
+    uint8_t arena_buf[4096];
+    xl_arena_t arena;
+    assert(xl_arena_init(&arena, arena_buf, sizeof(arena_buf)) == 1);
+    int hp_rc = xl_arena_hint_hugepages(arena_buf, sizeof(arena_buf));
+    assert(hp_rc == 0 || hp_rc == 1);
+    t0 = now_ms();
+    size_t ar_sum = 0u;
+    for (int i = 0; i < 2000; i++) {
+        uint8_t *p1 = (uint8_t *)xl_arena_alloc(&arena, 13u, 16u);
+        uint8_t *p2 = (uint8_t *)xl_arena_alloc(&arena, 128u, 64u);
+        assert(p1 != NULL && p2 != NULL && (((uintptr_t)p2 - (uintptr_t)arena_buf) % 64u) == 0u);
+        p1[0] = (uint8_t)(i & 0xFF);
+        ar_sum += (size_t)p1[0] + arena.off;
+        xl_arena_reset(&arena);
+    }
+    double t_ar = now_ms() - t0;
+    g_sink += ar_sum + arena.peak + arena.allocs;
+    printf("BENCH|xl_arena|%.3f|%.0f ops/ms\n", t_ar, 2000.0 / (t_ar > 0.0 ? t_ar : 0.001));
+
+    /* 35. xeno_img_qoi_png (v12.0 #110 QOI + stored-DEFLATE PNG decoders) */
+    static const uint8_t qoi_2x2[] = {
+        'q', 'o', 'i', 'f',
+        0x00u, 0x00u, 0x00u, 0x02u, 0x00u, 0x00u, 0x00u, 0x02u, 0x04u, 0x00u,
+        0xFEu, 0x10u, 0x20u, 0x30u, /* px0: (16,32,48,255) */
+        0xC1u,                      /* run=2: px1, px2 identical */
+        0xFFu, 0x40u, 0x50u, 0x60u, 0x80u, /* px3: (64,80,96,128) */
+        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x01u
+    };
+    /* 2x1 RGBA stored-DEFLATE PNG (filter=0 None, pixels (10,20,30,255),(40,50,60,255)) */
+    static const uint8_t png_2x1[] = {
+        0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au, 0x0Au,
+        0x00u, 0x00u, 0x00u, 0x0Du, 'I', 'H', 'D', 'R',
+        0x00u, 0x00u, 0x00u, 0x02u, 0x00u, 0x00u, 0x00u, 0x01u, 0x08u, 0x06u, 0x00u, 0x00u, 0x00u,
+        0xF4u, 0x22u, 0x7Fu, 0x8Au,
+        0x00u, 0x00u, 0x00u, 0x14u, 'I', 'D', 'A', 'T',
+        0x78u, 0x01u, 0x01u, 0x09u, 0x00u, 0xF6u, 0xFFu,
+        0x00u, 10u, 20u, 30u, 255u, 40u, 50u, 60u, 255u,
+        0x09u, 0x41u, 0x02u, 0xD1u,
+        0x1Au, 0xBEu, 0xE3u, 0x13u,
+        0x00u, 0x00u, 0x00u, 0x00u, 'I', 'E', 'N', 'D',
+        0xAEu, 0x42u, 0x60u, 0x82u
+    };
+    uint8_t dec_rgba[64];
+    t0 = now_ms();
+    size_t img_sum = 0u;
+    for (int i = 0; i < 1000; i++) {
+        uint32_t qw = 0u, qh = 0u, pw = 0u, ph = 0u;
+        assert(xeno_img_decode_qoi(qoi_2x2, sizeof(qoi_2x2), dec_rgba, sizeof(dec_rgba), &qw, &qh) == 0);
+        assert(qw == 2u && qh == 2u && dec_rgba[0] == 16u && dec_rgba[15] == 128u);
+        img_sum += (size_t)dec_rgba[0] + (size_t)dec_rgba[12];
+        assert(xeno_img_decode_png_stored(png_2x1, sizeof(png_2x1), dec_rgba, sizeof(dec_rgba), &pw, &ph) == 0);
+        assert(pw == 2u && ph == 1u && dec_rgba[0] == 10u && dec_rgba[4] == 40u);
+        img_sum += (size_t)dec_rgba[1] + (size_t)dec_rgba[5];
+    }
+    double t_img = now_ms() - t0;
+    g_sink += img_sum;
+    printf("BENCH|xeno_img_qoi_png|%.3f|%.0f ops/ms\n", t_img, 1000.0 / (t_img > 0.0 ? t_img : 0.001));
+
+    /* 36. xeno_audio_resample_polyphase (v12.0 #345 48k -> 44.1k Q15) */
+    int16_t a_in[256], a_rs[256];
+    for (int i = 0; i < 256; i++) a_in[i] = (int16_t)(((i * 97) % 16000) - 8000);
+    t0 = now_ms();
+    size_t ars_sum = 0u;
+    for (int i = 0; i < 200; i++) {
+        size_t rn = xeno_audio_resample_polyphase(a_in, 160u, 48000u, 44100u, a_rs, 256u);
+        assert(rn == 147u);
+        ars_sum += rn + (size_t)(int32_t)(a_rs[70] & 0xFFFF);
+    }
+    double t_ars = now_ms() - t0;
+    g_sink += ars_sum;
+    printf("BENCH|xeno_audio_resample_polyphase|%.3f|%.0f ops/ms\n", t_ars, 200.0 / (t_ars > 0.0 ? t_ars : 0.001));
+
+    /* 37. xeno_audio_fft_magnitude (v12.0 #346 256-pt radix-2 FFT) */
+    int16_t f_in[256];
+    float f_db[128];
+    for (int i = 0; i < 256; i++) f_in[i] = ((i / 8) & 1) ? 16000 : -16000; /* 16-sample period -> bin 16 */
+    t0 = now_ms();
+    size_t fft_sum = 0u;
+    for (int i = 0; i < 100; i++) {
+        assert(xeno_audio_fft_magnitude(f_in, 256u, f_db) == 0);
+        size_t pk = 0u;
+        for (size_t k = 1u; k < 128u; k++) {
+            if (f_db[k] > f_db[pk]) pk = k;
+        }
+        assert(pk == 16u);
+        fft_sum += pk;
+    }
+    double t_fft = now_ms() - t0;
+    g_sink += fft_sum;
+    printf("BENCH|xeno_audio_fft_magnitude|%.3f|%.0f ops/ms\n", t_fft, 100.0 / (t_fft > 0.0 ? t_fft : 0.001));
+
+    /* 38. xeno_audio_hpf_aec (v12.0 #357 80 Hz HPF + NLMS AEC) */
+    int16_t aec_ref[256], aec_mic[256], aec_out[256];
+    for (int i = 0; i < 256; i++) {
+        int16_t rv = (int16_t)(((i * 53) % 20000) - 10000);
+        aec_ref[i] = rv;
+        aec_mic[i] = (int16_t)((i >= 3) ? (aec_ref[i - 3] / 2) : 0);
+    }
+    t0 = now_ms();
+    size_t aec_sum = 0u;
+    for (int i = 0; i < 200; i++) {
+        assert(xeno_audio_hpf_aec(aec_mic, aec_ref, 256u, aec_out, 16000u) == 0);
+        uint64_t e_mic = 0u, e_out = 0u;
+        for (int k = 128; k < 256; k++) {
+            int64_t mv = (int64_t)aec_mic[k];
+            int64_t ov = (int64_t)aec_out[k];
+            e_mic += (uint64_t)(mv * mv);
+            e_out += (uint64_t)(ov * ov);
+        }
+        assert(e_out < e_mic);
+        aec_sum += 1u;
+    }
+    double t_aec = now_ms() - t0;
+    g_sink += aec_sum;
+    printf("BENCH|xeno_audio_hpf_aec|%.3f|%.0f ops/ms\n", t_aec, 200.0 / (t_aec > 0.0 ? t_aec : 0.001));
+
+    /* 39. xeno_media_decode_tiles_deque (v12.0 #358 work-stealing tile deque) */
+    size_t enc_t_dq = xeno_media_pack_tiled_image(m_in, mw, mh, mbpp, t_dst, t_cap);
+    assert(enc_t_dq > 0u);
+    xeno_tile_job_t tjobs[16];
+    for (uint32_t ty = 0u; ty < 4u; ty++) {
+        for (uint32_t tx = 0u; tx < 4u; tx++) {
+            size_t ji = (size_t)ty * 4u + (size_t)tx;
+            memset(&tjobs[ji], 0, sizeof(tjobs[ji]));
+            tjobs[ji].tile_x = tx;
+            tjobs[ji].tile_y = ty;
+        }
+    }
+    t0 = now_ms();
+    size_t tdq_sum = 0u;
+    for (int i = 0; i < 15; i++) {
+        int ndec = xeno_media_decode_tiles_deque(t_dst, enc_t_dq, tjobs, 16u, m_out, mw, mh, mbpp);
+        assert(ndec == 16 && memcmp(m_in, m_out, msz) == 0);
+        tdq_sum += (size_t)ndec + (size_t)m_out[(100u * mw + 100u) * 4u];
+    }
+    double t_tdq = now_ms() - t0;
+    g_sink += tdq_sum;
+    printf("BENCH|xeno_media_decode_tiles_deque|%.3f|%.1f MB/s\n", t_tdq, ((double)msz * 15.0 / (1024.0 * 1024.0)) / ((t_tdq > 0.0 ? t_tdq : 0.001) / 1000.0));
+
+    /* 40. xl_bidi_reorder_utf8 (v12.0 #103 UTF-8 Arabic/Hebrew RTL reorder) */
+    const uint8_t bidi_in[] = "abc \xD7\x90\xD7\x91\xD7\x92 123 \xD8\xA7\xD8\xA8 def";
+    const size_t bidi_n = sizeof(bidi_in) - 1u;
+    uint8_t bidi_out[64];
+    t0 = now_ms();
+    size_t bd_sum = 0u;
+    for (int i = 0; i < 5000; i++) {
+        size_t wn = xl_bidi_reorder_utf8(bidi_in, bidi_n, bidi_out, sizeof(bidi_out));
+        assert(wn == bidi_n);
+        bd_sum += wn + (size_t)bidi_out[4] + (size_t)bidi_out[5];
+    }
+    double t_bd = now_ms() - t0;
+    g_sink += bd_sum;
+    printf("BENCH|xl_bidi_reorder_utf8|%.3f|%.0f ops/ms\n", t_bd, 5000.0 / (t_bd > 0.0 ? t_bd : 0.001));
+
+    /* 41. xl_dom_inspect_tree (v12.0 #115 structured JSON DOM dump) */
+    const char *insp_html = "<div class=\"card\" id=\"k\"><span>Hi &amp; \"Yo\"</span></div>";
+    const size_t insp_n = strlen(insp_html);
+    uint8_t insp_out[1024];
+    t0 = now_ms();
+    size_t ins_sum = 0u;
+    for (int i = 0; i < 2000; i++) {
+        size_t jn = xl_dom_inspect_tree((const uint8_t *)insp_html, insp_n, insp_out, sizeof(insp_out));
+        assert(jn > 30u && insp_out[0] == '{' && insp_out[jn - 1u] == '}');
+        ins_sum += jn;
+    }
+    double t_ins = now_ms() - t0;
+    g_sink += ins_sum;
+    printf("BENCH|xl_dom_inspect_tree|%.3f|%.0f ops/ms\n", t_ins, 2000.0 / (t_ins > 0.0 ? t_ins : 0.001));
+
+    /* 42. xl_css_transition (v12.0 #114 cubic-bezier + ARGB lerp) */
+    t0 = now_ms();
+    size_t tr_sum = 0u;
+    for (int i = 0; i < 5000; i++) {
+        float tp = (float)(i % 11) * 0.1f;
+        int tf = i % 5;
+        float tv = xl_css_eval_transition(0.0f, 100.0f, tp, tf);
+        uint32_t col = xl_css_lerp_argb(0xFF000000u, 0xFFFFFFFFu, tp, tf);
+        assert(tv >= -0.01f && tv <= 100.01f);
+        tr_sum += (size_t)(col & 0xFFu);
+    }
+    double t_tr = now_ms() - t0;
+    g_sink += tr_sum;
+    printf("BENCH|xl_css_transition|%.3f|%.0f ops/ms\n", t_tr, 5000.0 / (t_tr > 0.0 ? t_tr : 0.001));
+
+    /* 43. xl_layout_select_paginate_math (v12.0 #113 + #117 + #321) */
+    const char *doc12 = "<style>body{margin:0;padding:0;}p{height:60px;margin:0;}</style><body><p>Hello XENO v12</p><p>Page two</p><p>Col three</p></body>";
+    const size_t doc12_n = strlen(doc12);
+    const char *tex12 = "\\frac{a+b}{\\sqrt{x^2+y_1}}+\\pi\\Sigma";
+    const size_t tex12_n = strlen(tex12);
+    uint8_t sel_out[128];
+    xl_page_col_t pcols[16];
+    xl_math_box_t mboxes[64];
+    t0 = now_ms();
+    size_t spm_sum = 0u;
+    for (int i = 0; i < 200; i++) {
+        size_t sn = xl_layout_select_text_range((const uint8_t *)doc12, doc12_n, 0.0f, 0.0f, 200.0f, 20.0f, 400.0f, 300.0f, sel_out, sizeof(sel_out));
+        size_t pn = xl_layout_paginate_columns((const uint8_t *)doc12, doc12_n, 420.0f, 90.0f, 2u, 20.0f, pcols, 16u);
+        size_t mn = xl_math_layout_expr((const uint8_t *)tex12, tex12_n, mboxes, 64u);
+        assert(sn > 0u && pn >= 2u && mn >= 10u);
+        spm_sum += sn + pn + mn;
+    }
+    double t_spm = now_ms() - t0;
+    g_sink += spm_sum;
+    printf("BENCH|xl_layout_select_paginate_math|%.3f|%.0f ops/ms\n", t_spm, 200.0 / (t_spm > 0.0 ? t_spm : 0.001));
+
     free(t_dst); free(t_tile); free(fb_ref); free(fb_dirty);
     free(html); free(dom_out); free(css); free(css_out); free(fb);
     free(sh_out); free(m_in); free(m_out); free(m_dst);

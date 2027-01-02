@@ -3096,3 +3096,80 @@ XENO_KERNEL_API int xl_css_parse_transform(
     if (sy_out) *sy_out = sy;
     return 1;
 }
+
+/* =========================================================================
+ * v12.0 #114 — CSS transition timing curve (zero-libm cubic-bezier) & ARGB lerp
+ * ========================================================================= */
+static double xc_bezier_coord(double u, double p1, double p2) {
+    double inv = 1.0 - u;
+    return 3.0 * inv * inv * u * p1 + 3.0 * inv * u * u * p2 + u * u * u;
+}
+
+static double xc_bezier_deriv(double u, double p1, double p2) {
+    double inv = 1.0 - u;
+    return 3.0 * inv * inv * p1 + 6.0 * inv * u * (p2 - p1) + 3.0 * u * u * (1.0 - p2);
+}
+
+static double xc_eval_cubic_bezier(double t, double x1, double y1, double x2, double y2) {
+    double lo = 0.0, hi = 1.0, u = t;
+    for (int i = 0; i < 12; i++) {
+        double x = xc_bezier_coord(u, x1, x2);
+        double err = x - t;
+        if (err > -1e-7 && err < 1e-7) break;
+        if (err < 0.0) lo = u;
+        else hi = u;
+        double dx = xc_bezier_deriv(u, x1, x2);
+        if (dx > 1e-6) {
+            double cand = u - err / dx;
+            u = (cand > lo && cand < hi) ? cand : (0.5 * (lo + hi));
+        } else {
+            u = 0.5 * (lo + hi);
+        }
+    }
+    return xc_bezier_coord(u, y1, y2);
+}
+
+static double xc_ease_progress(float progress, int timing_fn) {
+    if (progress != progress || progress <= 0.0f) return 0.0;
+    if (progress >= 1.0f) return 1.0;
+    double t = (double)progress;
+    switch (timing_fn) {
+    case XL_TIMING_EASE:        return xc_eval_cubic_bezier(t, 0.25, 0.1, 0.25, 1.0);
+    case XL_TIMING_EASE_IN:     return xc_eval_cubic_bezier(t, 0.42, 0.0, 1.0, 1.0);
+    case XL_TIMING_EASE_OUT:    return xc_eval_cubic_bezier(t, 0.0, 0.0, 0.58, 1.0);
+    case XL_TIMING_EASE_IN_OUT: return xc_eval_cubic_bezier(t, 0.42, 0.0, 0.58, 1.0);
+    default:                    return t;
+    }
+}
+
+XENO_KERNEL_API float xl_css_eval_transition(
+    float from_val,
+    float to_val,
+    float progress,
+    int timing_fn
+) {
+    if (!xc_is_finite_f(from_val) || !xc_is_finite_f(to_val)) return from_val;
+    if (progress != progress) return from_val;
+    double e = xc_ease_progress(progress, timing_fn);
+    return (float)((double)from_val + ((double)to_val - (double)from_val) * e);
+}
+
+XENO_KERNEL_API uint32_t xl_css_lerp_argb(
+    uint32_t from_argb,
+    uint32_t to_argb,
+    float progress,
+    int timing_fn
+) {
+    if (progress != progress) return from_argb;
+    double e = xc_ease_progress(progress, timing_fn);
+    uint32_t out = 0u;
+    for (int sh = 0; sh <= 24; sh += 8) {
+        double c0 = (double)((from_argb >> sh) & 0xFFu);
+        double c1 = (double)((to_argb >> sh) & 0xFFu);
+        double v = c0 + (c1 - c0) * e;
+        if (v < 0.0) v = 0.0;
+        else if (v > 255.0) v = 255.0;
+        out |= ((uint32_t)(v + 0.5) & 0xFFu) << sh;
+    }
+    return out;
+}

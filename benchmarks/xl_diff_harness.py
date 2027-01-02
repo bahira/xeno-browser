@@ -233,13 +233,192 @@ def _render_once(
     return fb.raw, painted, int(vis.value), elapsed_ms
 
 
-def run_harness(out_dir: str, width: int, height: int) -> int:
+def _paeth(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+
+def _decode_png_rgba(data: bytes) -> tuple[bytes, int, int]:
+    if len(data) < 33 or data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("Invalid PNG signature")
+    pos = 8
+    w = h = bpp = 0
+    saw_ihdr = saw_iend = False
+    idat = bytearray()
+    while pos < len(data):
+        if len(data) - pos < 12:
+            raise ValueError("Truncated PNG chunk")
+        clen = struct.unpack(">I", data[pos : pos + 4])[0]
+        ctype = data[pos + 4 : pos + 8]
+        cdata = data[pos + 8 : pos + 8 + clen]
+        if len(cdata) != clen:
+            raise ValueError("Truncated PNG payload")
+        stored_crc = struct.unpack(">I", data[pos + 8 + clen : pos + 12 + clen])[0]
+        if (zlib.crc32(ctype + cdata) & 0xFFFFFFFF) != stored_crc:
+            raise ValueError(f"PNG CRC mismatch in {ctype!r}")
+        pos += 12 + clen
+        if ctype == b"IHDR":
+            w, h, bd, ct, comp, flt, ilace = struct.unpack(">IIBBBBB", cdata)
+            if bd != 8 or ct not in (2, 6) or comp != 0 or flt != 0 or ilace != 0:
+                raise ValueError("Unsupported PNG IHDR format")
+            bpp = 4 if ct == 6 else 3
+            saw_ihdr = True
+        elif ctype == b"IDAT":
+            idat.extend(cdata)
+        elif ctype == b"IEND":
+            saw_iend = True
+            break
+    if not saw_ihdr or not saw_iend:
+        raise ValueError("Missing IHDR or IEND")
+    raw = zlib.decompress(bytes(idat))
+    row_bytes = w * bpp
+    expected = h * (1 + row_bytes)
+    if len(raw) != expected:
+        raise ValueError("Unexpected PNG raw size")
+    out = bytearray(w * h * 4)
+    prev = bytearray(row_bytes)
+    for y in range(h):
+        rstart = y * (1 + row_bytes)
+        ftype = raw[rstart]
+        cur = bytearray(raw[rstart + 1 : rstart + 1 + row_bytes])
+        if ftype == 1:
+            for x in range(bpp, row_bytes):
+                cur[x] = (cur[x] + cur[x - bpp]) & 0xFF
+        elif ftype == 2:
+            for x in range(row_bytes):
+                cur[x] = (cur[x] + prev[x]) & 0xFF
+        elif ftype == 3:
+            for x in range(row_bytes):
+                a = cur[x - bpp] if x >= bpp else 0
+                cur[x] = (cur[x] + ((a + prev[x]) >> 1)) & 0xFF
+        elif ftype == 4:
+            for x in range(row_bytes):
+                a = cur[x - bpp] if x >= bpp else 0
+                c = prev[x - bpp] if x >= bpp else 0
+                cur[x] = (cur[x] + _paeth(a, prev[x], c)) & 0xFF
+        elif ftype != 0:
+            raise ValueError(f"Invalid PNG filter {ftype}")
+        dst_off = y * w * 4
+        if bpp == 4:
+            out[dst_off : dst_off + w * 4] = cur
+        else:
+            for x in range(w):
+                out[dst_off + x * 4 : dst_off + x * 4 + 4] = bytes((cur[x * 3], cur[x * 3 + 1], cur[x * 3 + 2], 255))
+        prev = cur
+    return bytes(out), w, h
+
+
+def _srgb_to_lab(r: int, g: int, b: int) -> tuple[float, float, float]:
+    def _lin(u: int) -> float:
+        s = u / 255.0
+        return s / 12.92 if s <= 0.04045 else ((s + 0.055) / 1.055) ** 2.4
+
+    def _f(t: float) -> float:
+        return t ** (1.0 / 3.0) if t > 0.008856 else (7.787 * t + 16.0 / 116.0)
+
+    lr, lg, lb = _lin(r), _lin(g), _lin(b)
+    x = (0.4124564 * lr + 0.3575761 * lg + 0.1804375 * lb) / 0.95047
+    y = 0.2126729 * lr + 0.7151522 * lg + 0.0721750 * lb
+    z = (0.0193339 * lr + 0.1191920 * lg + 0.9503041 * lb) / 1.08883
+    fx, fy, fz = _f(x), _f(y), _f(z)
+    return (116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz))
+
+
+def compute_ssim_rgba(img_a: bytes, img_b: bytes, width: int, height: int) -> float:
+    """Compute mean luminance SSIM over 8x8 blocks for two RGBA8 images."""
+    need = width * height * 4
+    if width <= 0 or height <= 0 or len(img_a) < need or len(img_b) < need:
+        raise ValueError("Invalid RGBA8 image dimensions or buffer size")
+    if img_a[:need] == img_b[:need]:
+        return 1.0
+    lum_a = [0.299 * img_a[i] + 0.587 * img_a[i + 1] + 0.114 * img_a[i + 2] for i in range(0, need, 4)]
+    lum_b = [0.299 * img_b[i] + 0.587 * img_b[i + 1] + 0.114 * img_b[i + 2] for i in range(0, need, 4)]
+    c1 = (0.01 * 255.0) ** 2
+    c2 = (0.03 * 255.0) ** 2
+    bs = 8
+    total = 0.0
+    blocks = 0
+    for y0 in range(0, height, bs):
+        y1 = min(height, y0 + bs)
+        for x0 in range(0, width, bs):
+            x1 = min(width, x0 + bs)
+            n = (y1 - y0) * (x1 - x0)
+            sa = sb = 0.0
+            for y in range(y0, y1):
+                row = y * width
+                for x in range(x0, x1):
+                    sa += lum_a[row + x]
+                    sb += lum_b[row + x]
+            ma = sa / n
+            mb = sb / n
+            va = vb = cov = 0.0
+            for y in range(y0, y1):
+                row = y * width
+                for x in range(x0, x1):
+                    da = lum_a[row + x] - ma
+                    db = lum_b[row + x] - mb
+                    va += da * da
+                    vb += db * db
+                    cov += da * db
+            denom_n = max(1, n - 1)
+            va /= denom_n
+            vb /= denom_n
+            cov /= denom_n
+            num = (2.0 * ma * mb + c1) * (2.0 * cov + c2)
+            den = (ma * ma + mb * mb + c1) * (va + vb + c2)
+            total += num / den
+            blocks += 1
+    return total / max(1, blocks)
+
+
+def compute_delta_e(img_a: bytes, img_b: bytes, width: int, height: int) -> float:
+    """Compute mean CIE76 Delta-E color difference between two RGBA8 images."""
+    need = width * height * 4
+    if width <= 0 or height <= 0 or len(img_a) < need or len(img_b) < need:
+        raise ValueError("Invalid RGBA8 image dimensions or buffer size")
+    if img_a[:need] == img_b[:need]:
+        return 0.0
+    total = 0.0
+    n_px = width * height
+    for i in range(0, need, 4):
+        if (
+            img_a[i] == img_b[i]
+            and img_a[i + 1] == img_b[i + 1]
+            and img_a[i + 2] == img_b[i + 2]
+        ):
+            continue
+        l1, a1, b1 = _srgb_to_lab(img_a[i], img_a[i + 1], img_a[i + 2])
+        l2, a2, b2 = _srgb_to_lab(img_b[i], img_b[i + 1], img_b[i + 2])
+        dl, da, db = l1 - l2, a1 - a2, b1 - b2
+        total += (dl * dl + da * da + db * db) ** 0.5
+    return total / max(1, n_px)
+
+
+def run_harness(
+    out_dir: str,
+    width: int,
+    height: int,
+    compare_dir: str = "",
+    min_ssim: float = 0.99,
+    max_delta_e: float = 2.0,
+) -> int:
     lib = _load_layout_lib()
     media_lib = _load_media_lib()
     os.makedirs(out_dir, exist_ok=True)
 
     print(f"XL-Diff Harness | viewport={width}x{height} | out_dir={out_dir}")
-    print(f"{'PAGE':<22} {'BOXES':>6} {'VIS':>5} {'COV%':>7} {'MS':>8} {'DET':>5}  SHA256")
+    hdr = f"{'PAGE':<22} {'BOXES':>6} {'VIS':>5} {'COV%':>7} {'MS':>8} {'DET':>5}"
+    if compare_dir:
+        hdr += f" {'SSIM':>7} {'dE':>7} {'REG':>5}"
+    hdr += "  SHA256"
+    print(hdr)
 
     failures = 0
     for name, html, css in CORPUS:
@@ -269,18 +448,42 @@ def run_harness(out_dir: str, width: int, height: int) -> int:
                     with open(xmg_path, "wb") as fh:
                         fh.write(dst.raw[:packed_n])
 
-        print(f"{name:<22} {painted1:>6} {vis1:>5} {cov:>6.2f}% {ms1:>7.2f} {'OK' if det else 'FAIL':>5}  {sha1[:16]}")
+        line = f"{name:<22} {painted1:>6} {vis1:>5} {cov:>6.2f}% {ms1:>7.2f} {'OK' if det else 'FAIL':>5}"
+        if compare_dir:
+            base_png = os.path.join(compare_dir, f"{stem}.png")
+            if not os.path.isfile(base_png):
+                failures += 1
+                line += f" {'MISSING':>7} {'-':>7} {'FAIL':>5}"
+            else:
+                with open(base_png, "rb") as fh:
+                    base_raw, bw, bh = _decode_png_rgba(fh.read())
+                if bw != width or bh != height:
+                    failures += 1
+                    line += f" {'DIM':>7} {'-':>7} {'FAIL':>5}"
+                else:
+                    ssim = compute_ssim_rgba(base_raw, raw1, width, height)
+                    de = compute_delta_e(base_raw, raw1, width, height)
+                    reg_ok = ssim >= min_ssim and de <= max_delta_e
+                    if not reg_ok:
+                        failures += 1
+                    line += f" {ssim:>7.4f} {de:>7.3f} {'OK' if reg_ok else 'FAIL':>5}"
+        line += f"  {sha1[:16]}"
+        print(line)
 
     if failures > 0:
-        print(f"HARNESS_FAILED|failures={failures}", file=sys.stderr)
+        tag = "COMPARE_FAILED" if compare_dir else "HARNESS_FAILED"
+        print(f"{tag}|failures={failures}", file=sys.stderr)
         return 1
-    print("ALL_PAGES_OK")
+    print("COMPARE_OK" if compare_dir else "ALL_PAGES_OK")
     return 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="XL-Engine P6 visual regression & determinism harness")
     parser.add_argument("--out-dir", default="", help="Output directory for PNG/XMG2 snapshots")
+    parser.add_argument("--compare-dir", default="", help="Baseline PNG directory for SSIM/Delta-E regression gate")
+    parser.add_argument("--min-ssim", type=float, default=0.99, help="Minimum SSIM threshold")
+    parser.add_argument("--max-delta-e", type=float, default=2.0, help="Maximum mean CIE76 Delta-E threshold")
     parser.add_argument("--width", type=int, default=960, help="Viewport width")
     parser.add_argument("--height", type=int, default=540, help="Viewport height")
     args = parser.parse_args()
@@ -290,10 +493,24 @@ def main() -> int:
         return 2
 
     if args.out_dir:
-        return run_harness(args.out_dir, args.width, args.height)
+        return run_harness(
+            args.out_dir,
+            args.width,
+            args.height,
+            compare_dir=args.compare_dir,
+            min_ssim=args.min_ssim,
+            max_delta_e=args.max_delta_e,
+        )
 
     with tempfile.TemporaryDirectory(prefix="xeno_xl_diff_") as tmpdir:
-        return run_harness(tmpdir, args.width, args.height)
+        return run_harness(
+            tmpdir,
+            args.width,
+            args.height,
+            compare_dir=args.compare_dir,
+            min_ssim=args.min_ssim,
+            max_delta_e=args.max_delta_e,
+        )
 
 
 if __name__ == "__main__":

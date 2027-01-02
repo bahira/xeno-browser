@@ -34,6 +34,42 @@ XENO_KERNEL_API size_t xl_xvm_pick_victim(
     float now_tick
 );
 
+/* v12.0 #341 Monotonic bump-arena allocator */
+typedef struct {
+    uint8_t *base;
+    size_t cap;
+    size_t off;
+    size_t peak;
+    size_t allocs;
+} xl_arena_t;
+
+XENO_KERNEL_API int xl_arena_init(xl_arena_t *a, uint8_t *buf, size_t cap);
+XENO_KERNEL_API void *xl_arena_alloc(xl_arena_t *a, size_t size, size_t align);
+XENO_KERNEL_API void xl_arena_reset(xl_arena_t *a);
+
+/* v12.0 #349 Portable huge-page hint helper (safe fallback) */
+XENO_KERNEL_API int xl_arena_hint_hugepages(void *ptr, size_t len);
+
+/* v12.0 #101 Minimal JS-subset interpreter (fuel cap 100k ops) */
+XENO_KERNEL_API int xl_js_eval(
+    const uint8_t *src,
+    size_t src_len,
+    uint8_t *dom_buf,
+    size_t dom_cap,
+    uint8_t *out_buf,
+    size_t out_cap
+);
+
+/* v12.0 #119 Minimal WebAssembly MVP (\0asm v1) binary interpreter */
+XENO_KERNEL_API int xl_wasm_run(
+    const uint8_t *wasm_bytes,
+    size_t wasm_len,
+    const char *func_name,
+    int32_t arg0,
+    int32_t arg1,
+    int32_t *out_result
+);
+
 /* kernels/xl_html_shield.c */
 XENO_KERNEL_API size_t xl_html_shield_strip_bounded(
     const uint8_t *html,
@@ -78,6 +114,22 @@ XENO_KERNEL_API size_t xl_dom_query_selector_all(
     size_t sel_n,
     uint32_t *offsets_out,
     size_t cap
+);
+
+/* v12.0 #103 UTF-8 bidi reorder (Arabic/Hebrew RTL run reversal) */
+XENO_KERNEL_API size_t xl_bidi_reorder_utf8(
+    const uint8_t *in_utf8,
+    size_t in_len,
+    uint8_t *out_utf8,
+    size_t out_cap
+);
+
+/* v12.0 #115 Structured JSON DOM inspector tree dump */
+XENO_KERNEL_API size_t xl_dom_inspect_tree(
+    const uint8_t *html,
+    size_t html_len,
+    uint8_t *out_json,
+    size_t out_cap
 );
 
 /* kernels/xl_css.c */
@@ -219,6 +271,27 @@ XENO_KERNEL_API int xl_css_parse_transform(
     float *ty_out,
     float *sx_out,
     float *sy_out
+);
+
+/* v12.0 #114 CSS transition timing & ARGB color interpolation */
+#define XL_TIMING_LINEAR      0
+#define XL_TIMING_EASE        1
+#define XL_TIMING_EASE_IN     2
+#define XL_TIMING_EASE_OUT    3
+#define XL_TIMING_EASE_IN_OUT 4
+
+XENO_KERNEL_API float xl_css_eval_transition(
+    float from_val,
+    float to_val,
+    float progress,
+    int timing_fn
+);
+
+XENO_KERNEL_API uint32_t xl_css_lerp_argb(
+    uint32_t from_argb,
+    uint32_t to_argb,
+    float progress,
+    int timing_fn
 );
 
 /* kernels/xl_paint.c — colors are packed 0xAARRGGBB, framebuffer is premultiplied RGBA8 bytes */
@@ -516,6 +589,62 @@ XENO_KERNEL_API int32_t xl_layout_hit_test(
     float py
 );
 
+/* v12.0 #113 Canvas text selection hit-test */
+XENO_KERNEL_API size_t xl_layout_select_text_range(
+    const uint8_t *html,
+    size_t html_len,
+    float x0,
+    float y0,
+    float x1,
+    float y1,
+    float vw,
+    float vh,
+    uint8_t *out_buf,
+    size_t out_cap
+);
+
+/* v12.0 #117 Multi-column e-book pagination */
+typedef struct {
+    float x;
+    float y;
+    float w;
+    float h;
+    uint32_t page_idx;
+    uint32_t col_idx;
+    uint32_t box_start;
+    uint32_t box_count;
+} xl_page_col_t;
+
+XENO_KERNEL_API size_t xl_layout_paginate_columns(
+    const uint8_t *html,
+    size_t html_len,
+    float vw,
+    float vh,
+    uint32_t col_count,
+    float col_gap,
+    xl_page_col_t *out_pages,
+    size_t max_pages
+);
+
+/* v12.0 #321 Pure C99 LaTeX math typesetter (\frac, ^, _, \sqrt, Greek) */
+typedef struct {
+    float x;
+    float y;
+    float w;
+    float h;
+    float font_scale;
+    uint8_t kind;      /* 0=text, 1=frac_bar, 2=sqrt_rad, 3=sqrt_bar */
+    uint8_t text_len;
+    uint8_t text[16];
+} xl_math_box_t;
+
+XENO_KERNEL_API size_t xl_math_layout_expr(
+    const uint8_t *tex,
+    size_t tex_len,
+    xl_math_box_t *out_boxes,
+    size_t max_boxes
+);
+
 /* kernels/xeno_media_codec.c */
 XENO_KERNEL_API size_t xeno_media_image_bound(uint32_t w, uint32_t h, uint32_t bpp);
 
@@ -643,6 +772,81 @@ XENO_KERNEL_API int xeno_media_h264_bipred_conv3x3(
     int32_t shift_r,
     int32_t offset,
     uint8_t *out_plane
+);
+
+/* v12.0 #110 Pure C99 QOI & stored-DEFLATE PNG decoders */
+XENO_KERNEL_API int xeno_img_decode_qoi(
+    const uint8_t *src,
+    size_t src_len,
+    uint8_t *out_rgba,
+    size_t out_cap,
+    uint32_t *w_out,
+    uint32_t *h_out
+);
+
+XENO_KERNEL_API int xeno_img_decode_png_stored(
+    const uint8_t *src,
+    size_t src_len,
+    uint8_t *out_rgba,
+    size_t out_cap,
+    uint32_t *w_out,
+    uint32_t *h_out
+);
+
+/* v12.0 #345 Zero-libm windowed-sinc polyphase PCM16 resampler */
+XENO_KERNEL_API size_t xeno_audio_resample_polyphase(
+    const int16_t *in_pcm,
+    size_t in_n,
+    uint32_t in_rate,
+    uint32_t out_rate,
+    int16_t *out_pcm,
+    size_t out_cap
+);
+
+/* v12.0 #346 Zero-libm radix-2 FFT + Hann window (power-of-2 up to 1024; writes n_fft/2 dB bins) */
+XENO_KERNEL_API int xeno_audio_fft_magnitude(
+    const int16_t *in_pcm,
+    size_t n_fft,
+    float *out_db
+);
+
+/* v12.0 #357 80 Hz biquad HPF + NLMS adaptive echo canceller */
+XENO_KERNEL_API int xeno_audio_hpf_aec(
+    const int16_t *mic_pcm,
+    const int16_t *ref_pcm,
+    size_t n,
+    int16_t *out_pcm,
+    uint32_t sample_rate
+);
+
+/* v12.0 #358 Bounded work-stealing tile job deque + XMT1 batch decoder */
+typedef struct {
+    uint32_t tile_x;
+    uint32_t tile_y;
+    uint32_t out_w;
+    uint32_t out_h;
+    uint32_t bpp;
+    int32_t status;
+} xeno_tile_job_t;
+
+#define XENO_TILE_DEQUE_CAP 256u
+
+typedef struct {
+    xeno_tile_job_t items[XENO_TILE_DEQUE_CAP];
+    uint32_t head;
+    uint32_t tail;
+    uint32_t count;
+} xeno_tile_deque_t;
+
+XENO_KERNEL_API int xeno_media_decode_tiles_deque(
+    const uint8_t *xmt_src,
+    size_t xmt_len,
+    xeno_tile_job_t *jobs,
+    size_t n_jobs,
+    uint8_t *out_pixels,
+    uint32_t out_w,
+    uint32_t out_h,
+    uint32_t bpp
 );
 
 #ifdef __cplusplus

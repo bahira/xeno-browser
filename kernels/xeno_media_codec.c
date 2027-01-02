@@ -29,6 +29,12 @@
 #include <intrin.h>
 #endif
 
+#if defined(__AVX2__) && !defined(__FTLC__)
+#include <immintrin.h>
+#elif (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(__FTLC__)
+#include <arm_neon.h>
+#endif
+
 #include "xeno_kernels.h"
 
 #define XM_TLOG             11u
@@ -1317,7 +1323,69 @@ XENO_KERNEL_API int xeno_media_h264_bipred_conv3x3(
         size_t row_m = ym * w;
         size_t row_c = y * w;
         size_t row_p = yp * w;
-        for (size_t x = 0u; x < w; x++) {
+        size_t x = 0u;
+#if defined(__AVX2__) && !defined(__FTLC__)
+        if (w >= 10u && w0 >= -1000 && w0 <= 1000 && w1 >= -1000 && w1 <= 1000 &&
+            offset >= -10000 && offset <= 10000) {
+            /* Edge x == 0 via scalar */
+            {
+                int64_t p0 = (int64_t)in_plane[row_c];
+                int32_t sum8 =
+                    (int32_t)in_plane[row_m] + (int32_t)in_plane[row_m] + (int32_t)in_plane[row_m + 1u] +
+                    (int32_t)in_plane[row_c] + (int32_t)in_plane[row_c + 1u] +
+                    (int32_t)in_plane[row_p] + (int32_t)in_plane[row_p] + (int32_t)in_plane[row_p + 1u];
+                int64_t p1 = (int64_t)((sum8 + 4) >> 3);
+                int64_t acc = lw0 * p0 + lw1 * p1 + rnd;
+                int64_t val = (shift_r == 0) ? acc :
+                    (acc >= 0 ? (int64_t)((uint64_t)acc >> (unsigned)shift_r)
+                              : -((int64_t)(((uint64_t)(-(acc + 1))) >> (unsigned)shift_r)) - 1);
+                int64_t ov = val + loff;
+                out_plane[row_c] = (uint8_t)(ov < 0 ? 0 : (ov > 255 ? 255 : ov));
+            }
+            const __m256i vw0 = _mm256_set1_epi32(w0);
+            const __m256i vw1 = _mm256_set1_epi32(w1);
+            const __m256i vrnd = _mm256_set1_epi32((int32_t)rnd);
+            const __m256i voff = _mm256_set1_epi32(offset);
+            const __m256i v4 = _mm256_set1_epi32(4);
+            const __m256i v0 = _mm256_setzero_si256();
+            const __m256i v255 = _mm256_set1_epi32(255);
+            const __m128i vsh = _mm_cvtsi32_si128(shift_r);
+            x = 1u;
+            for (; x + 8u < w; x += 8u) {
+                __m256i m_l = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(const void *)(in_plane + row_m + x - 1u)));
+                __m256i m_c = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(const void *)(in_plane + row_m + x)));
+                __m256i m_r = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(const void *)(in_plane + row_m + x + 1u)));
+                __m256i c_l = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(const void *)(in_plane + row_c + x - 1u)));
+                __m256i c_c = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(const void *)(in_plane + row_c + x)));
+                __m256i c_r = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(const void *)(in_plane + row_c + x + 1u)));
+                __m256i p_l = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(const void *)(in_plane + row_p + x - 1u)));
+                __m256i p_c = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(const void *)(in_plane + row_p + x)));
+                __m256i p_r = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(const void *)(in_plane + row_p + x + 1u)));
+                __m256i s8 = _mm256_add_epi32(
+                    _mm256_add_epi32(_mm256_add_epi32(m_l, m_c), _mm256_add_epi32(m_r, c_l)),
+                    _mm256_add_epi32(_mm256_add_epi32(c_r, p_l), _mm256_add_epi32(p_c, p_r))
+                );
+                __m256i p1 = _mm256_srli_epi32(_mm256_add_epi32(s8, v4), 3);
+                __m256i acc = _mm256_add_epi32(
+                    _mm256_add_epi32(_mm256_mullo_epi32(vw0, c_c), _mm256_mullo_epi32(vw1, p1)),
+                    vrnd
+                );
+                __m256i val = (shift_r == 0) ? acc : _mm256_sra_epi32(acc, vsh);
+                __m256i ov = _mm256_add_epi32(val, voff);
+                ov = _mm256_min_epi32(_mm256_max_epi32(ov, v0), v255);
+                __m128i p16 = _mm_packus_epi32(_mm256_castsi256_si128(ov), _mm256_extracti128_si256(ov, 1));
+                __m128i p8 = _mm_packus_epi16(p16, p16);
+                _mm_storel_epi64((__m128i *)(void *)(out_plane + row_c + x), p8);
+            }
+        }
+#elif (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(__FTLC__)
+        if (w >= 6u && w0 >= -1000 && w0 <= 1000 && w1 >= -1000 && w1 <= 1000 &&
+            offset >= -10000 && offset <= 10000) {
+            /* Edge x == 0 via scalar loop fallback at end if needed; handle here */
+            x = 0u;
+        }
+#endif
+        for (; x < w; x++) {
             size_t xm = (x > 0u) ? (x - 1u) : 0u;
             size_t xp = (x + 1u < w) ? (x + 1u) : (w - 1u);
             /* Center pixel as p0; 4-neighbor + diagonal mean as p1 (exact integer 3x3) */
@@ -1599,4 +1667,646 @@ XENO_KERNEL_API int xeno_media_unpack_tile_delta(
     if (h_out) *h_out = h;
     if (bpp_out) *bpp_out = bpp;
     return 0;
+}
+
+/* =========================================================================
+ * v12.0 Zero-libm double math helpers (used by resampler, FFT, HPF+AEC)
+ * ========================================================================= */
+static double xm_fabs_d(double x) { return (x < 0.0) ? -x : x; }
+
+static double xm_sqrt_d(double x) {
+    if (!(x > 0.0)) return 0.0;
+    uint64_t bits = 0u;
+    memcpy(&bits, &x, sizeof(bits));
+    bits = (bits >> 1) + 0x1FF8000000000000ULL;
+    double g = 0.0;
+    memcpy(&g, &bits, sizeof(g));
+    for (int i = 0; i < 6; i++) g = 0.5 * (g + x / g);
+    return g;
+}
+
+/* Pure-C99 sin(pi * t) for any finite t (zero libm). */
+static double xm_sin_pi_d(double t) {
+    double sign = 1.0;
+    if (t < 0.0) { t = -t; sign = -1.0; }
+    /* Reduce t modulo 2.0 */
+    int64_t k = (int64_t)(t * 0.5);
+    t -= (double)k * 2.0;
+    if (t >= 2.0) t -= 2.0;
+    if (t < 0.0) t += 2.0;
+    if (t > 1.0) { t -= 1.0; sign = -sign; }
+    if (t > 0.5) t = 1.0 - t;
+    double x = t * 3.14159265358979323846;
+    double x2 = x * x;
+    double s = x;
+    double term = x;
+    for (int n = 1; n <= 7; n++) {
+        term *= -x2 / (double)((2 * n) * (2 * n + 1));
+        s += term;
+    }
+    return sign * s;
+}
+
+static double xm_cos_pi_d(double t) {
+    return xm_sin_pi_d(t + 0.5);
+}
+
+/* Pure-C99 log10(x) for x > 0 via IEEE-754 exponent split + atanh series. */
+static double xm_log10_d(double x) {
+    if (!(x > 0.0)) return -120.0;
+    uint64_t bits = 0u;
+    memcpy(&bits, &x, sizeof(bits));
+    int exp2 = (int)((bits >> 52) & 0x7FFu) - 1023;
+    bits = (bits & 0x000FFFFFFFFFFFFFULL) | 0x3FF0000000000000ULL;
+    double m = 0.0;
+    memcpy(&m, &bits, sizeof(m));
+    if (m > 1.4142135623730950488) { m *= 0.5; exp2++; }
+    double y = (m - 1.0) / (m + 1.0);
+    double y2 = y * y;
+    double ln_m = 0.0;
+    double p = y;
+    for (int k = 0; k < 10; k++) {
+        ln_m += p / (double)(2 * k + 1);
+        p *= y2;
+    }
+    ln_m *= 2.0;
+    double ln_x = ln_m + (double)exp2 * 0.69314718055994530942;
+    return ln_x * 0.43429448190325182765;
+}
+
+static uint32_t xm_get_u32_be(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8)  | (uint32_t)p[3];
+}
+
+static uint32_t xm_adler32(const uint8_t *data, size_t n) {
+    uint32_t a = 1u, b = 0u;
+    size_t i = 0u;
+    while (i < n) {
+        size_t chunk = (n - i > 5552u) ? 5552u : (n - i);
+        for (size_t k = 0u; k < chunk; k++) {
+            a += data[i + k];
+            b += a;
+        }
+        a %= 65521u;
+        b %= 65521u;
+        i += chunk;
+    }
+    return (b << 16) | a;
+}
+
+/* =========================================================================
+ * v12.0 #110 — Pure C99 QOI & stored-DEFLATE PNG decoders
+ * ========================================================================= */
+XENO_KERNEL_API int xeno_img_decode_qoi(
+    const uint8_t *src,
+    size_t src_len,
+    uint8_t *out_rgba,
+    size_t out_cap,
+    uint32_t *w_out,
+    uint32_t *h_out
+) {
+    if (!src || !out_rgba || src_len < 22u) return -1;
+    if (src[0] != 'q' || src[1] != 'o' || src[2] != 'i' || src[3] != 'f') return -2;
+    uint32_t w = xm_get_u32_be(src + 4);
+    uint32_t h = xm_get_u32_be(src + 8);
+    uint8_t ch = src[12];
+    uint8_t cs = src[13];
+    if (w == 0u || h == 0u || (ch != 3u && ch != 4u) || cs > 1u) return -3;
+    size_t out_bytes = 0u;
+    if (!xm_image_bytes(w, h, 4u, NULL, &out_bytes)) return -3;
+    if (out_bytes > out_cap) return -4;
+
+    static const uint8_t end_mark[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 1u};
+    if (memcmp(src + src_len - 8u, end_mark, 8u) != 0) return -5;
+    size_t limit = src_len - 8u;
+    size_t p = 14u;
+
+    uint8_t idx_lut[64][4];
+    memset(idx_lut, 0, sizeof(idx_lut));
+    uint8_t r = 0u, g = 0u, b = 0u, a = 255u;
+    size_t px = 0u, total_px = (size_t)w * (size_t)h;
+    int run = 0;
+
+    while (px < total_px) {
+        if (run > 0) {
+            run--;
+        } else {
+            if (p >= limit) return -5;
+            uint8_t tag = src[p++];
+            if (tag == 0xFEu) {
+                if (limit - p < 3u) return -5;
+                r = src[p++]; g = src[p++]; b = src[p++];
+            } else if (tag == 0xFFu) {
+                if (limit - p < 4u) return -5;
+                r = src[p++]; g = src[p++]; b = src[p++]; a = src[p++];
+            } else {
+                uint8_t op = tag & 0xC0u;
+                if (op == 0x00u) {
+                    uint8_t hi = tag & 0x3Fu;
+                    r = idx_lut[hi][0]; g = idx_lut[hi][1]; b = idx_lut[hi][2]; a = idx_lut[hi][3];
+                } else if (op == 0x40u) {
+                    r = (uint8_t)(r + ((tag >> 4) & 3u) - 2u);
+                    g = (uint8_t)(g + ((tag >> 2) & 3u) - 2u);
+                    b = (uint8_t)(b + (tag & 3u) - 2u);
+                } else if (op == 0x80u) {
+                    if (p >= limit) return -5;
+                    uint8_t b2 = src[p++];
+                    int vg = (int)(tag & 0x3Fu) - 32;
+                    r = (uint8_t)(r + vg - 8 + (int)((b2 >> 4) & 0x0Fu));
+                    g = (uint8_t)(g + vg);
+                    b = (uint8_t)(b + vg - 8 + (int)(b2 & 0x0Fu));
+                } else {
+                    run = (int)(tag & 0x3Fu);
+                }
+            }
+            uint32_t hi = ((uint32_t)r * 3u + (uint32_t)g * 5u + (uint32_t)b * 7u + (uint32_t)a * 11u) & 63u;
+            idx_lut[hi][0] = r; idx_lut[hi][1] = g; idx_lut[hi][2] = b; idx_lut[hi][3] = a;
+        }
+        size_t o = px * 4u;
+        out_rgba[o + 0u] = r;
+        out_rgba[o + 1u] = g;
+        out_rgba[o + 2u] = b;
+        out_rgba[o + 3u] = a;
+        px++;
+    }
+    if (run != 0 || p != limit) return -5;
+    if (w_out) *w_out = w;
+    if (h_out) *h_out = h;
+    return 0;
+}
+
+static uint8_t xm_paeth(uint8_t a, uint8_t b, uint8_t c) {
+    int p = (int)a + (int)b - (int)c;
+    int pa = p - (int)a; if (pa < 0) pa = -pa;
+    int pb = p - (int)b; if (pb < 0) pb = -pb;
+    int pc = p - (int)c; if (pc < 0) pc = -pc;
+    if (pa <= pb && pa <= pc) return a;
+    if (pb <= pc) return b;
+    return c;
+}
+
+XENO_KERNEL_API int xeno_img_decode_png_stored(
+    const uint8_t *src,
+    size_t src_len,
+    uint8_t *out_rgba,
+    size_t out_cap,
+    uint32_t *w_out,
+    uint32_t *h_out
+) {
+    static const uint8_t png_sig[8] = {137u, 80u, 78u, 71u, 13u, 10u, 26u, 10u};
+    if (!src || !out_rgba || src_len < 33u) return -1;
+    if (memcmp(src, png_sig, 8u) != 0) return -1;
+
+    uint32_t w = 0u, h = 0u, bpp = 0u;
+    int saw_ihdr = 0, saw_iend = 0;
+    size_t out_bytes = 0u;
+    uint8_t *idat = NULL;
+    size_t idat_len = 0u, idat_cap = 0u;
+    size_t pos = 8u;
+    int rc = 0;
+
+    while (pos < src_len) {
+        if (src_len - pos < 12u) { rc = -2; goto done; }
+        uint32_t clen = xm_get_u32_be(src + pos);
+        const uint8_t *ctype = src + pos + 4u;
+        const uint8_t *cdata = src + pos + 8u;
+        if ((size_t)clen > src_len - pos - 12u) { rc = -2; goto done; }
+        uint32_t stored_crc = xm_get_u32_be(cdata + clen);
+        uint32_t calc_crc = xm_crc32(ctype, 4u + (size_t)clen);
+        if (calc_crc != stored_crc) { rc = -2; goto done; }
+        pos += 12u + (size_t)clen;
+
+        if (!saw_ihdr) {
+            if (memcmp(ctype, "IHDR", 4u) != 0 || clen != 13u) { rc = -3; goto done; }
+            w = xm_get_u32_be(cdata + 0u);
+            h = xm_get_u32_be(cdata + 4u);
+            uint8_t bd = cdata[8];
+            uint8_t ct = cdata[9];
+            if (w == 0u || h == 0u || bd != 8u || (ct != 2u && ct != 6u) ||
+                cdata[10] != 0u || cdata[11] != 0u || cdata[12] != 0u) {
+                rc = -3;
+                goto done;
+            }
+            bpp = (ct == 6u) ? 4u : 3u;
+            if (!xm_image_bytes(w, h, 4u, NULL, &out_bytes)) { rc = -3; goto done; }
+            if (out_bytes > out_cap) { rc = -4; goto done; }
+            saw_ihdr = 1;
+        } else if (memcmp(ctype, "IDAT", 4u) == 0) {
+            if (clen > XM_MAX_IMAGE_BYTES || idat_len > XM_MAX_IMAGE_BYTES - (size_t)clen) {
+                rc = -3;
+                goto done;
+            }
+            if (idat_len + (size_t)clen > idat_cap) {
+                size_t ncap = idat_cap ? idat_cap : 1024u;
+                while (ncap < idat_len + (size_t)clen) {
+                    if (ncap > XM_MAX_IMAGE_BYTES / 2u) { ncap = idat_len + (size_t)clen; break; }
+                    ncap *= 2u;
+                }
+                uint8_t *np = (uint8_t *)realloc(idat, ncap);
+                if (!np) { rc = -4; goto done; }
+                idat = np;
+                idat_cap = ncap;
+            }
+            if (clen > 0u) memcpy(idat + idat_len, cdata, clen);
+            idat_len += (size_t)clen;
+        } else if (memcmp(ctype, "IEND", 4u) == 0) {
+            if (clen != 0u) { rc = -2; goto done; }
+            saw_iend = 1;
+            break;
+        }
+    }
+    if (!saw_ihdr || !saw_iend || !idat || idat_len < 11u) { rc = -7; goto done; }
+
+    /* Zlib header check (DEFLATE CM=8, FCHECK % 31 == 0, no preset dict) */
+    uint8_t cmf = idat[0], flg = idat[1];
+    if ((cmf & 0x0Fu) != 8u || ((((uint32_t)cmf << 8) | flg) % 31u) != 0u || (flg & 0x20u) != 0u) {
+        rc = -5;
+        goto done;
+    }
+
+    size_t row_bytes = (size_t)w * (size_t)bpp;
+    size_t raw_need = (size_t)h * (1u + row_bytes);
+    uint8_t *raw = (uint8_t *)malloc(raw_need);
+    if (!raw) { rc = -4; goto done; }
+
+    size_t zp = 2u, zend = idat_len - 4u, ro = 0u;
+    int bfinal = 0;
+    while (!bfinal) {
+        if (zp >= zend) { free(raw); rc = -5; goto done; }
+        uint8_t hdr = idat[zp++];
+        bfinal = (hdr & 1u) != 0u;
+        if ((hdr & 0x06u) != 0u) { free(raw); rc = -5; goto done; } /* stored BTYPE=00 only */
+        if (zend - zp < 4u) { free(raw); rc = -5; goto done; }
+        uint16_t blen = xm_get_u16_le(idat + zp);
+        uint16_t bnlen = xm_get_u16_le(idat + zp + 2u);
+        zp += 4u;
+        if ((uint16_t)(blen ^ 0xFFFFu) != bnlen || (size_t)blen > zend - zp || (size_t)blen > raw_need - ro) {
+            free(raw);
+            rc = -5;
+            goto done;
+        }
+        if (blen > 0u) memcpy(raw + ro, idat + zp, blen);
+        zp += (size_t)blen;
+        ro += (size_t)blen;
+    }
+    if (zp != zend || ro != raw_need) { free(raw); rc = -5; goto done; }
+    uint32_t stored_adler = xm_get_u32_be(idat + zend);
+    if (xm_adler32(raw, raw_need) != stored_adler) { free(raw); rc = -6; goto done; }
+
+    /* Unfilter all 5 PNG scanline filters in-place into raw row area */
+    for (uint32_t y = 0u; y < h; y++) {
+        uint8_t *row = raw + (size_t)y * (1u + row_bytes);
+        uint8_t ftype = row[0];
+        uint8_t *cur = row + 1u;
+        const uint8_t *prev = (y > 0u) ? (raw + (size_t)(y - 1u) * (1u + row_bytes) + 1u) : NULL;
+        if (ftype == 0u) {
+            /* None */
+        } else if (ftype == 1u) {
+            for (size_t x = bpp; x < row_bytes; x++) cur[x] = (uint8_t)(cur[x] + cur[x - bpp]);
+        } else if (ftype == 2u) {
+            if (prev) {
+                for (size_t x = 0u; x < row_bytes; x++) cur[x] = (uint8_t)(cur[x] + prev[x]);
+            }
+        } else if (ftype == 3u) {
+            for (size_t x = 0u; x < row_bytes; x++) {
+                uint32_t a = (x >= bpp) ? cur[x - bpp] : 0u;
+                uint32_t b = prev ? prev[x] : 0u;
+                cur[x] = (uint8_t)(cur[x] + ((a + b) >> 1));
+            }
+        } else if (ftype == 4u) {
+            for (size_t x = 0u; x < row_bytes; x++) {
+                uint8_t a = (x >= bpp) ? cur[x - bpp] : 0u;
+                uint8_t b = prev ? prev[x] : 0u;
+                uint8_t c = (prev && x >= bpp) ? prev[x - bpp] : 0u;
+                cur[x] = (uint8_t)(cur[x] + xm_paeth(a, b, c));
+            }
+        } else {
+            free(raw);
+            rc = -7;
+            goto done;
+        }
+        uint8_t *dst = out_rgba + (size_t)y * (size_t)w * 4u;
+        if (bpp == 4u) {
+            memcpy(dst, cur, row_bytes);
+        } else {
+            for (uint32_t x = 0u; x < w; x++) {
+                dst[x * 4u + 0u] = cur[x * 3u + 0u];
+                dst[x * 4u + 1u] = cur[x * 3u + 1u];
+                dst[x * 4u + 2u] = cur[x * 3u + 2u];
+                dst[x * 4u + 3u] = 255u;
+            }
+        }
+    }
+    free(raw);
+    if (w_out) *w_out = w;
+    if (h_out) *h_out = h;
+
+done:
+    free(idat);
+    return rc;
+}
+
+/* =========================================================================
+ * v12.0 #345 — Zero-libm windowed-sinc polyphase PCM16 resampler (32x16 Q15)
+ * ========================================================================= */
+#define XM_RS_PHASES 32u
+#define XM_RS_TAPS   16u
+
+XENO_KERNEL_API size_t xeno_audio_resample_polyphase(
+    const int16_t *in_pcm,
+    size_t in_n,
+    uint32_t in_rate,
+    uint32_t out_rate,
+    int16_t *out_pcm,
+    size_t out_cap
+) {
+    if (!in_pcm || !out_pcm || in_n == 0u || out_cap == 0u ||
+        in_rate == 0u || out_rate == 0u || in_rate > 384000u || out_rate > 384000u) {
+        return 0u;
+    }
+    uint64_t out_n64 = ((uint64_t)in_n * (uint64_t)out_rate) / (uint64_t)in_rate;
+    if (out_n64 == 0u || out_n64 > (uint64_t)out_cap) return 0u;
+    size_t out_n = (size_t)out_n64;
+    if (in_rate == out_rate) {
+        memcpy(out_pcm, in_pcm, out_n * sizeof(int16_t));
+        return out_n;
+    }
+
+    int32_t coeffs[XM_RS_PHASES][XM_RS_TAPS];
+    double cutoff = (out_rate < in_rate) ? ((double)out_rate / (double)in_rate) : 1.0;
+    const int half = (int)(XM_RS_TAPS / 2u) - 1; /* 7 */
+
+    for (uint32_t p = 0u; p < XM_RS_PHASES; p++) {
+        double frac = (double)p / (double)XM_RS_PHASES;
+        double wtmp[XM_RS_TAPS];
+        double wsum = 0.0;
+        for (uint32_t t = 0u; t < XM_RS_TAPS; t++) {
+            double d = ((double)t - (double)half) - frac;
+            double sinc = (xm_fabs_d(d) < 1e-9) ? cutoff : (xm_sin_pi_d(cutoff * d) / (3.14159265358979323846 * d));
+            double wn = ((double)t + 0.5 - frac) / (double)XM_RS_TAPS;
+            double win = 0.5 * (1.0 - xm_cos_pi_d(2.0 * wn));
+            if (win < 0.0) win = 0.0;
+            wtmp[t] = sinc * win;
+            wsum += wtmp[t];
+        }
+        int32_t qsum = 0;
+        for (uint32_t t = 0u; t < XM_RS_TAPS; t++) {
+            double v = (wsum > 1e-12) ? (wtmp[t] / wsum * 32768.0) : 0.0;
+            int32_t q = (int32_t)(v >= 0.0 ? (v + 0.5) : (v - 0.5));
+            coeffs[p][t] = q;
+            qsum += q;
+        }
+        coeffs[p][half] += (32768 - qsum);
+    }
+
+    for (size_t o = 0u; o < out_n; o++) {
+        uint64_t pos_q = ((uint64_t)o * (uint64_t)in_rate * (uint64_t)XM_RS_PHASES) / (uint64_t)out_rate;
+        int64_t base = (int64_t)(pos_q >> 5);
+        uint32_t phase = (uint32_t)(pos_q & (XM_RS_PHASES - 1u));
+        int64_t acc = 0;
+        for (uint32_t t = 0u; t < XM_RS_TAPS; t++) {
+            int64_t idx = base + (int64_t)t - (int64_t)half;
+            if (idx < 0) idx = 0;
+            else if (idx >= (int64_t)in_n) idx = (int64_t)in_n - 1;
+            acc += (int64_t)in_pcm[idx] * (int64_t)coeffs[phase][t];
+        }
+        int64_t s = (acc + 16384) >> 15;
+        if (s < -32768) s = -32768;
+        else if (s > 32767) s = 32767;
+        out_pcm[o] = (int16_t)s;
+    }
+    return out_n;
+}
+
+/* =========================================================================
+ * v12.0 #346 — Zero-libm radix-2 iterative Cooley-Tukey FFT + Hann window
+ * ========================================================================= */
+XENO_KERNEL_API int xeno_audio_fft_magnitude(
+    const int16_t *in_pcm,
+    size_t n_fft,
+    float *out_db
+) {
+    if (!in_pcm || !out_db || n_fft < 2u || n_fft > 1024u || (n_fft & (n_fft - 1u)) != 0u) {
+        return -1;
+    }
+    double re[1024];
+    double im[1024];
+    for (size_t i = 0u; i < n_fft; i++) {
+        double w = 0.5 * (1.0 - xm_cos_pi_d(2.0 * (double)i / (double)n_fft));
+        re[i] = ((double)in_pcm[i] / 32768.0) * w;
+        im[i] = 0.0;
+    }
+    /* Bit-reversal permutation */
+    size_t j = 0u;
+    for (size_t i = 1u; i < n_fft; i++) {
+        size_t bit = n_fft >> 1;
+        while (j & bit) { j ^= bit; bit >>= 1; }
+        j ^= bit;
+        if (i < j) {
+            double tr = re[i]; re[i] = re[j]; re[j] = tr;
+            double ti = im[i]; im[i] = im[j]; im[j] = ti;
+        }
+    }
+    /* Iterative Cooley-Tukey butterflies */
+    for (size_t len = 2u; len <= n_fft; len <<= 1) {
+        size_t half = len >> 1;
+        double ang = -2.0 / (double)len; /* in units of pi */
+        double wr_step = xm_cos_pi_d(ang);
+        double wi_step = xm_sin_pi_d(ang);
+        for (size_t i = 0u; i < n_fft; i += len) {
+            double wr = 1.0, wi = 0.0;
+            for (size_t k = 0u; k < half; k++) {
+                size_t u = i + k, v = i + k + half;
+                double tr = wr * re[v] - wi * im[v];
+                double ti = wr * im[v] + wi * re[v];
+                re[v] = re[u] - tr;
+                im[v] = im[u] - ti;
+                re[u] += tr;
+                im[u] += ti;
+                double nwr = wr * wr_step - wi * wi_step;
+                wi = wr * wi_step + wi * wr_step;
+                wr = nwr;
+            }
+        }
+    }
+    size_t bins = n_fft >> 1;
+    double norm = (double)n_fft * 0.25;
+    for (size_t k = 0u; k < bins; k++) {
+        double mag = xm_sqrt_d(re[k] * re[k] + im[k] * im[k]) / norm;
+        if (mag < 1e-6) mag = 1e-6;
+        out_db[k] = (float)(20.0 * xm_log10_d(mag));
+    }
+    return 0;
+}
+
+/* =========================================================================
+ * v12.0 #357 — 80 Hz biquad HPF + 32-tap NLMS adaptive echo canceller
+ * ========================================================================= */
+#define XM_AEC_TAPS 32u
+
+XENO_KERNEL_API int xeno_audio_hpf_aec(
+    const int16_t *mic_pcm,
+    const int16_t *ref_pcm,
+    size_t n,
+    int16_t *out_pcm,
+    uint32_t sample_rate
+) {
+    if (!mic_pcm || !out_pcm || n == 0u || sample_rate < 8000u || sample_rate > 192000u) {
+        return -1;
+    }
+    /* RBJ 80 Hz 2nd-order Butterworth high-pass filter (Q = 1/sqrt(2)) */
+    double f0 = 80.0 / (double)sample_rate; /* normalized freq */
+    double c = xm_cos_pi_d(2.0 * f0);
+    double s = xm_sin_pi_d(2.0 * f0);
+    double alpha = s / (2.0 * 0.7071067811865475244);
+    double a0 = 1.0 + alpha;
+    double b0 = ((1.0 + c) * 0.5) / a0;
+    double b1 = -(1.0 + c) / a0;
+    double b2 = b0;
+    double a1 = (-2.0 * c) / a0;
+    double a2 = (1.0 - alpha) / a0;
+    double z1 = 0.0, z2 = 0.0;
+
+    double w[XM_AEC_TAPS];
+    double x[XM_AEC_TAPS];
+    memset(w, 0, sizeof(w));
+    memset(x, 0, sizeof(x));
+    const double mu = 0.35;
+    const double eps = 1e-3;
+
+    for (size_t i = 0u; i < n; i++) {
+        double in_s = (double)mic_pcm[i] / 32768.0;
+        /* Direct Form II transposed biquad HPF */
+        double y = b0 * in_s + z1;
+        z1 = b1 * in_s - a1 * y + z2;
+        z2 = b2 * in_s - a2 * y;
+
+        double err = y;
+        if (ref_pcm) {
+            for (size_t k = XM_AEC_TAPS - 1u; k > 0u; k--) x[k] = x[k - 1u];
+            x[0] = (double)ref_pcm[i] / 32768.0;
+            double est = 0.0, energy = eps;
+            for (size_t k = 0u; k < XM_AEC_TAPS; k++) {
+                est += w[k] * x[k];
+                energy += x[k] * x[k];
+            }
+            err = y - est;
+            double step = (mu * err) / energy;
+            for (size_t k = 0u; k < XM_AEC_TAPS; k++) {
+                w[k] += step * x[k];
+                if (w[k] > 4.0) w[k] = 4.0;
+                else if (w[k] < -4.0) w[k] = -4.0;
+            }
+        }
+        double scaled = err * 32768.0;
+        if (scaled > 32767.0) scaled = 32767.0;
+        else if (scaled < -32768.0) scaled = -32768.0;
+        out_pcm[i] = (int16_t)(scaled >= 0.0 ? (scaled + 0.5) : (scaled - 0.5));
+    }
+    return 0;
+}
+
+/* =========================================================================
+ * v12.0 #358 — Bounded work-stealing tile job deque + XMT1 batch decoder
+ * ========================================================================= */
+static int xm_deque_push(xeno_tile_deque_t *dq, xeno_tile_job_t job) {
+    if (dq->count >= XENO_TILE_DEQUE_CAP) return 0;
+    dq->items[dq->tail] = job;
+    dq->tail = (dq->tail + 1u) & (XENO_TILE_DEQUE_CAP - 1u);
+    dq->count++;
+    return 1;
+}
+
+static int xm_deque_pop_bottom(xeno_tile_deque_t *dq, xeno_tile_job_t *out) {
+    if (dq->count == 0u) return 0;
+    dq->tail = (dq->tail - 1u) & (XENO_TILE_DEQUE_CAP - 1u);
+    *out = dq->items[dq->tail];
+    dq->count--;
+    return 1;
+}
+
+static int xm_deque_steal_top(xeno_tile_deque_t *dq, xeno_tile_job_t *out) {
+    if (dq->count == 0u) return 0;
+    *out = dq->items[dq->head];
+    dq->head = (dq->head + 1u) & (XENO_TILE_DEQUE_CAP - 1u);
+    dq->count--;
+    return 1;
+}
+
+XENO_KERNEL_API int xeno_media_decode_tiles_deque(
+    const uint8_t *xmt_src,
+    size_t xmt_len,
+    xeno_tile_job_t *jobs,
+    size_t n_jobs,
+    uint8_t *out_pixels,
+    uint32_t out_w,
+    uint32_t out_h,
+    uint32_t bpp
+) {
+    size_t out_stride = 0u, out_total = 0u;
+    if (!xmt_src || !jobs || !out_pixels || xmt_len < XM_TILE_HDR_SZ || n_jobs == 0u ||
+        !xm_image_bytes(out_w, out_h, bpp, &out_stride, &out_total)) {
+        return -1;
+    }
+    if (memcmp(xmt_src, "XMT1", 4u) != 0) return -1;
+
+    size_t tile_cap = (size_t)XM_TILE_SIZE * (size_t)XM_TILE_SIZE * (size_t)bpp;
+    uint8_t *scratch = (uint8_t *)malloc(tile_cap);
+    if (!scratch) return -1;
+
+    xeno_tile_deque_t dq;
+    int ok_count = 0;
+    size_t base = 0u;
+
+    while (base < n_jobs) {
+        size_t chunk = n_jobs - base;
+        if (chunk > XENO_TILE_DEQUE_CAP) chunk = XENO_TILE_DEQUE_CAP;
+        dq.head = 0u;
+        dq.tail = 0u;
+        dq.count = 0u;
+        for (size_t i = 0u; i < chunk; i++) {
+            xeno_tile_job_t j = jobs[base + i];
+            j.out_w = (uint32_t)(base + i); /* stash index in out_w during queue */
+            (void)xm_deque_push(&dq, j);
+        }
+        uint32_t turn = 0u;
+        xeno_tile_job_t cur;
+        while ((turn & 1u) ? xm_deque_steal_top(&dq, &cur) : xm_deque_pop_bottom(&dq, &cur)) {
+            turn++;
+            size_t jidx = (size_t)cur.out_w;
+            uint32_t tw = 0u, th = 0u, tb = 0u;
+            int rc = xeno_media_unpack_tile(xmt_src, xmt_len, cur.tile_x, cur.tile_y,
+                                            scratch, tile_cap, &tw, &th, &tb);
+            jobs[jidx].out_w = tw;
+            jobs[jidx].out_h = th;
+            jobs[jidx].bpp = tb;
+            if (rc == 0 && tb == bpp) {
+                uint64_t dst_x0 = (uint64_t)cur.tile_x * (uint64_t)XM_TILE_SIZE;
+                uint64_t dst_y0 = (uint64_t)cur.tile_y * (uint64_t)XM_TILE_SIZE;
+                if (dst_x0 < (uint64_t)out_w && dst_y0 < (uint64_t)out_h) {
+                    uint32_t cw = (tw < out_w - (uint32_t)dst_x0) ? tw : (out_w - (uint32_t)dst_x0);
+                    uint32_t ch = (th < out_h - (uint32_t)dst_y0) ? th : (out_h - (uint32_t)dst_y0);
+                    size_t copy_bytes = (size_t)cw * (size_t)bpp;
+                    size_t src_stride = (size_t)tw * (size_t)bpp;
+                    for (uint32_t ry = 0u; ry < ch; ry++) {
+                        memcpy(
+                            out_pixels + ((size_t)dst_y0 + (size_t)ry) * out_stride + (size_t)dst_x0 * (size_t)bpp,
+                            scratch + (size_t)ry * src_stride,
+                            copy_bytes
+                        );
+                    }
+                    jobs[jidx].status = 0;
+                    ok_count++;
+                } else {
+                    jobs[jidx].status = -4;
+                }
+            } else {
+                jobs[jidx].status = (rc != 0) ? rc : -3;
+            }
+        }
+        base += chunk;
+    }
+    free(scratch);
+    return ok_count;
 }

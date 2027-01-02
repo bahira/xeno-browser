@@ -2579,3 +2579,451 @@ XENO_KERNEL_API int32_t xl_layout_hit_test(
     }
     return -1;
 }
+
+/* =========================================================================
+ * v12.0 #113 — Canvas text selection hit-test
+ * ========================================================================= */
+XENO_KERNEL_API size_t xl_layout_select_text_range(
+    const uint8_t *html,
+    size_t html_len,
+    float x0,
+    float y0,
+    float x1,
+    float y1,
+    float vw,
+    float vh,
+    uint8_t *out_buf,
+    size_t out_cap
+) {
+    if (!html || !out_buf || html_len == 0u || out_cap == 0u) return 0u;
+    if (!xll_is_finite_f(x0) || !xll_is_finite_f(y0) ||
+        !xll_is_finite_f(x1) || !xll_is_finite_f(y1) ||
+        !xll_is_finite_f(vw) || !xll_is_finite_f(vh) ||
+        vw <= 0.0f || vh <= 0.0f) {
+        return 0u;
+    }
+    float sx0 = (x0 < x1) ? x0 : x1;
+    float sx1 = (x0 < x1) ? x1 : x0;
+    float sy0 = (y0 < y1) ? y0 : y1;
+    float sy1 = (y0 < y1) ? y1 : y0;
+    if (sx1 <= sx0 || sy1 <= sy0) {
+        out_buf[0] = '\0';
+        return 0u;
+    }
+
+    size_t cap = XLL_MAX_BOXES;
+    float *xs = (float *)malloc(cap * sizeof(float));
+    float *ys = (float *)malloc(cap * sizeof(float));
+    float *ws = (float *)malloc(cap * sizeof(float));
+    float *hs = (float *)malloc(cap * sizeof(float));
+    uint32_t *cs = (uint32_t *)malloc(cap * sizeof(uint32_t));
+    uint8_t *vis = (uint8_t *)malloc(cap);
+    xll_box_meta *meta = (xll_box_meta *)calloc(cap, sizeof(xll_box_meta));
+    uint8_t *text_pool = (uint8_t *)malloc(XLL_TEXT_POOL_CAP);
+    if (!xs || !ys || !ws || !hs || !cs || !vis || !meta || !text_pool) {
+        free(xs); free(ys); free(ws); free(hs); free(cs); free(vis);
+        free(meta); free(text_pool);
+        return 0u;
+    }
+
+    size_t total = xll_layout_internal(
+        html, html_len, NULL, 0u,
+        vw, 0.0f, vh,
+        xs, ys, ws, hs, cs, vis, cap,
+        meta, cap, text_pool, XLL_TEXT_POOL_CAP
+    );
+    if (total > cap) total = cap;
+
+    size_t out_n = 0u;
+    for (size_t i = 0u; i < total; i++) {
+        const xll_box_meta *m = &meta[i];
+        if (!vis[i] || m->text_len == 0u || ws[i] <= 2.0f || hs[i] <= 2.0f) continue;
+        if ((size_t)m->text_off + (size_t)m->text_len > XLL_TEXT_POOL_CAP) continue;
+        uint32_t scale = 1u;
+        if (m->font_size >= 40.0f) scale = 3u;
+        else if (m->font_size >= 28.0f) scale = 2u;
+        float tx = xs[i] + m->pl + m->bl;
+        float ty = ys[i] + m->pt + m->bt;
+        float avail_w = ws[i] - m->pl - m->pr - m->bl - m->br;
+        float cell_w = (float)(8u * scale);
+        float line_h = (float)(10u * scale);
+        if (avail_w < cell_w) {
+            tx = xs[i] + m->bl;
+            avail_w = ws[i] - m->bl - m->br;
+        }
+        size_t max_chars = (avail_w >= cell_w) ? (size_t)(avail_w / cell_w) : 0u;
+        if (max_chars == 0u) continue;
+
+        const uint8_t *tptr = text_pool + m->text_off;
+        size_t tlen = (size_t)m->text_len;
+        size_t pos = 0u;
+        int box_emitted = 0;
+
+        while (pos < tlen && ty + (float)(8u * scale) <= ys[i] + hs[i] + 0.5f) {
+            size_t take = tlen - pos;
+            if (take > max_chars) {
+                size_t brk = max_chars;
+                while (brk > 0u && tptr[pos + brk] != ' ') brk--;
+                take = (brk > 0u) ? brk : max_chars;
+            }
+            float line_w = (float)take * cell_w;
+            float lx = tx;
+            if (m->text_align == XLL_ALIGN_CENTER && avail_w > line_w) {
+                lx = tx + (avail_w - line_w) * 0.5f;
+            } else if (m->text_align == XLL_ALIGN_RIGHT && avail_w > line_w) {
+                lx = tx + (avail_w - line_w);
+            }
+            if (ty + line_h > sy0 && ty < sy1) {
+                size_t got_line = 0u;
+                for (size_t c = 0u; c < take; c++) {
+                    float cx0 = lx + (float)c * cell_w;
+                    float cx1 = cx0 + cell_w;
+                    if (cx1 > sx0 && cx0 < sx1) {
+                        if (!got_line && out_n > 0u && out_n < out_cap) {
+                            out_buf[out_n++] = box_emitted ? ' ' : '\n';
+                        }
+                        if (out_n >= out_cap) break;
+                        out_buf[out_n++] = tptr[pos + c];
+                        got_line = 1u;
+                        box_emitted = 1;
+                    }
+                }
+            }
+            pos += take;
+            while (pos < tlen && tptr[pos] == ' ') pos++;
+            ty += line_h;
+        }
+    }
+
+    if (out_n < out_cap) out_buf[out_n] = '\0';
+    free(xs); free(ys); free(ws); free(hs); free(cs); free(vis);
+    free(meta); free(text_pool);
+    return out_n;
+}
+
+/* =========================================================================
+ * v12.0 #117 — Multi-column e-book pagination
+ * ========================================================================= */
+XENO_KERNEL_API size_t xl_layout_paginate_columns(
+    const uint8_t *html,
+    size_t html_len,
+    float vw,
+    float vh,
+    uint32_t col_count,
+    float col_gap,
+    xl_page_col_t *out_pages,
+    size_t max_pages
+) {
+    if (!html || !out_pages || html_len == 0u || max_pages == 0u ||
+        col_count == 0u || col_count > 16u) {
+        return 0u;
+    }
+    if (!xll_is_finite_f(vw) || !xll_is_finite_f(vh) || !xll_is_finite_f(col_gap) ||
+        vw <= 0.0f || vh <= 0.0f || col_gap < 0.0f) {
+        return 0u;
+    }
+    float total_gap = col_gap * (float)(col_count - 1u);
+    float col_w = (vw - total_gap) / (float)col_count;
+    if (col_w <= 1.0f) return 0u;
+
+    size_t cap = XLL_MAX_BOXES;
+    float *xs = (float *)malloc(cap * sizeof(float));
+    float *ys = (float *)malloc(cap * sizeof(float));
+    float *ws = (float *)malloc(cap * sizeof(float));
+    float *hs = (float *)malloc(cap * sizeof(float));
+    uint32_t *cs = (uint32_t *)malloc(cap * sizeof(uint32_t));
+    uint8_t *vis = (uint8_t *)malloc(cap);
+    if (!xs || !ys || !ws || !hs || !cs || !vis) {
+        free(xs); free(ys); free(ws); free(hs); free(cs); free(vis);
+        return 0u;
+    }
+
+    size_t total = xll_layout_internal(
+        html, html_len, NULL, 0u,
+        col_w, 0.0f, 1000000.0f,
+        xs, ys, ws, hs, cs, vis, cap,
+        NULL, 0u, NULL, 0u
+    );
+    if (total > cap) total = cap;
+
+    size_t n_out = 0u;
+    uint32_t page_idx = 0u, col_idx = 0u;
+    float col_y0 = 0.0f;
+    uint32_t box_start = 0u, box_count = 0u;
+
+    for (size_t i = 0u; i < total; i++) {
+        float by = ys[i];
+        float bb = ys[i] + (hs[i] > 0.0f ? hs[i] : 0.0f);
+        if (box_count > 0u && bb - col_y0 > vh) {
+            if (n_out < max_pages) {
+                out_pages[n_out].x = (float)col_idx * (col_w + col_gap);
+                out_pages[n_out].y = 0.0f;
+                out_pages[n_out].w = col_w;
+                out_pages[n_out].h = vh;
+                out_pages[n_out].page_idx = page_idx;
+                out_pages[n_out].col_idx = col_idx;
+                out_pages[n_out].box_start = box_start;
+                out_pages[n_out].box_count = box_count;
+                n_out++;
+            } else {
+                box_count = 0u;
+                break;
+            }
+            col_idx++;
+            if (col_idx >= col_count) {
+                col_idx = 0u;
+                page_idx++;
+            }
+            col_y0 = by;
+            box_start = (uint32_t)i;
+            box_count = 0u;
+        }
+        if (box_count == 0u) {
+            col_y0 = by;
+            box_start = (uint32_t)i;
+        }
+        box_count++;
+    }
+    if (box_count > 0u && n_out < max_pages) {
+        out_pages[n_out].x = (float)col_idx * (col_w + col_gap);
+        out_pages[n_out].y = 0.0f;
+        out_pages[n_out].w = col_w;
+        out_pages[n_out].h = vh;
+        out_pages[n_out].page_idx = page_idx;
+        out_pages[n_out].col_idx = col_idx;
+        out_pages[n_out].box_start = box_start;
+        out_pages[n_out].box_count = box_count;
+        n_out++;
+    }
+
+    free(xs); free(ys); free(ws); free(hs); free(cs); free(vis);
+    return n_out;
+}
+
+/* =========================================================================
+ * v12.0 #321 — Pure C99 LaTeX math typesetter (\frac, ^, _, \sqrt, Greek)
+ * ========================================================================= */
+typedef struct {
+    const uint8_t *tex;
+    size_t len;
+    size_t pos;
+    xl_math_box_t *boxes;
+    size_t count;
+    size_t max_boxes;
+    int depth;
+} xlm_ctx;
+
+typedef struct {
+    float w;
+    float ascent;
+    float descent;
+} xlm_metrics;
+
+static const struct {
+    const char *name;
+    const char *utf8;
+} k_xlm_syms[] = {
+    {"alpha",   "\xCE\xB1"}, {"beta",    "\xCE\xB2"}, {"gamma",   "\xCE\xB3"},
+    {"delta",   "\xCE\xB4"}, {"epsilon", "\xCE\xB5"}, {"theta",   "\xCE\xB8"},
+    {"lambda",  "\xCE\xBB"}, {"mu",      "\xCE\xBC"}, {"pi",      "\xCF\x80"},
+    {"sigma",   "\xCF\x83"}, {"phi",     "\xCF\x86"}, {"omega",   "\xCF\x89"},
+    {"Delta",   "\xCE\x94"}, {"Sigma",   "\xCE\xA3"}, {"Omega",   "\xCE\xA9"},
+    {"infty",   "\xE2\x88\x9E"}, {"pm",  "\xC2\xB1"}, {"cdot",    "\xC2\xB7"},
+    {"times",   "\xC3\x97"}, {"leq",     "\xE2\x89\xA4"}, {"geq", "\xE2\x89\xA5"},
+    {"neq",     "\xE2\x89\xA0"}
+};
+
+static void xlm_emit(xlm_ctx *c, float x, float y, float w, float h, float scale, uint8_t kind, const char *txt, size_t tlen) {
+    if (c->count >= c->max_boxes) return;
+    xl_math_box_t *b = &c->boxes[c->count++];
+    memset(b, 0, sizeof(*b));
+    b->x = x; b->y = y; b->w = w; b->h = h;
+    b->font_scale = scale;
+    b->kind = kind;
+    if (tlen > sizeof(b->text)) tlen = sizeof(b->text);
+    b->text_len = (uint8_t)tlen;
+    if (tlen > 0u && txt) memcpy(b->text, txt, tlen);
+}
+
+static void xlm_skip_ws(xlm_ctx *c) {
+    while (c->pos < c->len && xll_is_space(c->tex[c->pos])) c->pos++;
+}
+
+static xlm_metrics xlm_parse_seq(xlm_ctx *c, float x, float baseline, float scale, int in_brace);
+
+static xlm_metrics xlm_parse_atom(xlm_ctx *c, float x, float baseline, float scale) {
+    xlm_metrics m = {0.0f, 0.0f, 0.0f};
+    if (c->depth > 16 || c->count >= c->max_boxes) return m;
+    xlm_skip_ws(c);
+    if (c->pos >= c->len) return m;
+
+    uint8_t ch = c->tex[c->pos];
+    if (ch == '{') {
+        c->pos++;
+        c->depth++;
+        m = xlm_parse_seq(c, x, baseline, scale, 1);
+        c->depth--;
+        return m;
+    }
+    if (ch == '\\') {
+        c->pos++;
+        size_t ns = c->pos;
+        while (c->pos < c->len &&
+               ((c->tex[c->pos] >= 'a' && c->tex[c->pos] <= 'z') ||
+                (c->tex[c->pos] >= 'A' && c->tex[c->pos] <= 'Z'))) {
+            c->pos++;
+        }
+        size_t nl = c->pos - ns;
+        const uint8_t *cmd = c->tex + ns;
+        if (nl == 4u && memcmp(cmd, "frac", 4u) == 0) {
+            float sub_s = scale * 0.8f;
+            size_t n_start = c->count;
+            c->depth++;
+            xlm_metrics nm = xlm_parse_atom(c, x, baseline, sub_s);
+            size_t d_start = c->count;
+            xlm_metrics dm = xlm_parse_atom(c, x, baseline, sub_s);
+            c->depth--;
+            float bar_w = ((nm.w > dm.w) ? nm.w : dm.w) + 6.0f * scale;
+            float bar_y = baseline - 4.0f * scale;
+            float n_dx = (bar_w - nm.w) * 0.5f;
+            float d_dx = (bar_w - dm.w) * 0.5f;
+            float n_dy = - (nm.descent + 3.0f * scale + 4.0f * scale);
+            float d_dy = (dm.ascent + 3.0f * scale - 4.0f * scale);
+            for (size_t i = n_start; i < d_start; i++) {
+                c->boxes[i].x += n_dx;
+                c->boxes[i].y += n_dy;
+            }
+            for (size_t i = d_start; i < c->count; i++) {
+                c->boxes[i].x += d_dx;
+                c->boxes[i].y += d_dy;
+            }
+            xlm_emit(c, x, bar_y, bar_w, 1.5f * scale, scale, 1u, "-", 1u);
+            m.w = bar_w;
+            m.ascent = nm.ascent + nm.descent + 7.0f * scale;
+            m.descent = dm.ascent + dm.descent + 1.0f * scale;
+            return m;
+        }
+        if (nl == 4u && memcmp(cmd, "sqrt", 4u) == 0) {
+            float rad_w = 8.0f * scale;
+            size_t b_start = c->count;
+            c->depth++;
+            xlm_metrics bm = xlm_parse_atom(c, x + rad_w, baseline, scale);
+            c->depth--;
+            float h = bm.ascent + bm.descent + 2.0f * scale;
+            float top_y = baseline - bm.ascent - 2.0f * scale;
+            xlm_emit(c, x, top_y, rad_w, h, scale, 2u, "\xE2\x88\x9A", 3u);
+            xlm_emit(c, x + rad_w, top_y, bm.w + 2.0f * scale, 1.5f * scale, scale, 3u, "_", 1u);
+            (void)b_start;
+            m.w = rad_w + bm.w + 2.0f * scale;
+            m.ascent = bm.ascent + 3.0f * scale;
+            m.descent = bm.descent;
+            return m;
+        }
+        for (size_t si = 0u; si < sizeof(k_xlm_syms) / sizeof(k_xlm_syms[0]); si++) {
+            size_t sl = strlen(k_xlm_syms[si].name);
+            if (nl == sl && memcmp(cmd, k_xlm_syms[si].name, nl) == 0) {
+                const char *u = k_xlm_syms[si].utf8;
+                float cw = 9.0f * scale, chh = 10.0f * scale;
+                xlm_emit(c, x, baseline - chh * 0.8f, cw, chh, scale, 0u, u, strlen(u));
+                m.w = cw; m.ascent = chh * 0.8f; m.descent = chh * 0.2f;
+                return m;
+            }
+        }
+        /* Unknown command fallback: emit literal name */
+        if (nl > 0u) {
+            float cw = (float)nl * 7.5f * scale, chh = 10.0f * scale;
+            xlm_emit(c, x, baseline - chh * 0.8f, cw, chh, scale, 0u, (const char *)cmd, nl);
+            m.w = cw; m.ascent = chh * 0.8f; m.descent = chh * 0.2f;
+        }
+        return m;
+    }
+    /* Single char token */
+    c->pos++;
+    float cw = 8.0f * scale;
+    float chh = 10.0f * scale;
+    char single = (char)ch;
+    xlm_emit(c, x, baseline - chh * 0.8f, cw, chh, scale, 0u, &single, 1u);
+    m.w = cw; m.ascent = chh * 0.8f; m.descent = chh * 0.2f;
+    return m;
+}
+
+static xlm_metrics xlm_parse_seq(xlm_ctx *c, float x, float baseline, float scale, int in_brace) {
+    xlm_metrics total = {0.0f, 8.0f * scale, 2.0f * scale};
+    float cur_x = x;
+    while (c->pos < c->len && c->count < c->max_boxes) {
+        xlm_skip_ws(c);
+        if (c->pos >= c->len) break;
+        if (in_brace && c->tex[c->pos] == '}') {
+            c->pos++;
+            break;
+        }
+        if (c->tex[c->pos] == '}' && !in_brace) {
+            c->pos++;
+            continue;
+        }
+        if (c->tex[c->pos] == '^' || c->tex[c->pos] == '_') {
+            /* Standalone script without base */
+            c->pos++;
+            continue;
+        }
+        xlm_metrics am = xlm_parse_atom(c, cur_x, baseline, scale);
+        cur_x += am.w;
+        if (am.ascent > total.ascent) total.ascent = am.ascent;
+        if (am.descent > total.descent) total.descent = am.descent;
+
+        float script_max_w = 0.0f;
+        for (int pass = 0; pass < 2; pass++) {
+            xlm_skip_ws(c);
+            if (c->pos >= c->len) break;
+            uint8_t op = c->tex[c->pos];
+            if (op != '^' && op != '_') break;
+            c->pos++;
+            float ss = scale * 0.65f;
+            float sbase = (op == '^') ? (baseline - am.ascent * 0.6f) : (baseline + am.descent + 3.0f * scale);
+            size_t s_start = c->count;
+            c->depth++;
+            xlm_metrics sm = xlm_parse_atom(c, cur_x, sbase, ss);
+            c->depth--;
+            if (op == '^') {
+                float top = am.ascent * 0.6f + sm.ascent;
+                if (top > total.ascent) total.ascent = top;
+            } else {
+                float bot = am.descent + 3.0f * scale + sm.descent;
+                if (bot > total.descent) total.descent = bot;
+            }
+            if (sm.w > script_max_w) script_max_w = sm.w;
+            (void)s_start;
+        }
+        cur_x += script_max_w;
+    }
+    total.w = cur_x - x;
+    return total;
+}
+
+XENO_KERNEL_API size_t xl_math_layout_expr(
+    const uint8_t *tex,
+    size_t tex_len,
+    xl_math_box_t *out_boxes,
+    size_t max_boxes
+) {
+    if (!tex || !out_boxes || tex_len == 0u || max_boxes == 0u || tex_len > 4096u) return 0u;
+    xlm_ctx c;
+    c.tex = tex;
+    c.len = tex_len;
+    c.pos = 0u;
+    c.boxes = out_boxes;
+    c.count = 0u;
+    c.max_boxes = max_boxes;
+    c.depth = 0;
+    xlm_metrics m = xlm_parse_seq(&c, 0.0f, 16.0f, 1.0f, 0);
+    /* Shift vertically so minimum y starts >= 0 */
+    float min_y = 0.0f;
+    for (size_t i = 0u; i < c.count; i++) {
+        if (out_boxes[i].y < min_y) min_y = out_boxes[i].y;
+    }
+    if (min_y < 0.0f) {
+        for (size_t i = 0u; i < c.count; i++) out_boxes[i].y -= min_y;
+    }
+    (void)m;
+    return c.count;
+}

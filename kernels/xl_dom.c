@@ -1346,3 +1346,285 @@ XENO_KERNEL_API size_t xl_dom_query_selector_all(
     }
     return count;
 }
+
+/* =========================================================================
+ * v12.0 #103 — UTF-8 bidi reorder (Arabic / Hebrew RTL run reversal)
+ * ========================================================================= */
+typedef struct {
+    uint32_t cp;
+    uint32_t off;
+    uint8_t len;
+    uint8_t cls; /* 0=L, 1=R, 2=N (space/punct), 3=EN (digits) */
+} xd_bidi_cp;
+
+static int xd_is_rtl_cp(uint32_t cp) {
+    return (cp >= 0x0590u && cp <= 0x05FFu) || /* Hebrew */
+           (cp >= 0x0600u && cp <= 0x06FFu) || /* Arabic */
+           (cp >= 0x0700u && cp <= 0x074Fu) || /* Syriac */
+           (cp >= 0x0750u && cp <= 0x077Fu) || /* Arabic Supp */
+           (cp >= 0x0780u && cp <= 0x07BFu) || /* Thaana */
+           (cp >= 0x08A0u && cp <= 0x08FFu) || /* Arabic Ext */
+           (cp >= 0xFB1Du && cp <= 0xFDFFu) || /* Pres Forms A */
+           (cp >= 0xFE70u && cp <= 0xFEFFu);   /* Pres Forms B */
+}
+
+static uint8_t xd_bidi_class(uint32_t cp) {
+    if (xd_is_rtl_cp(cp)) return 1u;
+    if (cp >= '0' && cp <= '9') return 3u;
+    if (cp == ' ' || cp == '\t' || cp == '-' || cp == ',' || cp == '.' || cp == ':' ||
+        cp == ';' || cp == '!' || cp == '?' || cp == '(' || cp == ')' || cp == '[' ||
+        cp == ']' || cp == '{' || cp == '}' || cp == '"' || cp == '\'') return 2u;
+    return 0u;
+}
+
+static uint32_t xd_decode_utf8_one(const uint8_t *s, size_t n, size_t i, uint8_t *len_out) {
+    uint8_t b0 = s[i];
+    if (b0 < 0x80u) { *len_out = 1u; return (uint32_t)b0; }
+    if ((b0 & 0xE0u) == 0xC0u && i + 1u < n && (s[i + 1u] & 0xC0u) == 0x80u) {
+        uint32_t cp = (((uint32_t)(b0 & 0x1Fu)) << 6) | (uint32_t)(s[i + 1u] & 0x3Fu);
+        if (cp >= 0x80u) { *len_out = 2u; return cp; }
+    } else if ((b0 & 0xF0u) == 0xE0u && i + 2u < n &&
+               (s[i + 1u] & 0xC0u) == 0x80u && (s[i + 2u] & 0xC0u) == 0x80u) {
+        uint32_t cp = (((uint32_t)(b0 & 0x0Fu)) << 12) |
+                      (((uint32_t)(s[i + 1u] & 0x3Fu)) << 6) |
+                      (uint32_t)(s[i + 2u] & 0x3Fu);
+        if (cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu)) { *len_out = 3u; return cp; }
+    } else if ((b0 & 0xF8u) == 0xF0u && i + 3u < n &&
+               (s[i + 1u] & 0xC0u) == 0x80u && (s[i + 2u] & 0xC0u) == 0x80u &&
+               (s[i + 3u] & 0xC0u) == 0x80u) {
+        uint32_t cp = (((uint32_t)(b0 & 0x07u)) << 18) |
+                      (((uint32_t)(s[i + 1u] & 0x3Fu)) << 12) |
+                      (((uint32_t)(s[i + 2u] & 0x3Fu)) << 6) |
+                      (uint32_t)(s[i + 3u] & 0x3Fu);
+        if (cp >= 0x10000u && cp <= 0x10FFFFu) { *len_out = 4u; return cp; }
+    }
+    *len_out = 1u;
+    return (uint32_t)b0;
+}
+
+static void xd_rev_cps(xd_bidi_cp *arr, size_t lo, size_t hi) {
+    while (lo + 1u < hi) {
+        hi--;
+        xd_bidi_cp tmp = arr[lo];
+        arr[lo] = arr[hi];
+        arr[hi] = tmp;
+        lo++;
+    }
+}
+
+static uint8_t xd_mirror_ascii(uint8_t c) {
+    if (c == '(') return ')';
+    if (c == ')') return '(';
+    if (c == '[') return ']';
+    if (c == ']') return '[';
+    if (c == '{') return '}';
+    if (c == '}') return '{';
+    if (c == '<') return '>';
+    if (c == '>') return '<';
+    return c;
+}
+
+XENO_KERNEL_API size_t xl_bidi_reorder_utf8(
+    const uint8_t *in_utf8,
+    size_t in_len,
+    uint8_t *out_utf8,
+    size_t out_cap
+) {
+    if (!in_utf8 || !out_utf8 || in_len == 0u || out_cap < in_len || in_len > XD_MAX_INPUT) return 0u;
+    xd_bidi_cp *cps = (xd_bidi_cp *)malloc(in_len * sizeof(xd_bidi_cp));
+    if (!cps) return 0u;
+
+    size_t n_cp = 0u, i = 0u;
+    while (i < in_len) {
+        uint8_t ulen = 1u;
+        uint32_t cp = xd_decode_utf8_one(in_utf8, in_len, i, &ulen);
+        cps[n_cp].cp = cp;
+        cps[n_cp].off = (uint32_t)i;
+        cps[n_cp].len = ulen;
+        cps[n_cp].cls = xd_bidi_class(cp);
+        n_cp++;
+        i += (size_t)ulen;
+    }
+
+    /* Reverse contiguous RTL runs (bridging internal neutrals/digits between RTL chars) */
+    size_t p = 0u;
+    while (p < n_cp) {
+        if (cps[p].cls != 1u) { p++; continue; }
+        size_t rs = p, re = p + 1u;
+        size_t scan = re;
+        while (scan < n_cp && cps[scan].cls != 0u) {
+            if (cps[scan].cls == 1u) re = scan + 1u;
+            scan++;
+        }
+        xd_rev_cps(cps, rs, re);
+        /* Re-reverse contiguous ASCII digit runs inside the RTL span so numbers stay LTR */
+        size_t k = rs;
+        while (k < re) {
+            if (cps[k].cls == 3u) {
+                size_t ds = k;
+                while (k < re && cps[k].cls == 3u) k++;
+                xd_rev_cps(cps, ds, k);
+            } else {
+                k++;
+            }
+        }
+        /* Mark single-byte brackets inside RTL span as mirrored via high bit of cls */
+        for (size_t m = rs; m < re; m++) {
+            if (cps[m].len == 1u && cps[m].cls == 2u) cps[m].cls |= 0x80u;
+        }
+        p = re;
+    }
+
+    size_t w = 0u;
+    for (size_t k = 0u; k < n_cp; k++) {
+        if ((cps[k].cls & 0x80u) != 0u && cps[k].len == 1u) {
+            out_utf8[w++] = xd_mirror_ascii(in_utf8[cps[k].off]);
+        } else {
+            memcpy(out_utf8 + w, in_utf8 + cps[k].off, cps[k].len);
+            w += cps[k].len;
+        }
+    }
+    free(cps);
+    return w;
+}
+
+/* =========================================================================
+ * v12.0 #115 — Structured JSON DOM inspector tree dump (iterative)
+ * ========================================================================= */
+static int xd_json_str(xd_buf *out, const uint8_t *s, size_t n) {
+    static const char hex[] = "0123456789abcdef";
+    if (!xd_putc(out, '"')) return 0;
+    for (size_t i = 0u; i < n; i++) {
+        uint8_t c = s[i];
+        if (c == '"') { if (!xd_put(out, "\\\"", 2u)) return 0; }
+        else if (c == '\\') { if (!xd_put(out, "\\\\", 2u)) return 0; }
+        else if (c == '\b') { if (!xd_put(out, "\\b", 2u)) return 0; }
+        else if (c == '\f') { if (!xd_put(out, "\\f", 2u)) return 0; }
+        else if (c == '\n') { if (!xd_put(out, "\\n", 2u)) return 0; }
+        else if (c == '\r') { if (!xd_put(out, "\\r", 2u)) return 0; }
+        else if (c == '\t') { if (!xd_put(out, "\\t", 2u)) return 0; }
+        else if (c < 0x20u) {
+            uint8_t u[6] = {'\\', 'u', '0', '0', (uint8_t)hex[c >> 4], (uint8_t)hex[c & 0x0Fu]};
+            if (!xd_put(out, u, 6u)) return 0;
+        } else if (!xd_putc(out, c)) return 0;
+    }
+    return xd_putc(out, '"');
+}
+
+static int xd_json_attrs(xd_buf *out, const uint8_t *attrs, size_t len) {
+    if (!xd_putc(out, '{')) return 0;
+    size_t p = 0u;
+    int first = 1;
+    while (p < len) {
+        while (p < len && attrs[p] == ' ') p++;
+        if (p >= len) break;
+        size_t ks = p;
+        while (p < len && attrs[p] != '=') p++;
+        size_t kn = p - ks;
+        if (p >= len || attrs[p] != '=') break;
+        p++;
+        if (p >= len || attrs[p] != '"') break;
+        p++;
+        size_t vs = p;
+        while (p < len && attrs[p] != '"') p++;
+        size_t vn = p - vs;
+        if (p < len) p++;
+        if (!first && !xd_putc(out, ',')) return 0;
+        first = 0;
+        if (!xd_json_str(out, attrs + ks, kn) || !xd_putc(out, ':') || !xd_json_str(out, attrs + vs, vn)) {
+            return 0;
+        }
+    }
+    return xd_putc(out, '}');
+}
+
+static int xd_json_uint(xd_buf *out, size_t v) {
+    char buf[32];
+    size_t n = 0u;
+    if (v == 0u) return xd_putc(out, '0');
+    while (v > 0u && n < sizeof(buf)) {
+        buf[n++] = (char)('0' + (v % 10u));
+        v /= 10u;
+    }
+    while (n > 0u) {
+        if (!xd_putc(out, (uint8_t)buf[--n])) return 0;
+    }
+    return 1;
+}
+
+XENO_KERNEL_API size_t xl_dom_inspect_tree(
+    const uint8_t *html,
+    size_t html_len,
+    uint8_t *out_json,
+    size_t out_cap
+) {
+    if (!out_json || out_cap == 0u || (!html && html_len != 0u) || html_len > XD_MAX_INPUT) return 0u;
+    xd_parser ps;
+    xd_init(&ps, html, html_len);
+    if (!xd_parse(&ps)) { xd_free(&ps); return 0u; }
+
+    xd_buf j;
+    memset(&j, 0, sizeof(j));
+    size_t el_count = 0u;
+    for (size_t i = 1u; i < ps.n_nodes; i++) {
+        if (ps.nodes[i].tag_len > 0u) el_count++;
+    }
+
+    int ok = xd_put(&j, "{\"type\":\"root\",\"nodes\":", 23u) &&
+             xd_json_uint(&j, el_count) &&
+             xd_put(&j, ",\"children\":[", 13u);
+
+    /* Iterative traversal stack */
+    size_t stk_idx[XD_MAX_DEPTH + 4u];
+    uint8_t stk_phase[XD_MAX_DEPTH + 4u]; /* 0=enter, 1=close el */
+    int sp = 0;
+    size_t cur = ps.nodes[0].first_child;
+    int need_comma = 0;
+
+    while (ok) {
+        if (cur != XD_NONE) {
+            const xd_node *nd = &ps.nodes[cur];
+            if (need_comma) ok = xd_putc(&j, ',');
+            if (!ok) break;
+            if (nd->tag_len == 0u) {
+                ok = xd_put(&j, "{\"type\":\"text\",\"text\":", 22u) &&
+                     xd_json_str(&j, ps.text.p + nd->text_off, nd->text_len) &&
+                     xd_putc(&j, '}');
+                need_comma = 1;
+                cur = nd->next_sibling;
+            } else {
+                ok = xd_put(&j, "{\"type\":\"el\",\"tag\":", 19u) &&
+                     xd_json_str(&j, ps.tags.p + nd->tag_off, nd->tag_len) &&
+                     xd_put(&j, ",\"attrs\":", 9u) &&
+                     xd_json_attrs(&j, ps.attrs.p + nd->attr_off, nd->attr_len) &&
+                     xd_put(&j, ",\"children\":[", 13u);
+                if (!ok) break;
+                if (sp >= (int)(XD_MAX_DEPTH + 2u)) { ok = 0; break; }
+                stk_idx[sp] = cur;
+                stk_phase[sp] = 1u;
+                sp++;
+                need_comma = 0;
+                cur = nd->first_child;
+            }
+        } else if (sp > 0) {
+            sp--;
+            size_t finished = stk_idx[sp];
+            (void)stk_phase[sp];
+            ok = xd_put(&j, "]}", 2u);
+            need_comma = 1;
+            cur = ps.nodes[finished].next_sibling;
+        } else {
+            break;
+        }
+    }
+    if (ok) ok = xd_put(&j, "]}", 2u);
+
+    size_t written = 0u;
+    if (ok && j.n <= out_cap) {
+        memcpy(out_json, j.p, j.n);
+        written = j.n;
+    }
+    free(j.p);
+    xd_free(&ps);
+    return written;
+}

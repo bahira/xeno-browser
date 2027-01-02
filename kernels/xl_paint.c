@@ -17,6 +17,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__AVX2__) && !defined(__FTLC__)
+#include <immintrin.h>
+#elif (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(__FTLC__)
+#include <arm_neon.h>
+#endif
+
 #include "xeno_kernels.h"
 #include "xl_font.h"
 
@@ -119,6 +125,19 @@ static void xp_fill_span(
     if (span <= 0) return;
     int32_t px = 0;
     if (a == 255u) {
+#if defined(__AVX2__) && !defined(__FTLC__)
+        __m256i vpack = _mm256_set1_epi32((int)packed);
+        for (; px + 8 <= span; px += 8) {
+            _mm256_storeu_si256((__m256i *)(void *)row, vpack);
+            row += 32;
+        }
+#elif (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(__FTLC__)
+        uint32x4_t vpack = vdupq_n_u32(packed);
+        for (; px + 4 <= span; px += 4) {
+            vst1q_u32((uint32_t *)(void *)row, vpack);
+            row += 16;
+        }
+#endif
         for (; px + 4 <= span; px += 4) {
             memcpy(row + 0, &packed, 4u);
             memcpy(row + 4, &packed, 4u);
@@ -132,6 +151,29 @@ static void xp_fill_span(
         }
     } else {
         /* Porter-Duff source-over onto premultiplied RGBA8 destination */
+#if defined(__AVX2__) && !defined(__FTLC__)
+        const __m256i vsrc = _mm256_setr_epi16(
+            (short)sra, (short)sga, (short)sba, (short)(a * 255u),
+            (short)sra, (short)sga, (short)sba, (short)(a * 255u),
+            (short)sra, (short)sga, (short)sba, (short)(a * 255u),
+            (short)sra, (short)sga, (short)sba, (short)(a * 255u)
+        );
+        const __m256i via = _mm256_set1_epi16((short)ia);
+        const __m256i v128 = _mm256_set1_epi16(128);
+        for (; px + 4 <= span; px += 4) {
+            __m128i dst8 = _mm_loadu_si128((const __m128i *)(const void *)row);
+            __m256i dst16 = _mm256_cvtepu8_epi16(dst8);
+            __m256i acc = _mm256_add_epi16(vsrc, _mm256_mullo_epi16(dst16, via));
+            __m256i t = _mm256_add_epi16(acc, v128);
+            __m256i res16 = _mm256_srli_epi16(_mm256_add_epi16(t, _mm256_srli_epi16(t, 8)), 8);
+            /* Match exact alpha: a + div255(dst_a * ia) == div255(a*255 + dst_a*ia) */
+            __m128i lo = _mm256_castsi256_si128(res16);
+            __m128i hi = _mm256_extracti128_si256(res16, 1);
+            __m128i out8 = _mm_packus_epi16(lo, hi);
+            _mm_storeu_si128((__m128i *)(void *)row, out8);
+            row += 16;
+        }
+#endif
         for (; px + 4 <= span; px += 4) {
             row[0]  = xp_div255(sra + (uint32_t)row[0]  * ia);
             row[1]  = xp_div255(sga + (uint32_t)row[1]  * ia);
