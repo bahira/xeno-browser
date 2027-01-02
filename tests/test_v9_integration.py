@@ -39,9 +39,9 @@ def test_v9_version_packaging_and_shift_left():
     host_path = os.path.join(ROOT, "xeno_native_host.py")
     with open(host_path, "r", encoding="utf-8") as fh:
         host_src = fh.read()
-    assert 'XENO_CURRENT_VERSION = "v11.0.0"' in host_src
-    assert host.XENO_CURRENT_VERSION == "v11.0.0"
-    assert xeno_updater.CURRENT_VERSION == "v11.0.0"
+    assert 'XENO_CURRENT_VERSION = "v12.0.0"' in host_src
+    assert host.XENO_CURRENT_VERSION == "v12.0.0"
+    assert xeno_updater.CURRENT_VERSION == "v12.0.0"
     assert "v8.2.0" not in host_src
 
     spec_path = os.path.join(ROOT, "xeno-browser.spec")

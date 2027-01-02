@@ -111,7 +111,12 @@
     "xeno_crypto_v11.py",
     "xeno_science_v11.py",
     "xeno_workspace_ux_v11.py",
-    "xeno_host_commands.py"
+    "xeno_host_commands.py",
+    "xeno_crypto_pq_v12.py",
+    "xeno_spatial_v12.py",
+    "xeno_devtools_v12.py",
+    "xeno_media_ai_v12.py",
+    "xeno_hw_os_v12.py"
   ],
   "v8_tests": [
     "tests/test_adblock_v2.py",
@@ -153,6 +158,14 @@
     "tests/test_v11_science.py",
     "tests/test_v11_workspace_ux.py",
     "tests/test_v11_integration.py",
+    "tests/test_parity_contract.py"
+  ],
+  "v12_tests": [
+    "tests/test_xl_v12_engine.py",
+    "tests/test_v12_crypto_pq.py",
+    "tests/test_v12_spatial_devtools.py",
+    "tests/test_v12_media_ai_hw.py",
+    "tests/test_v12_integration.py",
     "tests/test_parity_contract.py"
   ]
 }

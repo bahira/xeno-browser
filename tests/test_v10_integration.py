@@ -39,10 +39,10 @@ def _extract_fn_sources(path: str) -> Dict[str, str]:
 
 def test_v10_version_packaging_shift_left_and_palette():
     host_src = open(os.path.join(ROOT, "xeno_native_host.py"), "r", encoding="utf-8").read()
-    assert 'XENO_CURRENT_VERSION = "v11.0.0"' in host_src
-    assert host.XENO_CURRENT_VERSION == "v11.0.0"
-    assert xeno_updater.CURRENT_VERSION == "v11.0.0"
-    assert "v11.0.0" in xeno_updater.USER_AGENT
+    assert 'XENO_CURRENT_VERSION = "v12.0.0"' in host_src
+    assert host.XENO_CURRENT_VERSION == "v12.0.0"
+    assert xeno_updater.CURRENT_VERSION == "v12.0.0"
+    assert "v12.0.0" in xeno_updater.USER_AGENT
 
     spec_src = open(os.path.join(ROOT, "xeno-browser.spec"), "r", encoding="utf-8").read()
     for mod in ("xeno_telemetry_v10", "xeno_ux_v10"):

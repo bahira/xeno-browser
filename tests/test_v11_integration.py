@@ -38,15 +38,15 @@ def _extract_fn_sources(path: str) -> Dict[str, str]:
 
 def test_v11_version_parity_spec_and_shift_left() -> None:
     host_src = _read("xeno_native_host.py")
-    assert 'XENO_CURRENT_VERSION = "v11.0.0"' in host_src
-    assert host.XENO_CURRENT_VERSION == "v11.0.0"
-    assert xeno_updater.CURRENT_VERSION == "v11.0.0"
-    assert "v11.0.0" in xeno_updater.USER_AGENT
+    assert 'XENO_CURRENT_VERSION = "v12.0.0"' in host_src
+    assert host.XENO_CURRENT_VERSION == "v12.0.0"
+    assert xeno_updater.CURRENT_VERSION == "v12.0.0"
+    assert "v12.0.0" in xeno_updater.USER_AGENT
 
     cargo_src = _read("native_host_rs/Cargo.toml")
-    assert 'version = "11.0.0"' in cargo_src
+    assert 'version = "12.0.0"' in cargo_src
     rust_main_src = _read("native_host_rs/src/main.rs")
-    assert 'SHELL_VERSION: &str = "v11.0.0"' in rust_main_src
+    assert 'SHELL_VERSION: &str = "v12.0.0"' in rust_main_src
 
     expected_mods = (
         "prompt_guard",

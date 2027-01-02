@@ -56,7 +56,7 @@ except Exception:
 try:
     from xeno_updater import CURRENT_VERSION as XENO_CURRENT_VERSION
 except Exception:
-    XENO_CURRENT_VERSION = "v11.0.0"
+    XENO_CURRENT_VERSION = "v12.0.0"
 
 try:
     from xeno_power_features import (
@@ -365,6 +365,7 @@ except Exception:
 try:
     from xeno_host_commands import (
         V11_COMMAND_CATALOG as _V11_COMMAND_CATALOG,
+        V12_COMMAND_CATALOG as _V12_COMMAND_CATALOG,
         apply_bionic_reading as _v11_apply_bionic_reading,
         build_window_pin_opacity as _v11_build_window_pin_opacity,
         check_dirty_forms_close as _v11_check_dirty_forms_close,
@@ -373,13 +374,16 @@ try:
         create_pomodoro_timer as _v11_create_pomodoro_timer,
         create_zen_mode_state as _v11_create_zen_mode_state,
         dispatch_v11_command as _v11_dispatch_command,
+        dispatch_v12_command as _v12_dispatch_command,
         get_element_picker_js as _v11_get_element_picker_js,
         get_theme_palette as _v11_get_theme_palette,
         is_v11_command as _v11_is_command,
+        is_v12_command as _v12_is_command,
         toggle_zen_mode as _v11_toggle_zen_mode,
     )
 except Exception:
     _V11_COMMAND_CATALOG = []
+    _V12_COMMAND_CATALOG = []
     _v11_apply_bionic_reading = None  # type: ignore[assignment]
     _v11_build_window_pin_opacity = None  # type: ignore[assignment]
     _v11_check_dirty_forms_close = None  # type: ignore[assignment]
@@ -388,9 +392,11 @@ except Exception:
     _v11_create_pomodoro_timer = None  # type: ignore[assignment]
     _v11_create_zen_mode_state = None  # type: ignore[assignment]
     _v11_dispatch_command = None  # type: ignore[assignment]
+    _v12_dispatch_command = None  # type: ignore[assignment]
     _v11_get_element_picker_js = None  # type: ignore[assignment]
     _v11_get_theme_palette = None  # type: ignore[assignment]
     _v11_is_command = None  # type: ignore[assignment]
+    _v12_is_command = None  # type: ignore[assignment]
     _v11_toggle_zen_mode = None  # type: ignore[assignment]
 
 VALID_HOST_THEMES: frozenset[str] = frozenset({"obsidian", "amoled", "light", "slate", "nord", "high_contrast"})
@@ -1758,6 +1764,18 @@ def dispatch_v11_host_command(cmd_id: str, context: Optional[Mapping[str, Any]] 
     if _v11_dispatch_command is None:
         return {"ok": False, "cmd_id": cmd_id, "error": "xeno_host_commands unavailable"}
     return _v11_dispatch_command(cmd_id, context)
+
+
+def is_v12_host_command(cmd_id: str) -> bool:
+    """Return True if ``cmd_id`` is registered in ``V12_COMMAND_CATALOG``."""
+    return bool(_v12_is_command(cmd_id)) if _v12_is_command is not None else False
+
+
+def dispatch_v12_host_command(cmd_id: str, context: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+    """Safely dispatch a v12 command id via ``xeno_host_commands``."""
+    if _v12_dispatch_command is None:
+        return {"ok": False, "cmd_id": cmd_id, "error": "xeno_host_commands unavailable"}
+    return _v12_dispatch_command(cmd_id, context)
 
 
 def create_host_zen_mode_state(**kwargs: Any) -> Any:
@@ -3235,12 +3253,12 @@ PALETTE_COMMANDS: List[Dict[str, str]] = [
     {"kind": "cmd", "id": "export_profile", "label": "📤 Export Portable Profile (.zip)", "keywords": "export portable profile zip backup migrate"},
 ]
 
-if _V11_COMMAND_CATALOG:
+if _V11_COMMAND_CATALOG or _V12_COMMAND_CATALOG:
     _existing_pal_ids = {c["id"] for c in PALETTE_COMMANDS}
-    for _v11_cmd in _V11_COMMAND_CATALOG:
-        if _v11_cmd["id"] not in _existing_pal_ids:
-            PALETTE_COMMANDS.append(dict(_v11_cmd))
-            _existing_pal_ids.add(_v11_cmd["id"])
+    for _ext_cmd in (*_V11_COMMAND_CATALOG, *_V12_COMMAND_CATALOG):
+        if _ext_cmd["id"] not in _existing_pal_ids:
+            PALETTE_COMMANDS.append(dict(_ext_cmd))
+            _existing_pal_ids.add(_ext_cmd["id"])
 
 
 def build_command_palette_results(
@@ -7944,6 +7962,10 @@ def _run_unified_win32_host_sta(
                         v11_res = dispatch_v11_host_command(cid, v11_ctx)
                         if not v11_res.get("ok"):
                             MessageBox.Show(str(v11_res.get("error") or "Command failed"), "XENO v11", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+                elif cid and is_v12_host_command(cid):
+                    v12_res = dispatch_v12_host_command(cid, {"tabs": _cur_tabs()})
+                    if not v12_res.get("ok"):
+                        MessageBox.Show(str(v12_res.get("error") or "Command failed"), "XENO v12", MessageBoxButtons.OK, MessageBoxIcon.Warning)
                 elif cid and cid.startswith("ws_"):
                     switch_workspace(cid[3:])
 
