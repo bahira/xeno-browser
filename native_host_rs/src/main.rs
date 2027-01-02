@@ -12,8 +12,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-pub const SHELL_VERSION: &str = "v10.0.0";
-pub const SHELL_VERSION_NUM: &str = "10.0.0";
+pub const SHELL_VERSION: &str = "v11.0.0";
+pub const SHELL_VERSION_NUM: &str = "11.0.0";
 const EPHEMERAL_DIR_PREFIX: &str = "xeno_ephemeral_";
 static EPHEMERAL_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -205,6 +205,7 @@ fn run_doctor_report(
 
     let (gdi_objects, user_objects) = win32_shell::get_gui_resources();
     let rss_kb = win32_shell::get_process_rss_kb();
+    let eco_qos_ok = win32_shell::probe_eco_qos();
 
     let report = format!(
         "doctor.version={SHELL_VERSION}\n\
@@ -213,6 +214,7 @@ fn run_doctor_report(
          doctor.startup_ms={startup_ms:.2}\n\
          doctor.webview2_loader={}\n\
          doctor.c99_kernels={}\n\
+         doctor.eco_qos={}\n\
          doctor.gdi_objects={gdi_objects}\n\
          doctor.user_objects={user_objects}\n\
          doctor.smoke_gui_available=OK\n\
@@ -224,6 +226,7 @@ fn run_doctor_report(
          RUST_DOCTOR={}",
         if loader_ok { "OK" } else { "MISSING" },
         if kernels_ok { "OK (7/7)" } else { "FAIL" },
+        if eco_qos_ok { "OK" } else { "FALLBACK" },
         profile_dir.display(),
         if writable_ok { "OK" } else { "FAIL" },
         st.recovered_files,
@@ -485,6 +488,53 @@ fn parse_url_arg(args: &[String]) -> Result<Option<String>, String> {
     Ok(None)
 }
 
+fn parse_value_flag(args: &[String], flag: &str) -> Result<Option<String>, String> {
+    let prefix = format!("{flag}=");
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == flag {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| format!("{flag} requires a value"))?;
+            return Ok(Some(val.clone()));
+        }
+        if let Some(val) = args[i].strip_prefix(&prefix) {
+            return Ok(Some(val.to_owned()));
+        }
+        i += 1;
+    }
+    Ok(None)
+}
+
+fn parse_app_arg(args: &[String]) -> Result<Option<String>, String> {
+    match parse_value_flag(args, "--app")? {
+        Some(val) => win32_shell::validate_detach_url(&val)
+            .map(Some)
+            .ok_or_else(|| "--app must be a valid http:// or https:// URL".to_owned()),
+        None => Ok(None),
+    }
+}
+
+fn parse_opacity_arg(args: &[String]) -> Result<u8, String> {
+    match parse_value_flag(args, "--opacity")? {
+        Some(val) => {
+            let n = val
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| "--opacity must be an integer in 50..=100".to_owned())?;
+            Ok(win32_shell::clamp_opacity_pct(n.min(255) as u8))
+        }
+        None => Ok(100),
+    }
+}
+
+fn parse_backdrop_arg(args: &[String]) -> Result<i32, String> {
+    match parse_value_flag(args, "--backdrop")? {
+        Some(val) => Ok(win32_shell::backdrop_type_from_str(&val)),
+        None => Ok(win32_shell::DWMSBT_NONE),
+    }
+}
+
 fn find_open_url(args: &[String]) -> Option<&str> {
     let mut skip_next = false;
     for a in args {
@@ -492,7 +542,10 @@ fn find_open_url(args: &[String]) -> Option<&str> {
             skip_next = false;
             continue;
         }
-        if a == "--proxy-server" || a == "--forward" || a == "--cmd" || a == "--url" {
+        if matches!(
+            a.as_str(),
+            "--proxy-server" | "--forward" | "--cmd" | "--url" | "--app" | "--opacity" | "--backdrop"
+        ) {
             skip_next = true;
             continue;
         }
@@ -515,7 +568,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some("--bench") => run_bench(),
         Some("--smoke-gui") => {
-            win32_shell::run_shell(true, false, None, None, false, None, false)?;
+            win32_shell::run_shell(win32_shell::LaunchOptions::smoke())?;
             println!("RUST_GUI_SMOKE=PASS");
             Ok(())
         }
@@ -556,10 +609,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let new_window = args.iter().any(|a| a == "--new-window");
             let ephemeral = args.iter().any(|a| a == "--ephemeral");
             let open_reader = args.iter().any(|a| a == "--reader");
+            let topmost = args.iter().any(|a| a == "--topmost");
+            let eco_qos = args.iter().any(|a| a == "--eco-qos");
+            let opacity_pct = parse_opacity_arg(&args)?;
+            let backdrop_type = parse_backdrop_arg(&args)?;
             let proxy_server = parse_proxy_arg(&args)?;
+            let app_url = parse_app_arg(&args)?;
             let explicit_url = parse_url_arg(&args)?;
-            let has_url_flag = explicit_url.is_some();
-            let open_url = explicit_url.as_deref().or_else(|| find_open_url(&args));
+            let app_mode = app_url.is_some();
+            let has_url_flag = explicit_url.is_some() || app_mode;
+            let open_url = app_url
+                .as_deref()
+                .or(explicit_url.as_deref())
+                .or_else(|| find_open_url(&args));
             if !new_window && !ephemeral && !has_url_flag && !open_reader && proxy_server.is_none() {
                 if let Some(u) = open_url {
                     if ipc::forward_to_running_xeno("default", u) {
@@ -567,29 +629,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
+            if eco_qos {
+                let _ = win32_shell::set_eco_qos(true);
+            }
             if ephemeral {
                 let guard = EphemeralDirGuard::create()?;
-                let res = win32_shell::run_shell(
-                    false,
-                    false,
+                let res = win32_shell::run_shell(win32_shell::LaunchOptions {
+                    smoke_mode: false,
+                    portable: false,
                     open_url,
-                    proxy_server.as_deref(),
-                    true,
-                    Some(guard.path()),
+                    proxy_server: proxy_server.as_deref(),
+                    ephemeral: true,
+                    ephemeral_dir: Some(guard.path()),
                     open_reader,
-                );
+                    app_mode,
+                    topmost,
+                    opacity_pct,
+                    backdrop_type,
+                });
                 drop(guard);
                 res?;
             } else {
-                win32_shell::run_shell(
-                    false,
+                win32_shell::run_shell(win32_shell::LaunchOptions {
+                    smoke_mode: false,
                     portable,
                     open_url,
-                    proxy_server.as_deref(),
-                    false,
-                    None,
+                    proxy_server: proxy_server.as_deref(),
+                    ephemeral: false,
+                    ephemeral_dir: None,
                     open_reader,
-                )?;
+                    app_mode,
+                    topmost,
+                    opacity_pct,
+                    backdrop_type,
+                })?;
             }
             Ok(())
         }
@@ -613,10 +686,11 @@ mod tests {
         let report = run_doctor_report(&dir, 4.25);
         let _ = fs::remove_dir_all(&dir);
         let text = report.unwrap();
-        assert!(text.contains("doctor.version=v10.0.0"));
+        assert!(text.contains("doctor.version=v11.0.0"));
         assert!(text.contains("doctor.rss_kb="));
         assert!(text.contains("doctor.startup_ms=4.25"));
         assert!(text.contains("doctor.c99_kernels=OK (7/7)"));
+        assert!(text.contains("doctor.eco_qos="));
         assert!(text.contains("doctor.gdi_objects="));
         assert!(text.contains("doctor.user_objects="));
         assert!(text.contains("doctor.smoke_gui_available=OK"));
@@ -625,9 +699,52 @@ mod tests {
     }
 
     #[test]
-    fn shell_version_is_v10_0_0() {
-        assert_eq!(SHELL_VERSION, "v10.0.0");
-        assert_eq!(SHELL_VERSION_NUM, "10.0.0");
+    fn shell_version_is_v11_0_0() {
+        assert_eq!(SHELL_VERSION, "v11.0.0");
+        assert_eq!(SHELL_VERSION_NUM, "11.0.0");
+    }
+
+    #[test]
+    fn parse_cli_app_arg_validates_http_https_and_rejects_unsafe() {
+        let a = vec!["--app".to_owned(), "https://app.example/dashboard".to_owned()];
+        assert_eq!(
+            parse_app_arg(&a),
+            Ok(Some("https://app.example/dashboard".to_owned()))
+        );
+        assert_eq!(find_open_url(&a), None);
+
+        let b = vec!["--app=http://127.0.0.1:8000/".to_owned()];
+        assert_eq!(parse_app_arg(&b), Ok(Some("http://127.0.0.1:8000/".to_owned())));
+
+        assert!(parse_app_arg(&["--app".to_owned(), "javascript:alert(1)".to_owned()]).is_err());
+        assert!(parse_app_arg(&["--app".to_owned(), "file:///C:/secret".to_owned()]).is_err());
+        assert!(parse_app_arg(&["--app".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn parse_cli_opacity_arg_clamps_50_to_100_and_rejects_non_numeric() {
+        assert_eq!(parse_opacity_arg(&[]), Ok(100));
+        assert_eq!(
+            parse_opacity_arg(&["--opacity".to_owned(), "75".to_owned()]),
+            Ok(75)
+        );
+        assert_eq!(parse_opacity_arg(&["--opacity=10".to_owned()]), Ok(50));
+        assert_eq!(parse_opacity_arg(&["--opacity=180".to_owned()]), Ok(100));
+        assert!(parse_opacity_arg(&["--opacity=abc".to_owned()]).is_err());
+        assert!(parse_opacity_arg(&["--opacity".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn parse_cli_backdrop_arg_maps_known_values() {
+        assert_eq!(parse_backdrop_arg(&[]), Ok(win32_shell::DWMSBT_NONE));
+        assert_eq!(
+            parse_backdrop_arg(&["--backdrop".to_owned(), "mica".to_owned()]),
+            Ok(win32_shell::DWMSBT_MAINWINDOW)
+        );
+        assert_eq!(
+            parse_backdrop_arg(&["--backdrop=acrylic".to_owned()]),
+            Ok(win32_shell::DWMSBT_TRANSIENTWINDOW)
+        );
     }
 
     #[test]

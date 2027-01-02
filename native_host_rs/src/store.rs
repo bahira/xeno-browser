@@ -13,6 +13,9 @@ pub const DEFAULT_HOMEPAGE: &str = "xeno://newtab";
 pub const DEFAULT_AUTO_SLEEP_MINUTES: u32 = 15;
 pub const DEFAULT_COOKIE_AUTO_REJECT: bool = true;
 pub const DEFAULT_FINGERPRINT_GUARD: bool = false;
+pub const DEFAULT_THEME: &str = "obsidian";
+pub const DEFAULT_RTL_UI: bool = false;
+pub const DEFAULT_UI_DENSITY: &str = "normal";
 pub const DEFAULT_NEVER_SLEEP_HOSTS: [&str; 5] = [
     "localhost",
     "127.0.0.1",
@@ -57,6 +60,22 @@ pub struct DownloadEntry {
     pub path: String,
 }
 
+pub fn normalize_theme_name(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "amoled" | "black" => "amoled",
+        "high_contrast" | "high-contrast" | "hc" => "high_contrast",
+        _ => DEFAULT_THEME,
+    }
+}
+
+pub fn normalize_ui_density(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "compact" => "compact",
+        "touch" => "touch",
+        _ => DEFAULT_UI_DENSITY,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellSettings {
     pub search_engine: String,
@@ -64,6 +83,9 @@ pub struct ShellSettings {
     pub auto_sleep_minutes: u32,
     pub cookie_auto_reject: bool,
     pub fingerprint_guard: bool,
+    pub theme: String,
+    pub rtl_ui: bool,
+    pub ui_density: String,
 }
 
 impl Default for ShellSettings {
@@ -74,6 +96,9 @@ impl Default for ShellSettings {
             auto_sleep_minutes: DEFAULT_AUTO_SLEEP_MINUTES,
             cookie_auto_reject: DEFAULT_COOKIE_AUTO_REJECT,
             fingerprint_guard: DEFAULT_FINGERPRINT_GUARD,
+            theme: DEFAULT_THEME.to_owned(),
+            rtl_ui: DEFAULT_RTL_UI,
+            ui_density: DEFAULT_UI_DENSITY.to_owned(),
         }
     }
 }
@@ -1070,6 +1095,17 @@ impl ShellStore {
                             settings.fingerprint_guard = b;
                         }
                     }
+                    "theme" => {
+                        settings.theme = normalize_theme_name(&val).to_owned();
+                    }
+                    "rtl_ui" => {
+                        if let Some(b) = parse_setting_bool(&val) {
+                            settings.rtl_ui = b;
+                        }
+                    }
+                    "ui_density" => {
+                        settings.ui_density = normalize_ui_density(&val).to_owned();
+                    }
                     _ => {}
                 }
             }
@@ -1079,12 +1115,15 @@ impl ShellStore {
 
     pub fn save_settings(&self) {
         let buf = format!(
-            "search_engine\t{}\nhomepage\t{}\nauto_sleep_minutes\t{}\ncookie_auto_reject\t{}\nfingerprint_guard\t{}\n",
+            "search_engine\t{}\nhomepage\t{}\nauto_sleep_minutes\t{}\ncookie_auto_reject\t{}\nfingerprint_guard\t{}\ntheme\t{}\nrtl_ui\t{}\nui_density\t{}\n",
             esc_field(&self.settings.search_engine),
             esc_field(&self.settings.homepage),
             self.settings.auto_sleep_minutes,
             u8::from(self.settings.cookie_auto_reject),
             u8::from(self.settings.fingerprint_guard),
+            normalize_theme_name(&self.settings.theme),
+            u8::from(self.settings.rtl_ui),
+            normalize_ui_density(&self.settings.ui_density),
         );
         let _ = atomic_write(&self.root.join("settings.tsv"), &buf);
     }
@@ -1537,5 +1576,62 @@ mod tests {
         assert!(s3.settings.cookie_auto_reject);
         assert!(!s3.settings.fingerprint_guard);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_v11_defaults_and_legacy_compat() {
+        let dir = std::env::temp_dir().join(format!("xeno_rs_store_v11_def_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("settings.tsv"), "auto_sleep_minutes\t9\n").unwrap();
+        let s = ShellStore::load(dir.clone());
+        assert_eq!(s.settings.theme, "obsidian");
+        assert!(!s.settings.rtl_ui);
+        assert_eq!(s.settings.ui_density, "normal");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_v11_roundtrip_theme_rtl_and_density() {
+        let dir = std::env::temp_dir().join(format!("xeno_rs_store_v11_rt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut s = ShellStore::load(dir.clone());
+        s.settings.theme = "amoled".to_owned();
+        s.settings.rtl_ui = true;
+        s.settings.ui_density = "touch".to_owned();
+        s.save_settings();
+        let s2 = ShellStore::load(dir.clone());
+        assert_eq!(s2.settings.theme, "amoled");
+        assert!(s2.settings.rtl_ui);
+        assert_eq!(s2.settings.ui_density, "touch");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_v11_normalizes_invalid_theme_density_and_rtl() {
+        let dir = std::env::temp_dir().join(format!("xeno_rs_store_v11_inv_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("settings.tsv"),
+            "theme\tneon\nrtl_ui\tmaybe\nui_density\tgiant\n",
+        )
+        .unwrap();
+        let s = ShellStore::load(dir.clone());
+        assert_eq!(s.settings.theme, "obsidian");
+        assert!(!s.settings.rtl_ui);
+        assert_eq!(s.settings.ui_density, "normal");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_theme_and_density_helpers() {
+        assert_eq!(normalize_theme_name("AMOLED"), "amoled");
+        assert_eq!(normalize_theme_name("high-contrast"), "high_contrast");
+        assert_eq!(normalize_theme_name("hc"), "high_contrast");
+        assert_eq!(normalize_theme_name("unknown"), "obsidian");
+        assert_eq!(normalize_ui_density("COMPACT"), "compact");
+        assert_eq!(normalize_ui_density("touch"), "touch");
+        assert_eq!(normalize_ui_density("wide"), "normal");
     }
 }

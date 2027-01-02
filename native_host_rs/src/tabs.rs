@@ -129,6 +129,8 @@ pub struct ClosedTab {
 pub struct TabStrip {
     tabs: Vec<Tab>,
     closed_tabs: Vec<ClosedTab>,
+    mru_order: Vec<u64>,
+    mru_cycle: Option<(Vec<u64>, usize)>,
     active_idx: usize,
     next_id: u64,
     locked_normal_w: Option<i32>,
@@ -154,6 +156,8 @@ impl TabStrip {
         Self {
             tabs: Vec::new(),
             closed_tabs: Vec::new(),
+            mru_order: Vec::new(),
+            mru_cycle: None,
             active_idx: 0,
             next_id: 1,
             locked_normal_w: None,
@@ -256,15 +260,79 @@ impl TabStrip {
         );
         if switch {
             self.active_idx = pos;
-        } else if pos <= self.active_idx && self.tabs.len() > 1 {
-            self.active_idx += 1;
+            self.mru_promote(id);
+        } else {
+            if pos <= self.active_idx && self.tabs.len() > 1 {
+                self.active_idx += 1;
+            }
+            self.mru_order.push(id);
         }
+        self.mru_cycle = None;
         id
+    }
+
+    #[cfg(test)]
+    pub fn mru_order(&self) -> &[u64] {
+        &self.mru_order
+    }
+
+    fn mru_promote(&mut self, id: u64) {
+        self.mru_order.retain(|&x| x != id);
+        self.mru_order.insert(0, id);
+    }
+
+    fn mru_prune(&mut self) {
+        let tabs = &self.tabs;
+        self.mru_order.retain(|id| tabs.iter().any(|t| t.id == *id));
+        for t in tabs {
+            if !self.mru_order.contains(&t.id) {
+                self.mru_order.push(t.id);
+            }
+        }
+        self.mru_cycle = None;
+    }
+
+    /// Steps through MRU tab history (`Ctrl+Tab` / `Ctrl+Shift+Tab`).
+    /// Keeps the snapshot stable until `commit_mru_cycle()` is called (e.g. on `Ctrl` release).
+    pub fn begin_or_step_mru_cycle(&mut self, reverse: bool) -> Option<usize> {
+        if self.tabs.len() < 2 {
+            return None;
+        }
+        let (order, cursor) = if let Some((snap, cur)) = self.mru_cycle.take() {
+            (snap, cur)
+        } else {
+            self.mru_prune();
+            (self.mru_order.clone(), 0)
+        };
+        if order.len() < 2 {
+            return None;
+        }
+        let next_cur = if reverse {
+            (cursor + order.len() - 1) % order.len()
+        } else {
+            (cursor + 1) % order.len()
+        };
+        let target_id = order[next_cur];
+        let target_idx = self.tabs.iter().position(|t| t.id == target_id)?;
+        self.active_idx = target_idx;
+        self.mru_cycle = Some((order, next_cur));
+        Some(target_idx)
+    }
+
+    pub fn commit_mru_cycle(&mut self) {
+        if self.mru_cycle.take().is_some() {
+            if let Some(id) = self.tabs.get(self.active_idx).map(|t| t.id) {
+                self.mru_promote(id);
+            }
+        }
     }
 
     pub fn select(&mut self, idx: usize) {
         if idx < self.tabs.len() {
             self.active_idx = idx;
+            self.mru_cycle = None;
+            let id = self.tabs[idx].id;
+            self.mru_promote(id);
         }
     }
 
@@ -471,6 +539,7 @@ impl TabStrip {
                 self.active_idx = pos;
             }
         }
+        self.mru_prune();
         removed
     }
 
@@ -550,6 +619,7 @@ impl TabStrip {
                 self.active_idx = self.active_idx.min(self.tabs.len().saturating_sub(1));
             }
         }
+        self.mru_prune();
         removed
     }
 
@@ -570,6 +640,7 @@ impl TabStrip {
         if let Some(pos) = self.tabs.iter().position(|t| t.id == keep_id) {
             self.active_idx = pos;
         }
+        self.mru_prune();
         removed
     }
 
@@ -600,10 +671,17 @@ impl TabStrip {
         let closed = self.tabs.remove(idx);
         self.push_closed(&closed);
         let rem = self.tabs.len();
+        let closed_active = idx == self.active_idx;
         if idx < self.active_idx {
             self.active_idx = self.active_idx.saturating_sub(1).min(rem - 1);
-        } else if idx == self.active_idx {
+        } else if closed_active {
             self.active_idx = idx.min(rem - 1);
+        }
+        self.mru_prune();
+        if closed_active {
+            if let Some(id) = self.tabs.get(self.active_idx).map(|t| t.id) {
+                self.mru_promote(id);
+            }
         }
         Some(closed)
     }
@@ -1012,5 +1090,54 @@ mod tests {
         let (l0, r0) = strip.tab_span(0, 960).unwrap();
         assert_eq!(strip.hit_test(r0 - 10, 10, 960, 76), TabHit::Close(0));
         assert_eq!(strip.hit_test(l0 + 10, 10, 960, 76), TabHit::Select(0));
+    }
+
+    #[test]
+    fn mru_order_tracks_selection_and_prunes_closed_tabs() {
+        let mut strip = TabStrip::new();
+        let a = strip.add_tab("A", "https://a.example", false, false, true);
+        let b = strip.add_tab("B", "https://b.example", false, false, true);
+        let c = strip.add_tab("C", "https://c.example", false, false, true);
+        assert_eq!(strip.mru_order(), &[c, b, a]);
+        strip.select(0);
+        assert_eq!(strip.mru_order(), &[a, c, b]);
+        strip.close_tab(2, false);
+        assert_eq!(strip.mru_order(), &[a, b]);
+    }
+
+    #[test]
+    fn mru_cycle_steps_forward_and_backward_then_commits() {
+        let mut strip = TabStrip::new();
+        let a = strip.add_tab("A", "https://a.example", false, false, true);
+        let b = strip.add_tab("B", "https://b.example", false, false, true);
+        let c = strip.add_tab("C", "https://c.example", false, false, true);
+        assert_eq!(strip.begin_or_step_mru_cycle(false), Some(1));
+        assert_eq!(strip.active_tab().unwrap().id, b);
+        assert_eq!(strip.begin_or_step_mru_cycle(false), Some(0));
+        assert_eq!(strip.active_tab().unwrap().id, a);
+        assert_eq!(strip.begin_or_step_mru_cycle(true), Some(1));
+        assert_eq!(strip.active_tab().unwrap().id, b);
+        strip.commit_mru_cycle();
+        assert_eq!(strip.mru_order(), &[b, c, a]);
+    }
+
+    #[test]
+    fn mru_single_tab_returns_none() {
+        let mut strip = TabStrip::new();
+        strip.add_tab("Only", "https://only.example", false, false, true);
+        assert_eq!(strip.begin_or_step_mru_cycle(false), None);
+        assert_eq!(strip.begin_or_step_mru_cycle(true), None);
+    }
+
+    #[test]
+    fn mru_direct_select_cancels_active_cycle() {
+        let mut strip = TabStrip::new();
+        let a = strip.add_tab("A", "https://a.example", false, false, true);
+        let b = strip.add_tab("B", "https://b.example", false, false, true);
+        let c = strip.add_tab("C", "https://c.example", false, false, true);
+        let _ = strip.begin_or_step_mru_cycle(false); // at b
+        strip.select(0); // explicit jump to a
+        strip.commit_mru_cycle();
+        assert_eq!(strip.mru_order(), &[a, c, b]);
     }
 }
