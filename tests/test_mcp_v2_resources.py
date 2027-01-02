@@ -49,9 +49,10 @@ def test_initialize_advertises_resources_and_lists_new_tools():
         "reading_list",
         "domain_notes",
         "unified_search",
+        "xeno_sanitize_context",
     }
     assert names == expected_all
-    assert len(names) == 20
+    assert len(names) == 21
 
 
 def test_offline_tools_work_without_api_client():

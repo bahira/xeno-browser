@@ -279,6 +279,20 @@ TOOLS: List[Dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "xeno_sanitize_context",
+        "description": "Offline untrusted web-context sanitizer: neutralizes chat-template control tags, strips invisible bidi/zero-width chars, redacts secrets/PII, and optionally wraps with a 128-bit CSPRNG sentinel.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": "Untrusted web text to sanitize"},
+                "redact_secrets": {"type": "boolean", "description": "Redact API keys, tokens, and emails (default true)"},
+                "wrap_sentinel": {"type": "boolean", "description": "Wrap output in a fresh 128-bit CSPRNG delimiter (default true)"},
+            },
+            "required": ["text"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 _OFFLINE_TOOLS = frozenset({
@@ -288,6 +302,7 @@ _OFFLINE_TOOLS = frozenset({
     "xeno_extract_structured",
     "xeno_adblock_test",
     "xeno_feed_parse",
+    "xeno_sanitize_context",
 })
 
 RESOURCES: List[Dict[str, str]] = [
@@ -612,6 +627,24 @@ def _call_offline_tool(name: str, args: Dict[str, Any]) -> str:
         import xeno_power_features
 
         return _truncate(json.dumps(xeno_power_features.parse_feed_xml(xml_text, max_items=max_items), ensure_ascii=False))
+    if name == "xeno_sanitize_context":
+        raw_text = args.get("text")
+        if not isinstance(raw_text, str):
+            raise ValueError("xeno_sanitize_context: 'text' must be a string")
+        redact_secrets = bool(args.get("redact_secrets", True))
+        wrap_sentinel = bool(args.get("wrap_sentinel", True))
+        import prompt_guard
+
+        return _truncate(
+            json.dumps(
+                prompt_guard.sanitize_web_context(
+                    raw_text,
+                    redact_secrets=redact_secrets,
+                    wrap_sentinel=wrap_sentinel,
+                ),
+                ensure_ascii=False,
+            )
+        )
     raise KeyError(name)
 
 
