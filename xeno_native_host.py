@@ -56,7 +56,7 @@ except Exception:
 try:
     from xeno_updater import CURRENT_VERSION as XENO_CURRENT_VERSION
 except Exception:
-    XENO_CURRENT_VERSION = "v10.0.0"
+    XENO_CURRENT_VERSION = "v11.0.0"
 
 try:
     from xeno_power_features import (
@@ -361,6 +361,39 @@ except Exception:
     _ux10_filter_open_tabs_by_domain = None  # type: ignore[assignment]
     _ux10_inject_strict_csp = None  # type: ignore[assignment]
     _ux10_recover_offline_tabs_from_xvm = None  # type: ignore[assignment]
+
+try:
+    from xeno_host_commands import (
+        V11_COMMAND_CATALOG as _V11_COMMAND_CATALOG,
+        apply_bionic_reading as _v11_apply_bionic_reading,
+        build_window_pin_opacity as _v11_build_window_pin_opacity,
+        check_dirty_forms_close as _v11_check_dirty_forms_close,
+        compute_rtl_mirror as _v11_compute_rtl_mirror,
+        create_mru_tab_stack as _v11_create_mru_tab_stack,
+        create_pomodoro_timer as _v11_create_pomodoro_timer,
+        create_zen_mode_state as _v11_create_zen_mode_state,
+        dispatch_v11_command as _v11_dispatch_command,
+        get_element_picker_js as _v11_get_element_picker_js,
+        get_theme_palette as _v11_get_theme_palette,
+        is_v11_command as _v11_is_command,
+        toggle_zen_mode as _v11_toggle_zen_mode,
+    )
+except Exception:
+    _V11_COMMAND_CATALOG = []
+    _v11_apply_bionic_reading = None  # type: ignore[assignment]
+    _v11_build_window_pin_opacity = None  # type: ignore[assignment]
+    _v11_check_dirty_forms_close = None  # type: ignore[assignment]
+    _v11_compute_rtl_mirror = None  # type: ignore[assignment]
+    _v11_create_mru_tab_stack = None  # type: ignore[assignment]
+    _v11_create_pomodoro_timer = None  # type: ignore[assignment]
+    _v11_create_zen_mode_state = None  # type: ignore[assignment]
+    _v11_dispatch_command = None  # type: ignore[assignment]
+    _v11_get_element_picker_js = None  # type: ignore[assignment]
+    _v11_get_theme_palette = None  # type: ignore[assignment]
+    _v11_is_command = None  # type: ignore[assignment]
+    _v11_toggle_zen_mode = None  # type: ignore[assignment]
+
+VALID_HOST_THEMES: frozenset[str] = frozenset({"obsidian", "amoled", "light", "slate", "nord", "high_contrast"})
 
 STRICT_INTERNAL_CSP: str = _ux10_STRICT_INTERNAL_CSP
 WM_QUERYENDSESSION: int = 0x0011
@@ -1714,6 +1747,105 @@ def perform_session_end_drain(
     return {"already_drained": False, "steps": steps, "errors": errors}
 
 
+# --- v11.0.0 Direct Host Helpers (delegated to xeno_host_commands, #81) ---
+def is_v11_host_command(cmd_id: str) -> bool:
+    """Return True if ``cmd_id`` is registered in ``V11_COMMAND_CATALOG``."""
+    return bool(_v11_is_command(cmd_id)) if _v11_is_command is not None else False
+
+
+def dispatch_v11_host_command(cmd_id: str, context: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+    """Safely dispatch a v11 command id via ``xeno_host_commands``."""
+    if _v11_dispatch_command is None:
+        return {"ok": False, "cmd_id": cmd_id, "error": "xeno_host_commands unavailable"}
+    return _v11_dispatch_command(cmd_id, context)
+
+
+def create_host_zen_mode_state(**kwargs: Any) -> Any:
+    """Create a ``ZenModeState`` for focus/Zen chrome toggling (#133)."""
+    return _v11_create_zen_mode_state(**kwargs) if _v11_create_zen_mode_state is not None else None
+
+
+def toggle_host_zen_mode(state: Any) -> bool:
+    """Toggle a ``ZenModeState`` instance and return its new state (#133)."""
+    return bool(_v11_toggle_zen_mode(state)) if _v11_toggle_zen_mode is not None else False
+
+
+def create_host_mru_tab_stack(initial: Optional[Sequence[str]] = None) -> Any:
+    """Create an ``MruTabStack`` for ``Ctrl+Tab`` MRU switching (#132)."""
+    return _v11_create_mru_tab_stack(initial) if _v11_create_mru_tab_stack is not None else None
+
+
+def get_host_theme_palette(theme_name: str = "obsidian") -> Dict[str, str]:
+    """Return named theme tokens including AMOLED Pure Black ``#000000`` (#377)."""
+    if _v11_get_theme_palette is not None:
+        return dict(_v11_get_theme_palette(theme_name))
+    return {"bg": "#000000" if (theme_name or "").strip().lower() == "amoled" else "#06070a"}
+
+
+def compute_host_rtl_mirror(
+    rects: Sequence[Mapping[str, Any]],
+    container_width: int,
+    *,
+    rtl: bool = True,
+) -> List[Dict[str, Any]]:
+    """Mirror horizontal layout rects for RTL UI mode (#380)."""
+    if _v11_compute_rtl_mirror is None:
+        return [dict(r) for r in rects]
+    return list(_v11_compute_rtl_mirror(rects, container_width, rtl=rtl))
+
+
+def create_host_window_pin_opacity(
+    always_on_top: bool = False,
+    opacity: int = 100,
+    **kwargs: Any,
+) -> Any:
+    """Create a validated ``WindowPinOpacityConfig`` (#370)."""
+    if _v11_build_window_pin_opacity is None:
+        return None
+    return _v11_build_window_pin_opacity(always_on_top=always_on_top, opacity=opacity, **kwargs)
+
+
+def check_host_unsaved_forms_before_close(
+    tabs: Sequence[Mapping[str, Any]],
+    draft_urls: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Check whether tabs hold unsaved form drafts prior to closing (#379)."""
+    if _v11_check_dirty_forms_close is None:
+        dirty = [dict(t) for t in tabs if t.get("has_unsaved_form") or t.get("dirty_form")]
+        return {
+            "can_close": not bool(dirty),
+            "should_confirm": bool(dirty),
+            "dirty_count": len(dirty),
+            "dirty_tabs": dirty,
+            "message": f"{len(dirty)} tab(s) have unsaved form changes. Close anyway?" if dirty else "All tabs are safe to close.",
+        }
+    return dict(_v11_check_dirty_forms_close(tabs, draft_urls=draft_urls))
+
+
+def create_host_pomodoro_timer(**kwargs: Any) -> Any:
+    """Create a ``PomodoroEyeCareTimer`` (Pomodoro + 20-20-20, #369)."""
+    return _v11_create_pomodoro_timer(**kwargs) if _v11_create_pomodoro_timer is not None else None
+
+
+def transform_host_bionic_reading(
+    raw_html: str,
+    *,
+    fixation_ratio: float = 0.45,
+    min_word_len: int = 2,
+) -> str:
+    """Apply XSS-safe Bionic Reading HTML transformation (#367)."""
+    if _v11_apply_bionic_reading is None:
+        return str(raw_html)
+    return _v11_apply_bionic_reading(raw_html, fixation_ratio=fixation_ratio, min_word_len=min_word_len)
+
+
+def build_host_element_picker_js(*, max_selector_depth: int = 5) -> str:
+    """Return Element Picker cosmetic Adblock rule JS (#398)."""
+    if _v11_get_element_picker_js is None:
+        return "(() => {})()"
+    return _v11_get_element_picker_js(max_selector_depth=max_selector_depth)
+
+
 def inspect_host_download(path: str, mime_type: str = "") -> Dict[str, Any]:
     """Inspect a download filename for RTL override, double extensions, and MIME mismatch."""
     raw = str(path or "")
@@ -2805,6 +2937,11 @@ def load_host_prefs(base_profile_dir: str) -> Dict[str, Any]:
         "cookie_auto_reject": DEFAULT_COOKIE_AUTO_REJECT,
         "custom_workspaces": [],
         "doh_preset": "off",
+        "theme": "obsidian",
+        "rtl_ui": False,
+        "zen_mode": False,
+        "always_on_top": False,
+        "window_opacity": 100,
     }
     if not os.path.isfile(path):
         return dict(defaults)
@@ -2837,6 +2974,17 @@ def load_host_prefs(base_profile_dir: str) -> Dict[str, Any]:
         if isinstance(data.get("doh_preset"), str):
             dp = data["doh_preset"].strip().lower()
             out["doh_preset"] = dp if dp in DOH_PRESETS else "off"
+        if isinstance(data.get("theme"), str):
+            th = data["theme"].strip().lower()
+            out["theme"] = th if th in VALID_HOST_THEMES else "obsidian"
+        if isinstance(data.get("rtl_ui"), bool):
+            out["rtl_ui"] = data["rtl_ui"]
+        if isinstance(data.get("zen_mode"), bool):
+            out["zen_mode"] = data["zen_mode"]
+        if isinstance(data.get("always_on_top"), bool):
+            out["always_on_top"] = data["always_on_top"]
+        if isinstance(data.get("window_opacity"), int) and not isinstance(data.get("window_opacity"), bool):
+            out["window_opacity"] = max(50, min(100, data["window_opacity"]))
         if isinstance(data.get("active_workspace"), str):
             out["active_workspace"] = sanitize_workspace_id(data["active_workspace"])
         if isinstance(data.get("zoom_by_site"), dict):
@@ -3086,6 +3234,13 @@ PALETTE_COMMANDS: List[Dict[str, str]] = [
     {"kind": "cmd", "id": "page_transforms", "label": "✨ Safe Page Transforms (Readable / Print / Outline)", "keywords": "page transform readable contrast sticky outline print"},
     {"kind": "cmd", "id": "export_profile", "label": "📤 Export Portable Profile (.zip)", "keywords": "export portable profile zip backup migrate"},
 ]
+
+if _V11_COMMAND_CATALOG:
+    _existing_pal_ids = {c["id"] for c in PALETTE_COMMANDS}
+    for _v11_cmd in _V11_COMMAND_CATALOG:
+        if _v11_cmd["id"] not in _existing_pal_ids:
+            PALETTE_COMMANDS.append(dict(_v11_cmd))
+            _existing_pal_ids.add(_v11_cmd["id"])
 
 
 def build_command_palette_results(
@@ -4245,6 +4400,15 @@ def _run_unified_win32_host_sta(
         current_ws[0] = "perso"
 
     is_fullscreen = [False]
+    zen_state = create_host_zen_mode_state(enabled=bool(host_prefs.get("zen_mode", False)))
+    mru_stack = create_host_mru_tab_stack()
+    pomodoro_timer = create_host_pomodoro_timer()
+    pin_opacity_cfg = create_host_window_pin_opacity(
+        always_on_top=bool(host_prefs.get("always_on_top", False)),
+        opacity=int(host_prefs.get("window_opacity", 100)),
+    )
+    active_theme = [str(host_prefs.get("theme", "obsidian"))]
+    rtl_ui_enabled = [bool(host_prefs.get("rtl_ui", False))]
     host_closing = [False]
     ws_icon_cache: Dict[str, Any] = {}
     manual_fs = [False]
@@ -6787,6 +6951,11 @@ def _run_unified_win32_host_sta(
         _set_cur_idx(idx)
         cur = tlist[idx]
         cur["last_active_ts"] = time.time()
+        if mru_stack is not None:
+            try:
+                mru_stack.visit(f"{current_ws[0]}:{int(cur.get('id') or idx)}")
+            except Exception:
+                pass
         if cur.get("sleeping"):
             wake_tab(cur, current_ws[0])
         _hide_all_primary_webviews()
@@ -7450,6 +7619,67 @@ def _run_unified_win32_host_sta(
         manual_fs[0] = not manual_fs[0]
         _set_fullscreen(manual_fs[0] or element_fs[0])
 
+    def toggle_zen_ui() -> None:
+        zen_on = toggle_host_zen_mode(zen_state) if zen_state is not None else (not bool(is_fullscreen[0]))
+        host_prefs["zen_mode"] = bool(zen_on)
+        save_host_prefs(profile_dir, host_prefs)
+        _set_fullscreen(bool(zen_on) or element_fs[0])
+
+    def toggle_amoled_theme() -> None:
+        next_theme = "obsidian" if active_theme[0] == "amoled" else "amoled"
+        active_theme[0] = next_theme
+        pal_toks = get_host_theme_palette(next_theme)
+        bg_hex = pal_toks.get("bg", "#000000").lstrip("#")
+        try:
+            r, g, b = int(bg_hex[0:2], 16), int(bg_hex[2:4], 16), int(bg_hex[4:6], 16)
+            form.BackColor = Color.FromArgb(r, g, b)
+        except Exception:
+            pass
+        host_prefs["theme"] = next_theme
+        save_host_prefs(profile_dir, host_prefs)
+
+    def toggle_rtl_ui() -> None:
+        rtl_ui_enabled[0] = not rtl_ui_enabled[0]
+        host_prefs["rtl_ui"] = bool(rtl_ui_enabled[0])
+        save_host_prefs(profile_dir, host_prefs)
+        try:
+            _ = compute_host_rtl_mirror([], int(form.ClientSize.Width), rtl=rtl_ui_enabled[0])
+        except Exception:
+            pass
+        _resize_url_box()
+
+    def toggle_always_on_top_ui(opacity: Optional[int] = None) -> None:
+        nonlocal pin_opacity_cfg
+        want_top = not bool(getattr(form, "TopMost", False))
+        cur_op = int(opacity if opacity is not None else host_prefs.get("window_opacity", 100))
+        pin_opacity_cfg = create_host_window_pin_opacity(always_on_top=want_top, opacity=cur_op)
+        eff_op = int(pin_opacity_cfg.effective_opacity()) if pin_opacity_cfg is not None else max(50, min(100, cur_op))
+        try:
+            form.TopMost = want_top
+            form.Opacity = float(eff_op) / 100.0
+        except Exception:
+            pass
+        host_prefs["always_on_top"] = want_top
+        host_prefs["window_opacity"] = eff_op
+        save_host_prefs(profile_dir, host_prefs)
+
+    def _cycle_mru_tab(step: int) -> None:
+        tl_mru = _cur_tabs()
+        if not tl_mru:
+            return
+        if mru_stack is not None and len(tl_mru) > 1:
+            try:
+                ws_now = current_ws[0]
+                key_to_idx = {f"{ws_now}:{int(t.get('id') or i)}": i for i, t in enumerate(tl_mru)}
+                mru_stack.sync(list(key_to_idx.keys()))
+                target_key = mru_stack.cycle(steps=step)
+                if target_key in key_to_idx:
+                    switch_tab(key_to_idx[target_key])
+                    return
+            except Exception:
+                pass
+        switch_tab((_cur_idx() + step) % len(tl_mru))
+
     def toggle_bookmarks_bar() -> None:
         bm_visible[0] = not bm_visible[0]
         bm_strip.Visible = bm_visible[0]
@@ -7685,6 +7915,35 @@ def _run_unified_win32_host_sta(
                     open_page_transforms_dialog()
                 elif cid == "export_profile":
                     export_portable_profile_interactive()
+                elif cid and is_v11_host_command(cid):
+                    if cid == "v11_zen_mode":
+                        toggle_zen_ui()
+                    elif cid == "v11_theme_amoled":
+                        toggle_amoled_theme()
+                    elif cid == "v11_rtl_mirror":
+                        toggle_rtl_ui()
+                    elif cid == "v11_window_pin_opacity":
+                        toggle_always_on_top_ui()
+                    elif cid == "v11_mru_stack":
+                        _cycle_mru_tab(1)
+                    elif cid == "v11_element_picker":
+                        core_ep = _active_core()
+                        if core_ep is not None:
+                            try:
+                                core_ep.ExecuteScriptAsync(build_host_element_picker_js())
+                            except Exception:
+                                pass
+                    else:
+                        v11_ctx: Dict[str, Any] = {"tabs": _cur_tabs(), "timer": pomodoro_timer}
+                        if cid == "v11_pomodoro_eye_care":
+                            v11_ctx["action"] = "start"
+                        elif cid == "v11_bionic_reading":
+                            tl_bio = _cur_tabs()
+                            t_title = str(tl_bio[_cur_idx()].get("title") or "") if tl_bio and 0 <= _cur_idx() < len(tl_bio) else ""
+                            v11_ctx["html"] = f"<p>{t_title or 'Bionic reading ready.'}</p>"
+                        v11_res = dispatch_v11_host_command(cid, v11_ctx)
+                        if not v11_res.get("ok"):
+                            MessageBox.Show(str(v11_res.get("error") or "Command failed"), "XENO v11", MessageBoxButtons.OK, MessageBoxIcon.Warning)
                 elif cid and cid.startswith("ws_"):
                     switch_workspace(cid[3:])
 
@@ -11720,11 +11979,9 @@ def _run_unified_win32_host_sta(
             url_box.Focus()
             url_box.SelectAll()
         elif action == "prev_tab":
-            if _cur_tabs():
-                switch_tab((_cur_idx() - 1) % len(_cur_tabs()))
+            _cycle_mru_tab(-1)
         elif action == "next_tab":
-            if _cur_tabs():
-                switch_tab((_cur_idx() + 1) % len(_cur_tabs()))
+            _cycle_mru_tab(1)
         elif action == "reload":
             _reload_active()
         elif action == "toggle_bookmark":
@@ -11849,7 +12106,23 @@ def _run_unified_win32_host_sta(
             kept_urls, remapped_idx = filter_session_tabs(tlist, local_prefix=local_pref, active_idx=workspace_active[wid])
             save_session_tabs(ws_sess, kept_urls, remapped_idx, local_prefix=local_pref, clean_exit=clean_exit)
 
-    def _on_closing(_s: Any, _e: Any) -> None:
+    def _on_closing(_s: Any, e: Any) -> None:
+        if not session_end_drained[0]:
+            all_open_tabs = [t for _tl in workspace_tabs.values() for t in _tl]
+            dirty_info = check_host_unsaved_forms_before_close(all_open_tabs)
+            if dirty_info.get("should_confirm"):
+                n_dirty = int(dirty_info.get("dirty_count") or 1)
+                if MessageBox.Show(
+                    f"{n_dirty} tab(s) may have unsaved form input. Close XENO-Browser anyway?",
+                    "Unsaved Changes (#379)",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning,
+                ) != DialogResult.Yes:
+                    try:
+                        e.Cancel = True
+                    except Exception:
+                        pass
+                    return
         host_closing[0] = True
         if ipc_server_holder[0] is not None:
             try:

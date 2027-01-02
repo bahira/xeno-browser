@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-XENO-Browser v10.0.0 — SHA-256 Verified Cross-Platform Self-Updater + XDLT1 Delta Patcher.
+XENO-Browser v11.0.0 — SHA-256 Verified Cross-Platform Self-Updater + XDLT1 Delta Patcher.
 
 Checks GitHub Releases (bahira/xeno-browser), downloads the matching OS binary
 and SHA256SUMS.txt, verifies exact cryptographic SHA-256 integrity (fail-closed),
@@ -24,7 +24,7 @@ import urllib.request
 from typing import Any, Dict, List, Tuple
 
 REPO = "bahira/xeno-browser"
-CURRENT_VERSION = "v10.0.0"
+CURRENT_VERSION = "v11.0.0"
 USER_AGENT = f"XENO-Browser/{CURRENT_VERSION} (+https://github.com/{REPO})"
 
 DELTA_MAGIC = b"XDLT1"

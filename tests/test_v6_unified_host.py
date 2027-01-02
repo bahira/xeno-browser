@@ -142,6 +142,11 @@ def test_v62_workspaces_isolation_bookmarks_and_host_prefs(tmp_path):
         "cookie_auto_reject": True,
         "custom_workspaces": [],
         "doh_preset": "off",
+        "theme": "obsidian",
+        "rtl_ui": False,
+        "zen_mode": False,
+        "always_on_top": False,
+        "window_opacity": 100,
     }
 
 

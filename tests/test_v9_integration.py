@@ -39,9 +39,9 @@ def test_v9_version_packaging_and_shift_left():
     host_path = os.path.join(ROOT, "xeno_native_host.py")
     with open(host_path, "r", encoding="utf-8") as fh:
         host_src = fh.read()
-    assert 'XENO_CURRENT_VERSION = "v10.0.0"' in host_src
-    assert host.XENO_CURRENT_VERSION == "v10.0.0"
-    assert xeno_updater.CURRENT_VERSION == "v10.0.0"
+    assert 'XENO_CURRENT_VERSION = "v11.0.0"' in host_src
+    assert host.XENO_CURRENT_VERSION == "v11.0.0"
+    assert xeno_updater.CURRENT_VERSION == "v11.0.0"
     assert "v8.2.0" not in host_src
 
     spec_path = os.path.join(ROOT, "xeno-browser.spec")
@@ -241,7 +241,7 @@ def test_v9_gui_resources_in_diagnostics_and_task_manager():
 
     diag_html = host.render_diagnostics_page(
         {
-            "version": "v10.0.0",
+            "version": "v11.0.0",
             "token": fake_tok,
             "xss": "<img src=x onerror=alert(1)>",
             "gui_resources": fake_gui,
@@ -253,7 +253,7 @@ def test_v9_gui_resources_in_diagnostics_and_task_manager():
     assert "[REDACTED_GITHUB_TOKEN]" in diag_html
     assert "<img src=x onerror=alert(1)>" not in diag_html
 
-    gui_rep = host.render_diagnostics_gui_report({"version": "v10.0.0", "token": fake_tok}, fake_gui)
+    gui_rep = host.render_diagnostics_gui_report({"version": "v11.0.0", "token": fake_tok}, fake_gui)
     assert "GDI objects" in gui_rep["text"] and "123" in gui_rep["text"]
     assert fake_tok not in gui_rep["text"]
     assert "Content-Security-Policy" in gui_rep["html"]

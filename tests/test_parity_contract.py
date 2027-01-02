@@ -23,14 +23,14 @@ def test_parity_version_strings():
     import xeno_updater
 
     host_src = _read("xeno_native_host.py")
-    assert 'XENO_CURRENT_VERSION = "v10.0.0"' in host_src
-    assert xeno_updater.CURRENT_VERSION == "v10.0.0"
+    assert 'XENO_CURRENT_VERSION = "v11.0.0"' in host_src
+    assert xeno_updater.CURRENT_VERSION == "v11.0.0"
 
     cargo_src = _read("native_host_rs/Cargo.toml")
-    assert 'version = "10.0.0"' in cargo_src
+    assert 'version = "11.0.0"' in cargo_src
 
     rust_main_src = _read("native_host_rs/src/main.rs")
-    assert 'SHELL_VERSION: &str = "v10.0.0"' in rust_main_src
+    assert 'SHELL_VERSION: &str = "v11.0.0"' in rust_main_src
 
 
 def test_parity_v9_privacy_defaults():

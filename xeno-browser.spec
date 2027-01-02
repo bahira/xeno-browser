@@ -89,6 +89,12 @@ _hiddenimports = [
     "xeno_host_dialogs",
     "xeno_telemetry_v10",
     "xeno_ux_v10",
+    "prompt_guard",
+    "xeno_protocols_v11",
+    "xeno_crypto_v11",
+    "xeno_science_v11",
+    "xeno_workspace_ux_v11",
+    "xeno_host_commands",
     "session_recorder",
     "prefs_store",
 ]

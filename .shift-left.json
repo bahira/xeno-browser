@@ -105,7 +105,13 @@
     "xeno_privacy_v9.py",
     "xeno_host_dialogs.py",
     "xeno_telemetry_v10.py",
-    "xeno_ux_v10.py"
+    "xeno_ux_v10.py",
+    "prompt_guard.py",
+    "xeno_protocols_v11.py",
+    "xeno_crypto_v11.py",
+    "xeno_science_v11.py",
+    "xeno_workspace_ux_v11.py",
+    "xeno_host_commands.py"
   ],
   "v8_tests": [
     "tests/test_adblock_v2.py",
@@ -139,6 +145,14 @@
     "tests/test_v10_privacy_and_ux.py",
     "tests/test_v10_ci_budgets_and_golden.py",
     "tests/test_v10_integration.py",
+    "tests/test_parity_contract.py"
+  ],
+  "v11_tests": [
+    "tests/test_xl_v11_engine.py",
+    "tests/test_v11_protocols_crypto.py",
+    "tests/test_v11_science.py",
+    "tests/test_v11_workspace_ux.py",
+    "tests/test_v11_integration.py",
     "tests/test_parity_contract.py"
   ]
 }
