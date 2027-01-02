@@ -2063,7 +2063,7 @@ BROWSER_HTML = r"""<!DOCTYPE html>
       } else {
         const liveSrc = safeUrl(d.url, false);
         if (liveSrc) {
-          out += `<iframe src="${esc(liveSrc)}" style="width:100%;height:74vh;border:1px solid var(--border);border-radius:8px;background:#06070a;color-scheme:dark;" sandbox="allow-scripts allow-same-origin allow-forms allow-popups"></iframe>`;
+          out += `<iframe src="${esc(liveSrc)}" style="width:100%;height:74vh;border:1px solid var(--border);border-radius:8px;background:#06070a;color-scheme:dark;" sandbox="allow-scripts allow-forms allow-popups"></iframe>`;
         } else {
           out += `<div class="page-quote">Blocked unsafe or local XENO origin inside Live iframe.</div>`;
         }

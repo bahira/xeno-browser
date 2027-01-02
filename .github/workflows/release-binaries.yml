@@ -32,7 +32,18 @@ jobs:
           if ref.startswith("v") and ref != expected_ver:
               print(f"Tag mismatch: ref={ref} vs xeno_updater.CURRENT_VERSION={expected_ver}", file=sys.stderr)
               raise SystemExit(1)
-          print(f"Preflight OK: ref={ref or '(dispatch)'} version={expected_ver}")
+          with open("tools/xeno_installer.iss", encoding="utf-8") as fh:
+              im = re.search(r'#define\s+MyAppVersion\s+"([^"]+)"', fh.read())
+          assert im, "MyAppVersion not found in tools/xeno_installer.iss"
+          iss_ver = im.group(1)
+          expected_iss_ver = expected_ver.lstrip("v")
+          if iss_ver != expected_iss_ver:
+              print(
+                  f"Installer version mismatch: tools/xeno_installer.iss MyAppVersion={iss_ver} vs xeno_updater.CURRENT_VERSION={expected_ver}",
+                  file=sys.stderr,
+              )
+              raise SystemExit(1)
+          print(f"Preflight OK: ref={ref or '(dispatch)'} version={expected_ver} MyAppVersion={iss_ver}")
           PYEOF
 
   build-binary:
@@ -203,7 +214,7 @@ jobs:
                               proc.kill()
                               proc.wait(timeout=5)
           PYEOF
-      - name: Build Rust + WebView2 shell & Inno Setup installer (Windows)
+      - name: Build Rust + WebView2 shell & PyInstaller onedir bundle (Windows)
         if: ${{ matrix.is_win }}
         shell: pwsh
         run: |
@@ -219,6 +230,61 @@ jobs:
           Copy-Item -Force "native_host_rs\target\release\xeno-shell.exe" "dist\xeno-browser-windows-x64\xeno-shell.exe"
           Copy-Item -Force "native_host_rs\target\release\xeno-shell.exe" "dist\xeno-shell-windows-x64.exe"
           Copy-Item -Force "native_host_rs\sdk\WebView2Loader.dll" "dist\xeno-browser-windows-x64\WebView2Loader.dll"
+      - name: Sign Windows binaries before Inno Setup (Authenticode)
+        if: ${{ matrix.is_win }}
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrEmpty($env:WINDOWS_CERT_PFX_BASE64)) {
+            Write-Host "::warning title=Authenticode skipped::WINDOWS_CERT_PFX_BASE64 secret not set; skipping pre-ISCC binary signing."
+            exit 0
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP 'xeno.pfx'
+          try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+            $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -First 1 -ExpandProperty FullName
+            if (-not $signtool) { throw 'signtool.exe not found' }
+            $nativeNames = @('xl_browser.dll','xl_html_shield.dll','xeno_media.dll','xl_dom.dll','xl_paint.dll','xl_css.dll','xl_layout.dll')
+            $targets = New-Object System.Collections.Generic.List[string]
+            foreach ($p in @(
+              "dist/${{ matrix.artifact }}",
+              "dist/xeno-shell-windows-x64.exe",
+              "dist/xeno-browser-windows-x64/xeno-browser-windows-x64.exe",
+              "dist/xeno-browser-windows-x64/xeno-shell.exe"
+            )) {
+              if (-not (Test-Path $p)) { throw "Expected Windows binary missing before signing: $p" }
+              $targets.Add((Resolve-Path $p).Path)
+            }
+            $nativeDlls = @(Get-ChildItem "dist/xeno-browser-windows-x64" -Recurse -File -Filter "*.dll" | Where-Object { $nativeNames -contains $_.Name })
+            if ($nativeDlls.Count -ne $nativeNames.Count) {
+              throw "Expected $($nativeNames.Count) native DLLs in onedir bundle, found $($nativeDlls.Count)"
+            }
+            foreach ($dll in $nativeDlls) { $targets.Add($dll.FullName) }
+            $wv2 = "dist/xeno-browser-windows-x64/WebView2Loader.dll"
+            if (Test-Path $wv2) {
+              $wv2Sig = Get-AuthenticodeSignature $wv2
+              if ($wv2Sig.Status -ne 'Valid') { $targets.Add((Resolve-Path $wv2).Path) }
+            }
+            & $signtool sign /f $pfx /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr https://timestamp.digicert.com /td SHA256 @targets
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed: $LASTEXITCODE" }
+            foreach ($t in $targets) {
+              $sig = Get-AuthenticodeSignature $t
+              if ($sig.Status -ne 'Valid') { throw "Signature not valid for ${t}: $($sig.Status)" }
+              Write-Host "Signed ${t}: $($sig.SignerCertificate.Subject)"
+            }
+          } finally {
+            if (Test-Path $pfx) { Remove-Item $pfx -Force }
+          }
+      - name: Build & sign Inno Setup installer (Windows)
+        if: ${{ matrix.is_win }}
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        shell: pwsh
+        run: |
           $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
           if (-not $iscc) {
             foreach ($cand in @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "${env:ProgramFiles}\Inno Setup 6\ISCC.exe")) {
@@ -234,30 +300,26 @@ jobs:
           if (-not $iscc) { throw "ISCC.exe not found" }
           & $iscc "tools\xeno_installer.iss"
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed: $LASTEXITCODE" }
+          if (-not [string]::IsNullOrEmpty($env:WINDOWS_CERT_PFX_BASE64)) {
+            $pfx = Join-Path $env:RUNNER_TEMP 'xeno.pfx'
+            try {
+              [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+              $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -First 1 -ExpandProperty FullName
+              if (-not $signtool) { throw 'signtool.exe not found' }
+              $setupExe = "dist/xeno-browser-setup-windows-x64.exe"
+              & $signtool sign /f $pfx /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr https://timestamp.digicert.com /td SHA256 $setupExe
+              if ($LASTEXITCODE -ne 0) { throw "signtool failed on setup: $LASTEXITCODE" }
+              $sig = Get-AuthenticodeSignature $setupExe
+              if ($sig.Status -ne 'Valid') { throw "Signature not valid for ${setupExe}: $($sig.Status)" }
+              Write-Host "Signed ${setupExe}: $($sig.SignerCertificate.Subject)"
+            } finally {
+              if (Test-Path $pfx) { Remove-Item $pfx -Force }
+            }
+          } else {
+            Write-Host "::warning title=Authenticode skipped::WINDOWS_CERT_PFX_BASE64 secret not set; setup installer left unsigned."
+          }
           Get-Item "dist\xeno-browser-windows-x64.exe","dist\xeno-shell-windows-x64.exe","dist\xeno-browser-setup-windows-x64.exe" | Select-Object Name,Length
-      - name: Sign Windows binary (Authenticode)
-        if: ${{ matrix.is_win && env.WINDOWS_CERT_PFX_BASE64 != '' }}
-        env:
-          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
-          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
-        shell: pwsh
-        run: |
-          $pfx = Join-Path $env:RUNNER_TEMP 'xeno.pfx'
-          try {
-            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
-            $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
-              Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -First 1 -ExpandProperty FullName
-            if (-not $signtool) { throw 'signtool.exe not found' }
-            & $signtool sign /f $pfx /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "dist/${{ matrix.artifact }}" "dist/xeno-shell-windows-x64.exe" "dist/xeno-browser-setup-windows-x64.exe"
-            if ($LASTEXITCODE -ne 0) { throw "signtool failed: $LASTEXITCODE" }
-          } finally {
-            if (Test-Path $pfx) { Remove-Item $pfx -Force }
-          }
-          foreach ($t in @("dist/${{ matrix.artifact }}", "dist/xeno-shell-windows-x64.exe", "dist/xeno-browser-setup-windows-x64.exe")) {
-            $sig = Get-AuthenticodeSignature $t
-            if ($sig.Status -ne 'Valid') { throw "Signature not valid for ${t}: $($sig.Status)" }
-            Write-Host "Signed ${t}: $($sig.SignerCertificate.Subject)"
-          }
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
