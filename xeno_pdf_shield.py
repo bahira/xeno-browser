@@ -15,10 +15,11 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import math
 import re
 from dataclasses import dataclass
-from typing import Dict, Iterator, List, Tuple
+from typing import Any, Dict, Iterator, List, Tuple
 
 from xvm_arena import XVMPageArena
 
@@ -353,3 +354,157 @@ def render_type4_ppm_and_cache(
         "rgb_bytes": bytes(rgb),
         "arena_meta": meta,
     }
+
+
+def _strip_dangerous_dict_entries(obj: Any, removed: List[str], prefix: str) -> None:
+    if not hasattr(obj, "get") or not hasattr(obj, "__delitem__"):
+        return
+    for key in ("/OpenAction", "/AA", "/JS", "/JavaScript", "/Launch", "/XFA"):
+        try:
+            if key in obj:
+                del obj[key]
+                removed.append(f"{prefix}{key}")
+        except Exception:
+            pass
+    try:
+        names = obj.get("/Names")
+        names_obj = names.get_object() if hasattr(names, "get_object") else names
+        if names_obj is not None and hasattr(names_obj, "__delitem__"):
+            for sub in ("/JavaScript", "/EmbeddedFiles"):
+                if sub in names_obj:
+                    del names_obj[sub]
+                    removed.append(f"{prefix}/Names{sub}")
+    except Exception:
+        pass
+    try:
+        acro = obj.get("/AcroForm")
+        acro_obj = acro.get_object() if hasattr(acro, "get_object") else acro
+        if acro_obj is not None and hasattr(acro_obj, "__delitem__"):
+            for sub in ("/XFA", "/AA", "/JS", "/JavaScript"):
+                if sub in acro_obj:
+                    del acro_obj[sub]
+                    removed.append(f"{prefix}/AcroForm{sub}")
+    except Exception:
+        pass
+
+
+_DANGEROUS_ACTION_TYPES = frozenset({
+    "/JavaScript",
+    "/JS",
+    "/Launch",
+    "/SubmitForm",
+    "/ImportData",
+    "/GoToR",
+    "/GoToE",
+    "/RichMedia",
+    "/Sound",
+    "/Movie",
+    "/Rendition",
+})
+
+
+def sanitize_pdf_bytes(raw_bytes: bytes) -> Dict[str, Any]:
+    """Audit PDF bytes and clone pages into a clean PdfWriter stripping active actions.
+
+    When ``pypdf`` is available and can parse the PDF, strips catalog/root
+    ``/OpenAction``, ``/AA``, ``/Names -> /JavaScript``, ``/Names -> /EmbeddedFiles``,
+    ``/AcroForm`` ``/XFA``/JS actions, and dangerous page-level annotations/actions.
+    """
+    audit_before = audit_pdf_bytes(raw_bytes)
+    removed_actions: List[str] = []
+
+    try:
+        import pypdf
+    except ImportError:
+        return {
+            "ok": audit_before.safe,
+            "sanitized_bytes": bytes(raw_bytes) if audit_before.safe else b"",
+            "removed_actions": removed_actions,
+            "audit_before": audit_before,
+            "audit_after": audit_before if audit_before.safe else None,
+        }
+
+    try:
+        reader = pypdf.PdfReader(io.BytesIO(raw_bytes), strict=False)
+        writer = pypdf.PdfWriter()
+
+        # Record dangerous entries present on the source catalog before cloning.
+        src_root: Any = getattr(reader, "root_object", None)
+        if src_root is not None:
+            for key in ("/OpenAction", "/AA", "/JS", "/JavaScript", "/Launch"):
+                if key in src_root:
+                    removed_actions.append(f"/Catalog{key}")
+            names = src_root.get("/Names")
+            names_obj = names.get_object() if hasattr(names, "get_object") else names
+            if names_obj is not None and hasattr(names_obj, "__contains__"):
+                for sub in ("/JavaScript", "/EmbeddedFiles"):
+                    if sub in names_obj:
+                        removed_actions.append(f"/Catalog/Names{sub}")
+            acro = src_root.get("/AcroForm")
+            acro_obj = acro.get_object() if hasattr(acro, "get_object") else acro
+            if acro_obj is not None and hasattr(acro_obj, "__contains__"):
+                for sub in ("/XFA", "/AA", "/JS", "/JavaScript"):
+                    if sub in acro_obj:
+                        removed_actions.append(f"/Catalog/AcroForm{sub}")
+
+        for idx, page in enumerate(reader.pages):
+            writer.add_page(page)
+            clean_page: Any = writer.pages[idx]
+            _strip_dangerous_dict_entries(clean_page, removed_actions, f"/Page[{idx}]")
+            annots = clean_page.get("/Annots")
+            annots_obj = annots.get_object() if hasattr(annots, "get_object") else annots
+            if isinstance(annots_obj, list):
+                kept_annots: List[Any] = []
+                for annot in annots_obj:
+                    annot_obj = annot.get_object() if hasattr(annot, "get_object") else annot
+                    drop = False
+                    if hasattr(annot_obj, "get"):
+                        if annot_obj.get("/AA") is not None:
+                            removed_actions.append(f"/Page[{idx}]/Annot/AA")
+                            try:
+                                del annot_obj["/AA"]
+                            except Exception:
+                                pass
+                        action = annot_obj.get("/A")
+                        action_obj = action.get_object() if hasattr(action, "get_object") else action
+                        if hasattr(action_obj, "get"):
+                            stype = str(action_obj.get("/S", ""))
+                            if stype in _DANGEROUS_ACTION_TYPES or "/JS" in action_obj or "/JavaScript" in action_obj:
+                                removed_actions.append(f"/Page[{idx}]/Annot{stype or '/A'}")
+                                drop = True
+                    if not drop:
+                        kept_annots.append(annot)
+                if len(kept_annots) != len(annots_obj):
+                    if kept_annots:
+                        from pypdf.generic import ArrayObject
+
+                        clean_page[pypdf.generic.NameObject("/Annots")] = ArrayObject(kept_annots)
+                    else:
+                        del clean_page["/Annots"]
+
+        # Ensure writer root is scrubbed even if anything was copied over.
+        dst_root: Any = getattr(writer, "_root_object", None)
+        if dst_root is not None:
+            _strip_dangerous_dict_entries(dst_root, removed_actions, "/WriterRoot")
+
+        out_buf = io.BytesIO()
+        writer.write(out_buf)
+        sanitized_bytes = out_buf.getvalue()
+        audit_after = audit_pdf_bytes(sanitized_bytes)
+        # Deduplicate while preserving order.
+        dedup_removed = list(dict.fromkeys(removed_actions))
+        return {
+            "ok": audit_after.safe,
+            "sanitized_bytes": sanitized_bytes,
+            "removed_actions": dedup_removed,
+            "audit_before": audit_before,
+            "audit_after": audit_after,
+        }
+    except Exception:
+        return {
+            "ok": audit_before.safe,
+            "sanitized_bytes": bytes(raw_bytes) if audit_before.safe else b"",
+            "removed_actions": removed_actions,
+            "audit_before": audit_before,
+            "audit_after": audit_before if audit_before.safe else None,
+        }

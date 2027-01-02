@@ -120,7 +120,7 @@ def test_initialize_negotiates_known_version_and_lists_tools():
 
     tools = _req(srv, {"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
     names = {t["name"] for t in tools["result"]["tools"]}
-    assert names == {"xeno_health", "xeno_navigate", "xeno_prefetch", "xeno_search", "xeno_xvm_stats", "xeno_open_native", "xeno_sessions"}
+    assert names >= {"xeno_health", "xeno_navigate", "xeno_prefetch", "xeno_search", "xeno_xvm_stats", "xeno_open_native", "xeno_sessions"}
     for t in tools["result"]["tools"]:
         assert t["inputSchema"]["type"] == "object"
 

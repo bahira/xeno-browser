@@ -105,6 +105,108 @@ TOOLS: List[Dict[str, Any]] = [
         "description": "Recent browser sessions recorded by the session recorder.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
+    {
+        "name": "xeno_security_audit",
+        "description": "Offline security audit for HTTP headers, navigation firewall, IDN homograph spoofing, and HTTPS upgrade.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "URL or hostname to audit"},
+                "headers": {"type": "object", "description": "Optional HTTP response headers map"},
+            },
+            "required": ["url"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "xeno_clean_url",
+        "description": "Offline redirect unwrapper and tracking-parameter stripper.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"url": {"type": "string", "description": "URL to unwrap and clean"}},
+            "required": ["url"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "xeno_eval_omnibox",
+        "description": "Safe offline omnibox evaluator (arithmetic, base conversion, percentage, units).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"query": {"type": "string", "description": "Expression or conversion query"}},
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "xeno_extract_structured",
+        "description": "Offline HTML structured data extractor (title, OG, JSON-LD, canonical, feeds, tables, links).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "html": {"type": "string", "description": "HTML document text"},
+                "base_url": {"type": "string", "description": "Optional base URL for resolving relative links"},
+            },
+            "required": ["html"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "xeno_adblock_test",
+        "description": "Offline test whether a request URL is blocked by XENO Adblock v2 rules.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Request URL to test"},
+                "document_url": {"type": "string", "description": "Optional document origin URL"},
+            },
+            "required": ["url"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "xeno_feed_parse",
+        "description": "Offline XXE-safe RSS 2.0 / Atom 1.0 XML parser.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "xml": {"type": "string", "description": "RSS or Atom XML document"},
+                "max_items": {"type": "integer", "description": "Maximum items to return (default 50)"},
+            },
+            "required": ["xml"],
+            "additionalProperties": False,
+        },
+    },
+]
+
+_OFFLINE_TOOLS = frozenset({
+    "xeno_security_audit",
+    "xeno_clean_url",
+    "xeno_eval_omnibox",
+    "xeno_extract_structured",
+    "xeno_adblock_test",
+    "xeno_feed_parse",
+})
+
+RESOURCES: List[Dict[str, str]] = [
+    {
+        "uri": "xeno://shortcuts",
+        "name": "Keyboard Shortcuts",
+        "description": "XENO-Browser keyboard shortcut catalog.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "xeno://diagnostics",
+        "name": "Runtime Diagnostics",
+        "description": "Local XENO-Browser MCP diagnostics page (HTML with strict CSP).",
+        "mimeType": "text/html",
+    },
+    {
+        "uri": "xeno://audit-top200",
+        "name": "Top-200 Site Audit Report",
+        "description": "Summary of the XENO-Browser top-200 compatibility/security audit if present.",
+        "mimeType": "application/json",
+    },
 ]
 
 
@@ -243,7 +345,143 @@ def call_tool(api: XenoApi, name: str, args: Dict[str, Any]) -> str:
         return _truncate(json.dumps(api.post("/api/open-native", {"url": url}), ensure_ascii=False))
     if name == "xeno_sessions":
         return _truncate(json.dumps(api.get("/api/sessions"), ensure_ascii=False))
+    return _call_offline_tool(name, args)
+
+
+def _call_offline_tool(name: str, args: Dict[str, Any]) -> str:
+    """Execute a safe offline tool that requires no HTTP API connection."""
+    if name == "xeno_security_audit":
+        url = str(args.get("url", ""))
+        if not url:
+            raise ValueError("xeno_security_audit: 'url' is required")
+        raw_headers = args.get("headers")
+        headers = raw_headers if isinstance(raw_headers, dict) else {}
+        import xeno_security_audit
+
+        allowed, reason = xeno_security_audit.check_navigation_firewall(url)
+        upgraded, would_upgrade = xeno_security_audit.plan_https_upgrade(url)
+        result = {
+            "url": url,
+            "firewall": {"allowed": allowed, "reason": reason},
+            "homograph": xeno_security_audit.detect_homograph_spoof(url),
+            "private_network": xeno_security_audit.is_private_network_target(url),
+            "https_upgrade": {"url": upgraded, "upgraded": would_upgrade},
+            "headers": xeno_security_audit.grade_security_headers(headers, url=url),
+        }
+        return _truncate(json.dumps(result, ensure_ascii=False))
+    if name == "xeno_clean_url":
+        url = str(args.get("url", ""))
+        if not url:
+            raise ValueError("xeno_clean_url: 'url' is required")
+        import xeno_smart_ux
+        from modules import mod_url_cleaner
+
+        unwrapped, did_unwrap = xeno_smart_ux.unwrap_redirect_url(url)
+        cleaned = mod_url_cleaner.on_url(unwrapped)
+        return _truncate(json.dumps({"original": url, "unwrapped": did_unwrap, "cleaned": cleaned}, ensure_ascii=False))
+    if name == "xeno_eval_omnibox":
+        query = str(args.get("query", ""))
+        if not query:
+            raise ValueError("xeno_eval_omnibox: 'query' is required")
+        import xeno_smart_ux
+
+        ans = xeno_smart_ux.eval_omnibox_instant(query)
+        return _truncate(json.dumps({"query": query, "result": ans}, ensure_ascii=False))
+    if name == "xeno_extract_structured":
+        html_text = args.get("html")
+        if not isinstance(html_text, str):
+            raise ValueError("xeno_extract_structured: 'html' must be a string")
+        base_url = str(args.get("base_url", ""))
+        import xeno_smart_ux
+
+        return _truncate(json.dumps(xeno_smart_ux.extract_structured_page(html_text, base_url=base_url), ensure_ascii=False))
+    if name == "xeno_adblock_test":
+        url = str(args.get("url", ""))
+        if not url:
+            raise ValueError("xeno_adblock_test: 'url' is required")
+        doc_url = str(args.get("document_url", ""))
+        import xeno_adblock
+
+        blocked, reason, rule = xeno_adblock._DEFAULT_ENGINE.evaluate_url(url, doc_url)
+        return _truncate(
+            json.dumps(
+                {"url": url, "document_url": doc_url, "blocked": blocked, "reason": reason, "rule": rule},
+                ensure_ascii=False,
+            )
+        )
+    if name == "xeno_feed_parse":
+        xml_text = args.get("xml")
+        if not isinstance(xml_text, str) or not xml_text.strip():
+            raise ValueError("xeno_feed_parse: 'xml' is required")
+        max_items = int(args.get("max_items", 50))
+        import xeno_power_features
+
+        return _truncate(json.dumps(xeno_power_features.parse_feed_xml(xml_text, max_items=max_items), ensure_ascii=False))
     raise KeyError(name)
+
+
+def read_resource(uri: str) -> Dict[str, Any]:
+    """Resolve one built-in xeno:// MCP resource."""
+    if uri == "xeno://shortcuts":
+        import xeno_power_features
+
+        return {
+            "contents": [
+                {
+                    "uri": uri,
+                    "mimeType": "application/json",
+                    "text": json.dumps(list(xeno_power_features.SHORTCUTS_CATALOG), ensure_ascii=False, indent=2),
+                }
+            ]
+        }
+    if uri == "xeno://diagnostics":
+        import xeno_smart_ux
+
+        info = {
+            "server": SERVER_NAME,
+            "version": SERVER_VERSION,
+            "protocol_versions": list(PROTOCOL_VERSIONS),
+            "python": sys.version.split()[0],
+            "platform": sys.platform,
+            "tool_count": len(TOOLS),
+            "resource_count": len(RESOURCES),
+        }
+        return {
+            "contents": [
+                {
+                    "uri": uri,
+                    "mimeType": "text/html",
+                    "text": xeno_smart_ux.build_diagnostics_html(info),
+                }
+            ]
+        }
+    if uri == "xeno://audit-top200":
+        root = os.path.dirname(os.path.abspath(__file__))
+        candidates = (
+            os.path.join(root, "benchmarks", "audit_top200.json"),
+            os.path.join(root, "docs", "audit_top200.json"),
+        )
+        payload: Dict[str, Any] = {"status": "not_generated", "sites_audited": 0, "summary": {}}
+        for path in candidates:
+            if os.path.isfile(path):
+                try:
+                    with open(path, "r", encoding="utf-8") as fh:
+                        loaded = json.load(fh)
+                    if isinstance(loaded, dict):
+                        payload = loaded
+                        break
+                except (OSError, json.JSONDecodeError):
+                    pass
+        return {
+            "contents": [
+                {
+                    "uri": uri,
+                    "mimeType": "application/json",
+                    "text": _truncate(json.dumps(payload, ensure_ascii=False, indent=2)),
+                }
+            ]
+        }
+    raise KeyError(uri)
 
 
 class McpServer:
@@ -284,16 +522,28 @@ class McpServer:
         if method == "initialize":
             result = {
                 "protocolVersion": self._negotiate_version(params.get("protocolVersion")),
-                "capabilities": {"tools": {}},
+                "capabilities": {"tools": {}, "resources": {}},
                 "serverInfo": {"name": SERVER_NAME, "title": SERVER_TITLE, "version": SERVER_VERSION},
                 "instructions": (
-                    "Tools to drive XENO-Browser: navigate, prefetch, semantic search, XVM stats, sessions. "
+                    "Tools to drive XENO-Browser: navigate, prefetch, semantic search, XVM stats, sessions, "
+                    "plus offline security audit, URL cleaner, omnibox evaluator, structured extractor, adblock test, and feed parser. "
                     "Tool failures are returned with isError=true."
                 ),
             }
             return self._result(msg_id, result)
         if method == "ping":
             return self._result(msg_id, {})
+        if method == "resources/list":
+            return self._result(msg_id, {"resources": RESOURCES})
+        if method == "resources/read":
+            uri = params.get("uri")
+            if not isinstance(uri, str) or not uri:
+                return self._error(msg_id, -32602, "Invalid params: 'uri' is required")
+            try:
+                res = read_resource(uri)
+            except KeyError:
+                return self._error(msg_id, -32002, f"Resource not found: {uri}")
+            return self._result(msg_id, res)
         if method == "tools/list":
             return self._result(msg_id, {"tools": TOOLS})
         if method == "tools/call":
@@ -307,16 +557,17 @@ class McpServer:
                 return self._error(msg_id, -32602, "Invalid params: 'arguments' must be an object")
             if name not in {t["name"] for t in TOOLS}:
                 return self._error(msg_id, -32602, f"Unknown tool: {name}")
-            if self.api is None:
+            if self.api is None and name not in _OFFLINE_TOOLS:
                 return self._result(msg_id, {"content": [{"type": "text", "text": "API client not configured"}], "isError": True})
             try:
-                text = call_tool(self.api, name, args)
+                text = _call_offline_tool(name, args) if name in _OFFLINE_TOOLS and self.api is None else call_tool(self.api, name, args)  # type: ignore[arg-type]
                 is_error = False
             except (ApiError, ValueError) as exc:
                 text = str(exc)
                 is_error = True
             # Single choke point: no tool text (success or error) reaches the client unredacted.
-            return self._result(msg_id, {"content": [{"type": "text", "text": self.api.redact(text)}], "isError": is_error})
+            out_text = self.api.redact(text) if self.api is not None else text
+            return self._result(msg_id, {"content": [{"type": "text", "text": out_text}], "isError": is_error})
         return self._error(msg_id, -32601, f"Method not found: {method}")
 
     def handle_line(self, line: str) -> Optional[Dict[str, Any]]:
