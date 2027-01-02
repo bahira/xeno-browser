@@ -798,10 +798,11 @@ def test_mcp_server_v10_expanded_tools_and_contracts() -> None:
             "reading_list",
             "domain_notes",
             "unified_search",
+            "xeno_sanitize_context",
         }
         assert expected_orig <= names
         assert expected_new <= names
-        assert len(names) == 20
+        assert len(names) == 21
 
         res_list = srv.handle({"jsonrpc": "2.0", "id": 2, "method": "resources/list"})
         assert res_list is not None
