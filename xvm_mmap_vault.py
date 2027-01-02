@@ -23,9 +23,10 @@ import struct
 import sys
 import threading
 import zlib
-from typing import IO, Any, Dict, Iterator, List, Optional, Tuple
+from typing import IO, Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 if sys.platform == "win32":
+    import ctypes
     import msvcrt
 else:
     import fcntl
@@ -119,6 +120,128 @@ def cosine_sim_64(a: Tuple[float, ...], b: Tuple[float, ...]) -> float:
 
 
 MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024
+
+
+def _prefetch_mmap_ranges(
+    mm: mmap.mmap,
+    file_obj: Optional[IO[bytes]],
+    ranges: List[Tuple[int, int]],
+    mapped_size: int,
+) -> Tuple[str, bool, int]:
+    """Issue OS-level predictive NVMe/page-cache prefetch hints for mmap byte ranges.
+
+    Uses ``PrefetchVirtualMemory`` on Windows and ``posix_fadvise(POSIX_FADV_WILLNEED)``
+    on POSIX systems. Never leaks a buffer export on ``mm`` and falls back cleanly.
+    """
+    if not ranges or mapped_size <= 0:
+        return "noop", False, 0
+
+    clamped: List[Tuple[int, int]] = []
+    total_bytes = 0
+    for start, length in ranges:
+        if start < 0 or length <= 0 or start >= mapped_size:
+            continue
+        actual_len = min(length, mapped_size - start)
+        if actual_len > 0:
+            clamped.append((start, actual_len))
+            total_bytes += actual_len
+    if not clamped:
+        return "noop", False, 0
+
+    if sys.platform == "win32":
+        class _PyBuffer(ctypes.Structure):
+            _fields_ = [
+                ("buf", ctypes.c_void_p),
+                ("obj", ctypes.c_void_p),
+                ("len", ctypes.c_ssize_t),
+                ("itemsize", ctypes.c_ssize_t),
+                ("readonly", ctypes.c_int),
+                ("ndim", ctypes.c_int),
+                ("format", ctypes.c_char_p),
+                ("shape", ctypes.c_void_p),
+                ("strides", ctypes.c_void_p),
+                ("suboffsets", ctypes.c_void_p),
+                ("internal", ctypes.c_void_p),
+            ]
+
+        class _Win32MemoryRangeEntry(ctypes.Structure):
+            _fields_ = [
+                ("VirtualAddress", ctypes.c_void_p),
+                ("NumberOfBytes", ctypes.c_size_t),
+            ]
+
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            prefetch_fn = getattr(kernel32, "PrefetchVirtualMemory", None)
+            get_proc = getattr(kernel32, "GetCurrentProcess", None)
+            if prefetch_fn is None or get_proc is None:
+                return "fallback", False, 0
+            get_proc.restype = ctypes.c_void_p
+            get_proc.argtypes = []
+            prefetch_fn.restype = ctypes.c_int
+            prefetch_fn.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.POINTER(_Win32MemoryRangeEntry),
+                ctypes.c_ulong,
+            ]
+            py_buf = _PyBuffer()
+            rc_buf = ctypes.pythonapi.PyObject_GetBuffer(ctypes.py_object(mm), ctypes.byref(py_buf), 0)
+            if rc_buf != 0:
+                ctypes.pythonapi.PyErr_Clear()
+                return "fallback", False, 0
+            try:
+                base_addr = int(py_buf.buf or 0)
+                buf_len = int(py_buf.len)
+                if base_addr <= 0 or buf_len <= 0:
+                    return "fallback", False, 0
+                page_size = 4096
+                entries = (_Win32MemoryRangeEntry * len(clamped))()
+                count = 0
+                prefetched = 0
+                for start, length in clamped:
+                    if start >= buf_len:
+                        continue
+                    end = min(buf_len, start + length)
+                    aligned_start = (start // page_size) * page_size
+                    aligned_len = end - aligned_start
+                    if aligned_len > 0:
+                        entries[count].VirtualAddress = ctypes.c_void_p(base_addr + aligned_start)
+                        entries[count].NumberOfBytes = aligned_len
+                        count += 1
+                        prefetched += end - start
+                if count == 0:
+                    return "noop", False, 0
+                ok = bool(prefetch_fn(get_proc(), count, entries, 0))
+                if ok:
+                    return "win32_prefetch_virtual_memory", True, prefetched
+                return "fallback", False, 0
+            finally:
+                ctypes.pythonapi.PyBuffer_Release(ctypes.byref(py_buf))
+        except Exception:
+            return "fallback", False, 0
+
+    fadvise = getattr(os, "posix_fadvise", None)
+    willneed = getattr(os, "POSIX_FADV_WILLNEED", 3)
+    if fadvise is not None and file_obj is not None:
+        try:
+            fd = file_obj.fileno()
+        except (OSError, ValueError):
+            return "fallback", False, 0
+        prefetched = 0
+        any_ok = False
+        for start, length in clamped:
+            try:
+                fadvise(fd, start, length, willneed)
+                prefetched += length
+                any_ok = True
+            except OSError:
+                continue
+        if any_ok:
+            return "posix_fadvise", True, prefetched
+        return "fallback", False, 0
+
+    return "fallback", False, 0
 
 
 class XVMMmapVault:
@@ -513,6 +636,75 @@ class XVMMmapVault:
             finally:
                 mv_all.release()
         yield from slices
+
+    def prefetch_keys(self, keys: Iterable[str]) -> Dict[str, Any]:
+        """Hint the OS to prefetch mmap backing pages for ``keys`` (#350).
+
+        Uses ``PrefetchVirtualMemory`` on Windows and ``posix_fadvise(WILLNEED)`` on POSIX,
+        falling back cleanly to a no-op if unsupported. Never retains exported views.
+        """
+        seen: Dict[str, None] = {}
+        for k in keys:
+            if isinstance(k, str) and k:
+                seen.setdefault(k, None)
+        unique_keys = list(seen.keys())
+        if not unique_keys:
+            return {
+                "requested": 0,
+                "found": 0,
+                "missing": 0,
+                "prefetched_bytes": 0,
+                "method": "noop",
+                "supported": False,
+            }
+
+        with self._lock, _vault_file_lock(self.lock_path):
+            ranges: List[Tuple[int, int]] = []
+            found = 0
+            for key in unique_keys:
+                meta = self._index.get(key)
+                if meta is not None:
+                    found += 1
+                    blob_start, blob_len, _raw_bytes, _sha_b = meta
+                    # Include header immediately preceding url+blob when possible for contiguous read-ahead.
+                    rec_start = max(0, blob_start - HEADER_STRUCT.size - min(len(key.encode("utf-8")), MAX_URL_BYTES))
+                    rec_len = (blob_start + blob_len + TRAILER_STRUCT.size) - rec_start
+                    ranges.append((rec_start, rec_len))
+            missing = len(unique_keys) - found
+            if not ranges:
+                return {
+                    "requested": len(unique_keys),
+                    "found": 0,
+                    "missing": missing,
+                    "prefetched_bytes": 0,
+                    "method": "noop",
+                    "supported": False,
+                }
+            if self._mm is None:
+                self._remap()
+            if self._mm is None:
+                return {
+                    "requested": len(unique_keys),
+                    "found": found,
+                    "missing": missing,
+                    "prefetched_bytes": 0,
+                    "method": "fallback",
+                    "supported": False,
+                }
+            method, supported, prefetched_bytes = _prefetch_mmap_ranges(
+                self._mm,
+                self._file,
+                ranges,
+                self._mapped_size,
+            )
+            return {
+                "requested": len(unique_keys),
+                "found": found,
+                "missing": missing,
+                "prefetched_bytes": prefetched_bytes,
+                "method": method,
+                "supported": supported,
+            }
 
     def stats(self) -> Dict[str, Any]:
         with self._lock:
