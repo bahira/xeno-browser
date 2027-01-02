@@ -185,7 +185,7 @@ jobs:
           python -m mypy --explicit-package-bases --ignore-missing-imports --no-error-summary *.py modules/*.py tools/analyze_session_logs.py
       - name: Run pytest (with native xl-c99 + xeno-media tANS-11)
         run: |
-          pip install -q pytest pillow
+          pip install -q pytest pillow pyyaml
           python -m pytest -v
 
   test-macos:
@@ -208,7 +208,7 @@ jobs:
           cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -Ikernels -shared -fPIC kernels/xl_layout.c kernels/xl_css.c kernels/xl_paint.c -o kernels/libxl_layout.dylib
       - name: Run pytest (macOS native C99)
         run: |
-          pip install -q pytest pillow
+          pip install -q pytest pillow pyyaml
           python -m pytest -v
 
   test-windows:
@@ -235,7 +235,7 @@ jobs:
           .\build\xeno-xl-cli.exe dom index.html
       - name: Run pytest (Windows native C99)
         run: |
-          pip install -q pytest pillow
+          pip install -q pytest pillow pyyaml
           python -m pytest -v
 
   test-rust-shell:
