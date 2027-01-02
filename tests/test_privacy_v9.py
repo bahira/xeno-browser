@@ -454,8 +454,8 @@ def test_get_process_gui_resources_windows_and_fallbacks(monkeypatch: pytest.Mon
 # ---------------------------------------------------------------------------
 
 def test_updater_version_and_xdlt1_roundtrip() -> None:
-    assert xeno_updater.CURRENT_VERSION == "v9.0.0"
-    assert "v9.0.0" in xeno_updater.USER_AGENT
+    assert xeno_updater.CURRENT_VERSION == "v10.0.0"
+    assert "v10.0.0" in xeno_updater.USER_AGENT
     assert xeno_updater.DELTA_MAGIC == b"XDLT1"
 
     cases = [

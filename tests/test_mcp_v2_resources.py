@@ -42,8 +42,16 @@ def test_initialize_advertises_resources_and_lists_new_tools():
         "xeno_extract_structured",
         "xeno_adblock_test",
         "xeno_feed_parse",
+        "list_tabs",
+        "close_tab",
+        "dom_dump",
+        "xl_render_snapshot",
+        "reading_list",
+        "domain_notes",
+        "unified_search",
     }
     assert names == expected_all
+    assert len(names) == 20
 
 
 def test_offline_tools_work_without_api_client():
