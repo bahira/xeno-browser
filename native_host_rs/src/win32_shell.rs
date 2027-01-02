@@ -1,5 +1,5 @@
 //! Native Win32 Obsidian Dark Multi-Workspace, Multi-Tab WebView2 Browser Shell.
-//! Full v11.0.0 daily-driver mastery in pure Rust + C99 COM + 7 static C99 kernels (zero Python, zero GIL).
+//! Full v12.0.0 daily-driver mastery in pure Rust + C99 COM + 7 static C99 kernels (zero Python, zero GIL).
 
 use std::collections::HashMap;
 use std::env;
@@ -57,6 +57,7 @@ const WM_CHAR: u32 = 0x0102;
 const WM_SYSKEYDOWN: u32 = 0x0104;
 const WM_COMMAND: u32 = 0x0111;
 const WM_TIMER: u32 = 0x0113;
+const WM_GESTURE: u32 = 0x0119;
 const WM_CTLCOLOREDIT: u32 = 0x0133;
 const WM_CTLCOLORLISTBOX: u32 = 0x0134;
 const WM_CTLCOLORBTN: u32 = 0x0135;
@@ -175,6 +176,29 @@ const TIMER_IDLE_ID: usize = 7001;
 const TIMER_IDLE_MS: u32 = 2000;
 const TIMER_DRAG_SCROLL_ID: usize = 7002;
 const TIMER_DRAG_SCROLL_MS: u32 = 50;
+const TIMER_GAMEPAD_ID: usize = 7003;
+const TIMER_GAMEPAD_MS: u32 = 50;
+const ENUM_CURRENT_SETTINGS: u32 = u32::MAX;
+const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+const HKEY_CURRENT_USER: usize = 0x8000_0001;
+pub const GID_BEGIN: u32 = 1;
+pub const GID_END: u32 = 2;
+pub const GID_ZOOM: u32 = 3;
+pub const GID_PAN: u32 = 4;
+pub const GF_BEGIN: u32 = 0x0000_0001;
+pub const GF_END: u32 = 0x0000_0004;
+pub const XINPUT_GAMEPAD_DPAD_UP: u16 = 0x0001;
+pub const XINPUT_GAMEPAD_DPAD_DOWN: u16 = 0x0002;
+pub const XINPUT_GAMEPAD_DPAD_LEFT: u16 = 0x0004;
+pub const XINPUT_GAMEPAD_DPAD_RIGHT: u16 = 0x0008;
+pub const XINPUT_GAMEPAD_START: u16 = 0x0010;
+pub const XINPUT_GAMEPAD_BACK: u16 = 0x0020;
+pub const XINPUT_GAMEPAD_LEFT_SHOULDER: u16 = 0x0100;
+pub const XINPUT_GAMEPAD_RIGHT_SHOULDER: u16 = 0x0200;
+pub const XINPUT_GAMEPAD_A: u16 = 0x1000;
+pub const XINPUT_GAMEPAD_B: u16 = 0x2000;
+pub const XINPUT_GAMEPAD_X: u16 = 0x4000;
+pub const XINPUT_GAMEPAD_Y: u16 = 0x8000;
 const SPI_GETHIGHCONTRAST: u32 = 0x0042;
 const HCF_HIGHCONTRASTON: u32 = 0x0001;
 const AC_SRC_OVER: u8 = 0x00;
@@ -397,6 +421,100 @@ struct BlendFunction {
     alpha_format: u8,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FileTime {
+    dw_low_date_time: u32,
+    dw_high_date_time: u32,
+}
+
+#[repr(C)]
+struct DevModeW {
+    dm_device_name: [u16; 32],
+    dm_spec_version: u16,
+    dm_driver_version: u16,
+    dm_size: u16,
+    dm_driver_extra: u16,
+    dm_fields: u32,
+    dm_union: [u8; 16],
+    dm_color: i16,
+    dm_duplex: i16,
+    dm_y_resolution: i16,
+    dm_tt_option: i16,
+    dm_collate: i16,
+    dm_form_name: [u16; 32],
+    dm_log_pixels: u16,
+    dm_bits_per_pel: u32,
+    dm_pels_width: u32,
+    dm_pels_height: u32,
+    dm_display_flags: u32,
+    dm_display_frequency: u32,
+    dm_icm_method: u32,
+    dm_icm_intent: u32,
+    dm_media_type: u32,
+    dm_dither_type: u32,
+    dm_reserved1: u32,
+    dm_reserved2: u32,
+    dm_panning_width: u32,
+    dm_panning_height: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct XInputGamepad {
+    w_buttons: u16,
+    b_left_trigger: u8,
+    b_right_trigger: u8,
+    s_thumb_lx: i16,
+    s_thumb_ly: i16,
+    s_thumb_rx: i16,
+    s_thumb_ry: i16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct XInputState {
+    dw_packet_number: u32,
+    gamepad: XInputGamepad,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct PointsS {
+    x: i16,
+    y: i16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GestureInfo {
+    cb_size: u32,
+    dw_flags: u32,
+    dw_id: u32,
+    hwnd_target: *mut c_void,
+    pts_location: PointsS,
+    dw_instance_id: u32,
+    dw_sequence_id: u32,
+    ull_arguments: u64,
+    cb_extra_args: u32,
+}
+
+impl Default for GestureInfo {
+    fn default() -> Self {
+        Self {
+            cb_size: std::mem::size_of::<Self>() as u32,
+            dw_flags: 0,
+            dw_id: 0,
+            hwnd_target: ptr::null_mut(),
+            pts_location: PointsS::default(),
+            dw_instance_id: 0,
+            dw_sequence_id: 0,
+            ull_arguments: 0,
+            cb_extra_args: 0,
+        }
+    }
+}
+
 type WndProcFn = unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize;
 
 extern "system" {
@@ -506,6 +624,32 @@ extern "system" {
     fn FreeLibrary(module: *mut c_void) -> i32;
     fn CreateCompatibleDC(hdc: *mut c_void) -> *mut c_void;
     fn CreateCompatibleBitmap(hdc: *mut c_void, w: i32, h: i32) -> *mut c_void;
+    fn CreateDIBSection(
+        hdc: *mut c_void,
+        pbmi: *const BitmapInfo,
+        usage: u32,
+        ppv_bits: *mut *mut c_void,
+        h_section: *mut c_void,
+        offset: u32,
+    ) -> *mut c_void;
+    fn GetProcessTimes(
+        h_process: *mut c_void,
+        creation_time: *mut FileTime,
+        exit_time: *mut FileTime,
+        kernel_time: *mut FileTime,
+        user_time: *mut FileTime,
+    ) -> i32;
+    fn EnumDisplayMonitors(
+        hdc: *mut c_void,
+        lprc_clip: *const Rect,
+        lpfn_enum: Option<unsafe extern "system" fn(*mut c_void, *mut c_void, *mut Rect, isize) -> i32>,
+        dw_data: isize,
+    ) -> i32;
+    fn EnumDisplaySettingsW(
+        device_name: *const u16,
+        mode_num: u32,
+        dev_mode: *mut DevModeW,
+    ) -> i32;
     fn SelectObject(hdc: *mut c_void, obj: *mut c_void) -> *mut c_void;
     fn BitBlt(
         hdc_dst: *mut c_void,
@@ -1359,6 +1503,621 @@ pub fn working_set_bytes_to_kb(bytes: usize) -> u64 {
     (bytes as u64) / 1024
 }
 
+/// Converts Win32 `GetProcessTimes` kernel + user FILETIME `(low, high)` pairs (100ns ticks) to ms.
+pub fn filetime_pair_to_cpu_ms(kernel: (u32, u32), user: (u32, u32)) -> f64 {
+    let k = (u64::from(kernel.1) << 32) | u64::from(kernel.0);
+    let u = (u64::from(user.1) << 32) | u64::from(user.0);
+    (k.saturating_add(u) as f64) / 10_000.0
+}
+
+pub fn format_cpu_ms(ms: f64) -> String {
+    let clean = if ms.is_finite() && ms >= 0.0 { ms } else { 0.0 };
+    format!("{clean:.2}")
+}
+
+/// Returns total process CPU time (kernel + user) in milliseconds via `GetProcessTimes`.
+pub fn get_process_cpu_ms() -> f64 {
+    #[cfg(windows)]
+    unsafe {
+        let mut creation = FileTime::default();
+        let mut exit = FileTime::default();
+        let mut kernel = FileTime::default();
+        let mut user = FileTime::default();
+        if GetProcessTimes(
+            GetCurrentProcess(),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        ) != 0
+        {
+            filetime_pair_to_cpu_ms(
+                (kernel.dw_low_date_time, kernel.dw_high_date_time),
+                (user.dw_low_date_time, user.dw_high_date_time),
+            )
+        } else {
+            0.0
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        0.0
+    }
+}
+
+pub const fn normalize_refresh_hz(raw: u32) -> u32 {
+    if raw >= 2 { raw } else { 0 }
+}
+
+pub fn format_refresh_hz(hz: u32) -> String {
+    let norm = normalize_refresh_hz(hz);
+    if norm > 0 {
+        norm.to_string()
+    } else {
+        "unknown".to_owned()
+    }
+}
+
+/// Reads the primary monitor refresh rate in Hz via `EnumDisplaySettingsW`.
+pub fn get_monitor_refresh_hz() -> u32 {
+    #[cfg(windows)]
+    unsafe {
+        let mut dm: DevModeW = std::mem::zeroed();
+        dm.dm_size = std::mem::size_of::<DevModeW>() as u16;
+        if EnumDisplaySettingsW(ptr::null(), ENUM_CURRENT_SETTINGS, &mut dm) != 0 {
+            normalize_refresh_hz(dm.dm_display_frequency)
+        } else {
+            0
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+#[cfg(windows)]
+unsafe fn probe_dll_symbol(dll_name: &str, sym: &std::ffi::CStr) -> bool {
+    let wide = to_wide_nul(dll_name);
+    let hmod = LoadLibraryW(wide.as_ptr());
+    if hmod.is_null() {
+        return false;
+    }
+    let ok = !GetProcAddress(hmod, sym.as_ptr()).is_null();
+    FreeLibrary(hmod);
+    ok
+}
+
+/// Dynamically probes `d2d1.dll` (`D2D1CreateFactory`) and `dwrite.dll` (`DWriteCreateFactory`).
+pub fn probe_d2d_dwrite() -> (bool, bool) {
+    #[cfg(windows)]
+    unsafe {
+        (
+            probe_dll_symbol("d2d1.dll", c"D2D1CreateFactory"),
+            probe_dll_symbol("dwrite.dll", c"DWriteCreateFactory"),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        (false, false)
+    }
+}
+
+/// Dynamically probes `dxgi.dll` (`CreateDXGIFactory1`) and `vulkan-1.dll` (`vkCreateInstance`).
+pub fn probe_gpu_api() -> (bool, bool) {
+    #[cfg(windows)]
+    unsafe {
+        (
+            probe_dll_symbol("dxgi.dll", c"CreateDXGIFactory1"),
+            probe_dll_symbol("vulkan-1.dll", c"vkCreateInstance"),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        (false, false)
+    }
+}
+
+pub const fn format_d2d_dwrite_status(has_d2d: bool, has_dwrite: bool) -> &'static str {
+    match (has_d2d, has_dwrite) {
+        (true, true) => "OK",
+        (true, false) => "D2D_ONLY",
+        (false, true) => "DWRITE_ONLY",
+        (false, false) => "MISSING",
+    }
+}
+
+pub const fn format_gpu_api_status(has_dxgi: bool, has_vulkan: bool) -> &'static str {
+    match (has_dxgi, has_vulkan) {
+        (true, true) => "DXGI+VULKAN",
+        (true, false) => "DXGI",
+        (false, true) => "VULKAN",
+        (false, false) => "NONE",
+    }
+}
+
+pub fn resolve_compositor_backend(pref: &str, d2d_dwrite_ok: bool) -> &'static str {
+    match crate::store::normalize_compositor(pref) {
+        "d2d" | "auto" if d2d_dwrite_ok => "d2d",
+        _ => "gdi",
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DoubleBufferPlan {
+    pub width: i32,
+    pub height: i32,
+    pub backend: &'static str,
+    pub use_dib: bool,
+}
+
+pub fn resolve_double_buffer_plan(
+    cw: i32,
+    ch: i32,
+    compositor_pref: &str,
+    d2d_available: bool,
+) -> DoubleBufferPlan {
+    DoubleBufferPlan {
+        width: cw.max(1),
+        height: ch.max(1),
+        backend: resolve_compositor_backend(compositor_pref, d2d_available),
+        use_dib: true,
+    }
+}
+
+/// Parses DWM `AccentColor` REG_DWORD (`0xAABBGGRR`) into Win32 `COLORREF` (`0x00BBGGRR`).
+pub const fn parse_dwm_accent_abgr(raw: u32) -> u32 {
+    raw & 0x00FF_FFFF
+}
+
+/// Parses DWM `ColorizationColor` REG_DWORD (`0xAARRGGBB`) into Win32 `COLORREF` (`0x00BBGGRR`).
+pub const fn parse_dwm_colorization_argb(raw: u32) -> u32 {
+    rgb((raw >> 16) & 0xFF, (raw >> 8) & 0xFF, raw & 0xFF)
+}
+
+pub const fn parse_apps_use_light_theme(raw: u32) -> bool {
+    raw != 0
+}
+
+#[cfg(windows)]
+fn read_hkcu_dword(subkey: &str, value_name: &str) -> Option<u32> {
+    unsafe {
+        type RegGetValueWFn = unsafe extern "system" fn(
+            *mut c_void,
+            *const u16,
+            *const u16,
+            u32,
+            *mut u32,
+            *mut c_void,
+            *mut u32,
+        ) -> i32;
+        let dll = to_wide_nul("advapi32.dll");
+        let hmod = LoadLibraryW(dll.as_ptr());
+        if hmod.is_null() {
+            return None;
+        }
+        let sym = GetProcAddress(hmod, c"RegGetValueW".as_ptr());
+        let out = if !sym.is_null() {
+            let func: RegGetValueWFn = std::mem::transmute(sym);
+            let sk = to_wide_nul(subkey);
+            let vn = to_wide_nul(value_name);
+            let mut data = 0_u32;
+            let mut data_sz = std::mem::size_of::<u32>() as u32;
+            if func(
+                HKEY_CURRENT_USER as *mut c_void,
+                sk.as_ptr(),
+                vn.as_ptr(),
+                RRF_RT_REG_DWORD,
+                ptr::null_mut(),
+                (&mut data as *mut u32).cast(),
+                &mut data_sz,
+            ) == 0
+                && data_sz == 4
+            {
+                Some(data)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        FreeLibrary(hmod);
+        out
+    }
+}
+
+/// Reads Windows DWM accent color from `HKCU\SOFTWARE\Microsoft\Windows\DWM`.
+pub fn read_system_accent_color() -> Option<u32> {
+    #[cfg(windows)]
+    {
+        if let Some(abgr) = read_hkcu_dword("SOFTWARE\\Microsoft\\Windows\\DWM", "AccentColor") {
+            return Some(parse_dwm_accent_abgr(abgr));
+        }
+        read_hkcu_dword("SOFTWARE\\Microsoft\\Windows\\DWM", "ColorizationColor")
+            .map(parse_dwm_colorization_argb)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Reads `AppsUseLightTheme` from `HKCU\...\Themes\Personalize`.
+pub fn read_apps_use_light_theme() -> Option<bool> {
+    #[cfg(windows)]
+    {
+        read_hkcu_dword(
+            "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+            "AppsUseLightTheme",
+        )
+        .map(parse_apps_use_light_theme)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn enum_monitor_cb(
+    hmon: *mut c_void,
+    _hdc: *mut c_void,
+    rc: *mut Rect,
+    data: isize,
+) -> i32 {
+    let out = &mut *(data as *mut Vec<(i32, i32, i32, i32)>);
+    let mut mi = MonitorInfo {
+        cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+        ..MonitorInfo::default()
+    };
+    if GetMonitorInfoW(hmon, &mut mi) != 0 {
+        let r = mi.rc_monitor;
+        out.push((r.left, r.top, r.right, r.bottom));
+    } else if !rc.is_null() {
+        let r = *rc;
+        out.push((r.left, r.top, r.right, r.bottom));
+    }
+    1
+}
+
+/// Enumerates active monitor bounds `(left, top, right, bottom)` via `EnumDisplayMonitors`.
+pub fn enumerate_monitor_rects() -> Vec<(i32, i32, i32, i32)> {
+    #[cfg(windows)]
+    unsafe {
+        let mut rects: Vec<(i32, i32, i32, i32)> = Vec::new();
+        let _ = EnumDisplayMonitors(
+            ptr::null_mut(),
+            ptr::null(),
+            Some(enum_monitor_cb),
+            (&mut rects as *mut Vec<(i32, i32, i32, i32)>) as isize,
+        );
+        if rects.is_empty() {
+            let w = GetSystemMetrics(0).max(640);
+            let h = GetSystemMetrics(1).max(480);
+            rects.push((0, 0, w, h));
+        }
+        rects
+    }
+    #[cfg(not(windows))]
+    {
+        vec![(0, 0, 1280, 820)]
+    }
+}
+
+pub fn current_monitor_topology_key() -> String {
+    crate::store::format_topology_key(&enumerate_monitor_rects())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GamepadAction {
+    PrevTab,
+    NextTab,
+    Back,
+    Reload,
+    NewTab,
+    Activate,
+    HistoryBack,
+    HistoryForward,
+    ScrollUp,
+    ScrollDown,
+    FocusAddressBar,
+    CloseTab,
+}
+
+/// Edge-triggered XInput button mapping (fires only on newly pressed bits `curr & !prev`).
+pub fn map_xinput_buttons(prev: u16, curr: u16) -> Vec<GamepadAction> {
+    let pressed = curr & !prev;
+    if pressed == 0 {
+        return Vec::new();
+    }
+    let table: [(u16, GamepadAction); 12] = [
+        (XINPUT_GAMEPAD_LEFT_SHOULDER, GamepadAction::PrevTab),
+        (XINPUT_GAMEPAD_RIGHT_SHOULDER, GamepadAction::NextTab),
+        (XINPUT_GAMEPAD_B, GamepadAction::Back),
+        (XINPUT_GAMEPAD_X, GamepadAction::Reload),
+        (XINPUT_GAMEPAD_Y, GamepadAction::NewTab),
+        (XINPUT_GAMEPAD_A, GamepadAction::Activate),
+        (XINPUT_GAMEPAD_DPAD_LEFT, GamepadAction::HistoryBack),
+        (XINPUT_GAMEPAD_DPAD_RIGHT, GamepadAction::HistoryForward),
+        (XINPUT_GAMEPAD_DPAD_UP, GamepadAction::ScrollUp),
+        (XINPUT_GAMEPAD_DPAD_DOWN, GamepadAction::ScrollDown),
+        (XINPUT_GAMEPAD_START, GamepadAction::FocusAddressBar),
+        (XINPUT_GAMEPAD_BACK, GamepadAction::CloseTab),
+    ];
+    let mut actions = Vec::new();
+    for (mask, action) in table {
+        if (pressed & mask) != 0 {
+            actions.push(action);
+        }
+    }
+    actions
+}
+
+type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
+
+struct XInputController {
+    hmod: *mut c_void,
+    get_state: Option<XInputGetStateFn>,
+    prev_buttons: u16,
+}
+
+impl XInputController {
+    fn unavailable() -> Self {
+        Self {
+            hmod: ptr::null_mut(),
+            get_state: None,
+            prev_buttons: 0,
+        }
+    }
+
+    fn try_load() -> Self {
+        #[cfg(windows)]
+        unsafe {
+            for dll_name in ["xinput1_4.dll", "xinput9_1_0.dll"] {
+                let wide = to_wide_nul(dll_name);
+                let hmod = LoadLibraryW(wide.as_ptr());
+                if hmod.is_null() {
+                    continue;
+                }
+                let sym = GetProcAddress(hmod, c"XInputGetState".as_ptr());
+                if !sym.is_null() {
+                    let func: XInputGetStateFn = std::mem::transmute(sym);
+                    return Self {
+                        hmod,
+                        get_state: Some(func),
+                        prev_buttons: 0,
+                    };
+                }
+                FreeLibrary(hmod);
+            }
+            Self::unavailable()
+        }
+        #[cfg(not(windows))]
+        {
+            Self::unavailable()
+        }
+    }
+
+    fn is_available(&self) -> bool {
+        self.get_state.is_some()
+    }
+
+    fn poll_actions(&mut self) -> Vec<GamepadAction> {
+        let Some(get_state) = self.get_state else {
+            return Vec::new();
+        };
+        let mut st = XInputState::default();
+        let rc = unsafe { get_state(0, &mut st) };
+        if rc != 0 {
+            self.prev_buttons = 0;
+            return Vec::new();
+        }
+        let curr = st.gamepad.w_buttons;
+        let actions = map_xinput_buttons(self.prev_buttons, curr);
+        self.prev_buttons = curr;
+        actions
+    }
+}
+
+impl Drop for XInputController {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if !self.hmod.is_null() {
+            unsafe {
+                FreeLibrary(self.hmod);
+            }
+            self.hmod = ptr::null_mut();
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GestureAction {
+    Back,
+    Forward,
+    ZoomDelta(f64),
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GestureTracker {
+    pan_active: bool,
+    pan_start_x: i32,
+    pan_start_y: i32,
+    zoom_active: bool,
+    zoom_last_dist: u64,
+}
+
+impl GestureTracker {
+    pub fn process(
+        &mut self,
+        dw_id: u32,
+        dw_flags: u32,
+        pt_x: i32,
+        pt_y: i32,
+        ull_arguments: u64,
+    ) -> Option<GestureAction> {
+        match dw_id {
+            GID_PAN => {
+                if (dw_flags & GF_BEGIN) != 0 {
+                    self.pan_active = true;
+                    self.pan_start_x = pt_x;
+                    self.pan_start_y = pt_y;
+                    return None;
+                }
+                if (dw_flags & GF_END) != 0 && self.pan_active {
+                    let dx = pt_x - self.pan_start_x;
+                    let dy = pt_y - self.pan_start_y;
+                    self.pan_active = false;
+                    if dx.abs() >= 80 && dx.abs() > dy.abs().saturating_mul(2) {
+                        return Some(if dx > 0 {
+                            GestureAction::Back
+                        } else {
+                            GestureAction::Forward
+                        });
+                    }
+                }
+                None
+            }
+            GID_ZOOM => {
+                let dist = ull_arguments & 0xFFFF_FFFF;
+                if (dw_flags & GF_BEGIN) != 0 {
+                    self.zoom_active = true;
+                    self.zoom_last_dist = dist;
+                    return None;
+                }
+                let mut action = None;
+                if self.zoom_active && self.zoom_last_dist > 0 && dist > 0 {
+                    let ratio = (dist as f64) / (self.zoom_last_dist as f64);
+                    if (ratio - 1.0).abs() >= 0.08 {
+                        let delta = ((ratio - 1.0) * 0.5).clamp(-0.3, 0.3);
+                        self.zoom_last_dist = dist;
+                        action = Some(GestureAction::ZoomDelta(delta));
+                    }
+                }
+                if (dw_flags & GF_END) != 0 {
+                    self.zoom_active = false;
+                    self.zoom_last_dist = 0;
+                }
+                action
+            }
+            GID_BEGIN | GID_END => {
+                if dw_id == GID_END {
+                    self.pan_active = false;
+                    self.zoom_active = false;
+                    self.zoom_last_dist = 0;
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn decode_wm_gesture(l_param: isize) -> Option<(u32, u32, i32, i32, u64)> {
+    unsafe {
+        type GetGestureInfoFn = unsafe extern "system" fn(isize, *mut GestureInfo) -> i32;
+        type CloseGestureInfoHandleFn = unsafe extern "system" fn(isize) -> i32;
+        let user32 = to_wide_nul("user32.dll");
+        let hmod = GetModuleHandleW(user32.as_ptr());
+        if hmod.is_null() {
+            return None;
+        }
+        let get_sym = GetProcAddress(hmod, c"GetGestureInfo".as_ptr());
+        let close_sym = GetProcAddress(hmod, c"CloseGestureInfoHandle".as_ptr());
+        if get_sym.is_null() || close_sym.is_null() {
+            return None;
+        }
+        let get_fn: GetGestureInfoFn = std::mem::transmute(get_sym);
+        let close_fn: CloseGestureInfoHandleFn = std::mem::transmute(close_sym);
+        let mut gi = GestureInfo::default();
+        let ok = get_fn(l_param, &mut gi) != 0;
+        let _ = close_fn(l_param);
+        if ok {
+            Some((
+                gi.dw_id,
+                gi.dw_flags,
+                i32::from(gi.pts_location.x),
+                i32::from(gi.pts_location.y),
+                gi.ull_arguments,
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+struct DoubleBufferGuard {
+    mem_dc: *mut c_void,
+    bmp: *mut c_void,
+    old_bmp: *mut c_void,
+}
+
+impl DoubleBufferGuard {
+    unsafe fn new(ref_hdc: *mut c_void, cw: i32, ch: i32, use_dib: bool) -> Option<Self> {
+        let w = cw.max(1);
+        let h = ch.max(1);
+        let mem_dc = CreateCompatibleDC(ref_hdc);
+        if mem_dc.is_null() {
+            return None;
+        }
+        let mut bmp = ptr::null_mut();
+        if use_dib {
+            let bmi = BitmapInfo {
+                bmi_header: BitmapInfoHeader {
+                    bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                    bi_width: w,
+                    bi_height: -h,
+                    bi_planes: 1,
+                    bi_bit_count: 32,
+                    bi_compression: 0,
+                    bi_size_image: 0,
+                    bi_x_pels_per_meter: 0,
+                    bi_y_pels_per_meter: 0,
+                    bi_clr_used: 0,
+                    bi_clr_important: 0,
+                },
+                bmi_colors: [0],
+            };
+            let mut bits: *mut c_void = ptr::null_mut();
+            bmp = CreateDIBSection(ref_hdc, &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+        }
+        if bmp.is_null() {
+            bmp = CreateCompatibleBitmap(ref_hdc, w, h);
+        }
+        if bmp.is_null() {
+            DeleteDC(mem_dc);
+            return None;
+        }
+        let old_bmp = SelectObject(mem_dc, bmp);
+        Some(Self {
+            mem_dc,
+            bmp,
+            old_bmp,
+        })
+    }
+
+    fn hdc(&self) -> *mut c_void {
+        self.mem_dc
+    }
+}
+
+impl Drop for DoubleBufferGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.mem_dc.is_null() && !self.old_bmp.is_null() {
+                SelectObject(self.mem_dc, self.old_bmp);
+            }
+            if !self.bmp.is_null() {
+                DeleteObject(self.bmp);
+            }
+            if !self.mem_dc.is_null() {
+                DeleteDC(self.mem_dc);
+            }
+        }
+    }
+}
+
 /// Queries the current process working set (RSS) in KiB via dynamic `K32GetProcessMemoryInfo` / `psapi.dll`.
 pub fn get_process_rss_kb() -> u64 {
     #[cfg(windows)]
@@ -1595,6 +2354,45 @@ impl ThemePalette {
         }
     }
 
+    pub fn from_system_accent(accent_colorref: u32, light_theme: bool) -> Self {
+        let accent = accent_colorref & 0x00FF_FFFF;
+        if light_theme {
+            Self {
+                high_contrast: false,
+                bg: rgb(244, 245, 248),
+                nav_bg: rgb(255, 255, 255),
+                tab_bg: rgb(232, 235, 242),
+                tab_hover: rgb(218, 223, 234),
+                tab_active: blend_colorref(rgb(255, 255, 255), accent, 48),
+                border: rgb(206, 212, 224),
+                text_primary: rgb(18, 22, 30),
+                text_muted: rgb(88, 96, 114),
+                text_disabled: rgb(148, 156, 172),
+                accent,
+                focus_ring: accent,
+                loading_bar: accent,
+                shield_ok: rgb(16, 148, 102),
+                shield_paused: rgb(186, 128, 24),
+                private_fg: rgb(118, 82, 210),
+                edit_bg: rgb(255, 255, 255),
+                status_fg: rgb(32, 38, 52),
+            }
+        } else {
+            let mut base = Self::dark();
+            base.accent = accent;
+            base.focus_ring = accent;
+            base.loading_bar = accent;
+            base.tab_active = blend_colorref(base.bg, accent, 54);
+            base
+        }
+    }
+
+    pub fn system_accent() -> Self {
+        let accent = read_system_accent_color().unwrap_or(rgb(242, 201, 125));
+        let light = read_apps_use_light_theme().unwrap_or(false);
+        Self::from_system_accent(accent, light)
+    }
+
     pub fn for_theme(name: &str, os_hc: bool) -> Self {
         if os_hc {
             return Self::high_contrast();
@@ -1602,6 +2400,7 @@ impl ThemePalette {
         match crate::store::normalize_theme_name(name) {
             "amoled" => Self::amoled(),
             "high_contrast" => Self::high_contrast(),
+            "system" => Self::system_accent(),
             _ => Self::dark(),
         }
     }
@@ -2429,6 +3228,9 @@ struct ShellState {
     height: i32,
     viewport_fb: Vec<u8>,
     blocked_count: u64,
+    xinput: XInputController,
+    gesture: GestureTracker,
+    d2d_available: bool,
     #[cfg(feature_webview2)]
     smoke_target_title: Option<String>,
     #[cfg(feature_webview2)]
@@ -2464,6 +3266,7 @@ impl ShellState {
             true,
         );
 
+        let (has_d2d, has_dwrite) = probe_d2d_dwrite();
         let theme = ThemePalette::for_theme(&store.settings.theme, detect_high_contrast());
         let metrics = ChromeMetrics::for_scale_and_density(1.0, &store.settings.ui_density);
         Self {
@@ -2539,6 +3342,9 @@ impl ShellState {
             height,
             viewport_fb: Vec::new(),
             blocked_count: 0,
+            xinput: XInputController::unavailable(),
+            gesture: GestureTracker::default(),
+            d2d_available: has_d2d && has_dwrite,
             #[cfg(feature_webview2)]
             smoke_target_title: None,
             #[cfg(feature_webview2)]
@@ -2824,6 +3630,100 @@ impl ShellState {
         }
     }
 
+    fn go_back_active(&self) {
+        #[cfg(feature_webview2)]
+        if let Some(aid) = self.strip().active_tab().map(|t| t.id) {
+            if let Some(wvt) = self.wv_tabs.get(&aid) {
+                wvt.go_back();
+            }
+        }
+    }
+
+    fn go_forward_active(&self) {
+        #[cfg(feature_webview2)]
+        if let Some(aid) = self.strip().active_tab().map(|t| t.id) {
+            if let Some(wvt) = self.wv_tabs.get(&aid) {
+                wvt.go_forward();
+            }
+        }
+    }
+
+    fn reload_active(&self) {
+        #[cfg(feature_webview2)]
+        if let Some(aid) = self.strip().active_tab().map(|t| t.id) {
+            if let Some(wvt) = self.wv_tabs.get(&aid) {
+                wvt.reload();
+            }
+        }
+    }
+
+    fn poll_gamepad(&mut self) {
+        let actions = self.xinput.poll_actions();
+        for action in actions {
+            match action {
+                GamepadAction::PrevTab => {
+                    let len = self.strip().tabs().len();
+                    if len > 1 {
+                        let next = (self.strip().active_idx() + len - 1) % len;
+                        self.select_tab_in_current_ws(next);
+                    }
+                }
+                GamepadAction::NextTab => {
+                    let len = self.strip().tabs().len();
+                    if len > 1 {
+                        let next = (self.strip().active_idx() + 1) % len;
+                        self.select_tab_in_current_ws(next);
+                    }
+                }
+                GamepadAction::Back | GamepadAction::HistoryBack => self.go_back_active(),
+                GamepadAction::HistoryForward => self.go_forward_active(),
+                GamepadAction::Reload => self.reload_active(),
+                GamepadAction::NewTab => {
+                    let hp = self.store.settings.homepage.clone();
+                    self.open_new_tab(&hp, false, false);
+                }
+                GamepadAction::Activate => self.activate_focused_zone(),
+                GamepadAction::ScrollUp | GamepadAction::ScrollDown => {
+                    #[cfg(feature_webview2)]
+                    if let Some(aid) = self.strip().active_tab().map(|t| t.id) {
+                        if let Some(wvt) = self.wv_tabs.get(&aid) {
+                            let dy = if matches!(action, GamepadAction::ScrollUp) {
+                                -240
+                            } else {
+                                240
+                            };
+                            wvt.exec_script(&format!("window.scrollBy(0,{dy});"));
+                        }
+                    }
+                }
+                GamepadAction::FocusAddressBar => self.focus_omnibox(),
+                GamepadAction::CloseTab => {
+                    self.close_tab_and_webview(self.strip().active_idx(), false);
+                }
+            }
+        }
+    }
+
+    fn save_window_rect_for_topology(&mut self) {
+        if self.ephemeral || self.fullscreen || self.hwnd.is_null() {
+            return;
+        }
+        let mut rc = Rect::default();
+        if unsafe { GetWindowRect(self.hwnd, &mut rc) } == 0 {
+            return;
+        }
+        let wrect = crate::store::WindowRect {
+            left: rc.left,
+            top: rc.top,
+            right: rc.right,
+            bottom: rc.bottom,
+        };
+        if crate::store::is_valid_window_rect(wrect) {
+            let key = current_monitor_topology_key();
+            let _ = self.store.set_window_rect(&key, wrect);
+        }
+    }
+
     fn flush_before_shutdown(&mut self, end_session: bool) {
         if self.ephemeral {
             if end_session {
@@ -2840,6 +3740,7 @@ impl ShellState {
         }
         if !self.shutdown_flushed || end_session {
             self.save_session();
+            self.save_window_rect_for_topology();
             self.store.save_settings();
             self.shutdown_flushed = true;
         }
@@ -6405,17 +7306,16 @@ unsafe fn paint_shell(hwnd: *mut c_void, state: &mut ShellState) {
     let br_cyan = CreateSolidBrush(theme.loading_bar);
     let br_border = CreateSolidBrush(theme.border);
     let br_focus = CreateSolidBrush(theme.focus_ring);
-
-    if chrome_h > 0 {
-    let mem_dc = CreateCompatibleDC(hdc);
-    let bmp = CreateCompatibleBitmap(hdc, cw, chrome_h);
-    let old_obj = SelectObject(mem_dc, bmp);
+    let db_plan = resolve_double_buffer_plan(cw, ch, &state.store.settings.compositor, state.d2d_available);
+    let db_guard = DoubleBufferGuard::new(hdc, db_plan.width, db_plan.height, db_plan.use_dib);
+    let mem_dc = db_guard.as_ref().map_or(hdc, DoubleBufferGuard::hdc);
     let old_font = if !state.ui_font.is_null() {
         SelectObject(mem_dc, state.ui_font)
     } else {
         ptr::null_mut()
     };
 
+    if chrome_h > 0 {
     // 1. Tab bar
     let bar_rc = Rect {
         left: 0,
@@ -6988,18 +7888,11 @@ unsafe fn paint_shell(hwnd: *mut c_void, state: &mut ShellState) {
         bottom: chrome_h,
     };
     FillRect(mem_dc, &sep_rc, br_border);
-    BitBlt(hdc, 0, 0, cw, chrome_h, mem_dc, 0, 0, SRCCOPY);
-    if !old_font.is_null() {
-        SelectObject(mem_dc, old_font);
-    }
-    SelectObject(mem_dc, old_obj);
-    DeleteObject(bmp);
-    DeleteDC(mem_dc);
     } // if chrome_h > 0
 
     // 5. Split-View Obsidian/Brass divider
     let status_h = state.status_h();
-    if state.active_split_pair().is_some() {
+    let split_div_x = if state.active_split_pair().is_some() {
         let lw = state.split_left_w();
         let div_rc = Rect {
             left: lw,
@@ -7007,15 +7900,18 @@ unsafe fn paint_shell(hwnd: *mut c_void, state: &mut ShellState) {
             right: lw + m.split_div_w,
             bottom: (ch - status_h).max(chrome_h),
         };
-        FillRect(hdc, &div_rc, br_border);
+        FillRect(mem_dc, &div_rc, br_border);
         let center_rc = Rect {
             left: lw + 1,
             top: chrome_h + 24,
             right: lw + m.split_div_w - 1,
             bottom: (ch - status_h - 24).max(chrome_h + 24),
         };
-        FillRect(hdc, &center_rc, br_accent);
-    }
+        FillRect(mem_dc, &center_rc, br_accent);
+        Some(lw)
+    } else {
+        None
+    };
 
     // 6. XL-Engine P2 fallback viewport when WebView2 controller isn't attached yet
     #[cfg(feature_webview2)]
@@ -7046,7 +7942,7 @@ unsafe fn paint_shell(hwnd: *mut c_void, state: &mut ShellState) {
             bmi_colors: [0],
         };
         StretchDIBits(
-            hdc,
+            mem_dc,
             0,
             chrome_h,
             cw,
@@ -7063,7 +7959,7 @@ unsafe fn paint_shell(hwnd: *mut c_void, state: &mut ShellState) {
     }
 
     // 7. Compact Obsidian hover URL / notice status bar at bottom-left
-    if let Some(stxt) = state.current_status_text() {
+    let status_top_opt = if let Some(stxt) = state.current_status_text() {
         let s_top = (ch - status_bar_h).max(chrome_h);
         let bg_rc = Rect {
             left: 0,
@@ -7071,7 +7967,7 @@ unsafe fn paint_shell(hwnd: *mut c_void, state: &mut ShellState) {
             right: cw,
             bottom: ch,
         };
-        FillRect(hdc, &bg_rc, br_bg);
+        FillRect(mem_dc, &bg_rc, br_bg);
         let pill_w = ((stxt.chars().count() as i32) * 7 + 20).clamp(120, cw - 8);
         let pill_rc = Rect {
             left: 4,
@@ -7079,22 +7975,54 @@ unsafe fn paint_shell(hwnd: *mut c_void, state: &mut ShellState) {
             right: pill_w,
             bottom: ch - 1,
         };
-        FillRect(hdc, &pill_rc, br_nav);
+        FillRect(mem_dc, &pill_rc, br_nav);
         let txt_rc = Rect {
             left: 10,
             top: s_top + 1,
             right: pill_w - 6,
             bottom: ch - 1,
         };
-        SetBkMode(hdc, TRANSPARENT);
+        SetBkMode(mem_dc, TRANSPARENT);
         draw_wide_text(
-            hdc,
+            mem_dc,
             stxt,
             txt_rc,
             theme.status_fg,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
+        Some(s_top)
+    } else {
+        None
+    };
+
+    if db_guard.is_some() {
+        if !has_active_wv {
+            // Single atomic full-client DIB/bitmap flip (zero flicker).
+            BitBlt(hdc, 0, 0, cw, ch, mem_dc, 0, 0, SRCCOPY);
+        } else {
+            // Preserve native child WebView2 surfaces by flipping only shell regions.
+            if chrome_h > 0 {
+                BitBlt(hdc, 0, 0, cw, chrome_h, mem_dc, 0, 0, SRCCOPY);
+            }
+            if let Some(lw) = split_div_x {
+                let div_h = (ch - status_h - chrome_h).max(0);
+                if div_h > 0 {
+                    BitBlt(hdc, lw, chrome_h, m.split_div_w, div_h, mem_dc, lw, chrome_h, SRCCOPY);
+                }
+            }
+            if let Some(s_top) = status_top_opt {
+                let s_h = (ch - s_top).max(0);
+                if s_h > 0 {
+                    BitBlt(hdc, 0, s_top, cw, s_h, mem_dc, 0, s_top, SRCCOPY);
+                }
+            }
+        }
     }
+
+    if !old_font.is_null() {
+        SelectObject(mem_dc, old_font);
+    }
+    drop(db_guard);
 
     DeleteObject(br_bg);
     DeleteObject(br_nav);
@@ -7159,6 +8087,24 @@ unsafe extern "system" fn wnd_proc(
         WM_TIMER if w_param == TIMER_IDLE_ID => {
             state.run_idle_sleep_tick();
             0
+        }
+        WM_TIMER if w_param == TIMER_GAMEPAD_ID => {
+            state.poll_gamepad();
+            0
+        }
+        WM_GESTURE => {
+            #[cfg(windows)]
+            if let Some((dw_id, dw_flags, pt_x, pt_y, args)) = decode_wm_gesture(l_param) {
+                if let Some(act) = state.gesture.process(dw_id, dw_flags, pt_x, pt_y, args) {
+                    match act {
+                        GestureAction::Back => state.go_back_active(),
+                        GestureAction::Forward => state.go_forward_active(),
+                        GestureAction::ZoomDelta(delta) => state.adjust_zoom(delta, false),
+                    }
+                    return 0;
+                }
+            }
+            DefWindowProcW(hwnd, msg, w_param, l_param)
         }
         WM_TIMER if w_param == TIMER_DRAG_SCROLL_ID => {
             if state.dragging {
@@ -7793,6 +8739,7 @@ unsafe extern "system" fn wnd_proc(
         WM_ENDSESSION => {
             if w_param != 0 {
                 KillTimer(hwnd, TIMER_IDLE_ID);
+                KillTimer(hwnd, TIMER_GAMEPAD_ID);
                 state.end_tab_drag(hwnd);
                 state.close_modal();
                 state.flush_before_shutdown(true);
@@ -7801,8 +8748,10 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_DESTROY => {
             KillTimer(hwnd, TIMER_IDLE_ID);
+            KillTimer(hwnd, TIMER_GAMEPAD_ID);
             state.end_tab_drag(hwnd);
             state.close_modal();
+            state.save_window_rect_for_topology();
             state.save_session();
             PostQuitMessage(0);
             0
@@ -7913,6 +8862,24 @@ unsafe fn create_host_window(
     state.app_mode = opts.app_mode;
     state.topmost = opts.topmost;
     state.opacity_pct = clamp_opacity_pct(opts.opacity_pct);
+    if !opts.smoke_mode {
+        let monitors = enumerate_monitor_rects();
+        let topo_key = crate::store::format_topology_key(&monitors);
+        if let Some(saved_rect) = state.store.get_window_rect(&topo_key) {
+            let clamped = crate::store::clamp_rect_to_monitors(saved_rect, &monitors);
+            SetWindowPos(
+                hwnd,
+                ptr::null_mut(),
+                clamped.left,
+                clamped.top,
+                clamped.width(),
+                clamped.height(),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            state.width = clamped.width();
+            state.height = clamped.height();
+        }
+    }
     state.dpi_scale = window_dpi_scale(hwnd);
     state.metrics = ChromeMetrics::for_scale_and_density(
         state.dpi_scale,
@@ -8165,8 +9132,8 @@ pub fn run_shell(opts: LaunchOptions<'_>) -> Result<(), &'static str> {
             .0 == "https://example.com/p?a=1";
             let reader_ok = build_reader_html("Doc", "https://example.com", "Note", 5, false)
                 .contains("xl_layout_paint_doc");
-            // Warm up once so Windows initializes lazy GDI font/glyph caches, then verify zero leaks across 10 repaints
-            // (including translucent drag-ghost pill rendering and dynamic DPI v2 font recreation).
+            // Warm up across both DPI scales so Windows initializes lazy GDI font/glyph caches
+            // (e.g. 96 DPI 13px fallback glyph cache on high-DPI hosts), then verify strictly 0 delta.
             InvalidateRect(hwnd, ptr::null(), 0);
             paint_shell(hwnd, &mut state);
             state.dragging = true;
@@ -8174,6 +9141,10 @@ pub fn run_shell(opts: LaunchOptions<'_>) -> Result<(), &'static str> {
             state.drag_dst = Some(1);
             state.drag_cur_x = 320;
             state.drag_cur_y = 18;
+            state.apply_dpi(144);
+            InvalidateRect(hwnd, ptr::null(), 0);
+            paint_shell(hwnd, &mut state);
+            state.apply_dpi(96);
             InvalidateRect(hwnd, ptr::null(), 0);
             paint_shell(hwnd, &mut state);
             let (gdi_before, usr_before) = get_gui_resources();
@@ -8258,6 +9229,10 @@ pub fn run_shell(opts: LaunchOptions<'_>) -> Result<(), &'static str> {
 
         if !opts.ephemeral {
             state.ipc_rx = Some(ipc::start_pipe_server("default", hwnd));
+        }
+        state.xinput = XInputController::try_load();
+        if state.xinput.is_available() {
+            SetTimer(hwnd, TIMER_GAMEPAD_ID, TIMER_GAMEPAD_MS, None);
         }
 
         #[cfg(feature_webview2)]
@@ -8984,5 +9959,188 @@ mod tests {
         assert_eq!(set_window_opacity(ptr::null_mut(), 30), 50);
         assert_eq!(set_window_opacity(ptr::null_mut(), 80), 80);
         assert_eq!(set_window_opacity(ptr::null_mut(), 120), 100);
+    }
+
+    #[test]
+    fn double_buffer_plan_clamps_dims_and_resolves_compositor_fallback() {
+        let p_auto_d2d = resolve_double_buffer_plan(0, -10, "auto", true);
+        assert_eq!(p_auto_d2d.width, 1);
+        assert_eq!(p_auto_d2d.height, 1);
+        assert_eq!(p_auto_d2d.backend, "d2d");
+        assert!(p_auto_d2d.use_dib);
+
+        let p_d2d_fallback = resolve_double_buffer_plan(1280, 720, "d2d", false);
+        assert_eq!(p_d2d_fallback.backend, "gdi");
+        assert_eq!(resolve_compositor_backend("gdi", true), "gdi");
+        assert_eq!(resolve_compositor_backend("auto", false), "gdi");
+    }
+
+    #[test]
+    fn d2d_dwrite_and_gpu_api_formatters_and_probes() {
+        assert_eq!(format_d2d_dwrite_status(true, true), "OK");
+        assert_eq!(format_d2d_dwrite_status(true, false), "D2D_ONLY");
+        assert_eq!(format_d2d_dwrite_status(false, true), "DWRITE_ONLY");
+        assert_eq!(format_d2d_dwrite_status(false, false), "MISSING");
+
+        assert_eq!(format_gpu_api_status(true, true), "DXGI+VULKAN");
+        assert_eq!(format_gpu_api_status(true, false), "DXGI");
+        assert_eq!(format_gpu_api_status(false, true), "VULKAN");
+        assert_eq!(format_gpu_api_status(false, false), "NONE");
+
+        let _ = probe_d2d_dwrite();
+        let _ = probe_gpu_api();
+    }
+
+    #[test]
+    fn dwm_accent_and_light_theme_parsers_and_palette() {
+        assert_eq!(parse_dwm_accent_abgr(0xFF7D_C9F2), rgb(0xF2, 0xC9, 0x7D));
+        assert_eq!(parse_dwm_colorization_argb(0xCCF2_C97D), rgb(0xF2, 0xC9, 0x7D));
+        assert!(!parse_apps_use_light_theme(0));
+        assert!(parse_apps_use_light_theme(1));
+
+        let dark = ThemePalette::from_system_accent(rgb(100, 180, 255), false);
+        assert_eq!(dark.accent, rgb(100, 180, 255));
+        assert_eq!(dark.bg, ThemePalette::dark().bg);
+
+        let light = ThemePalette::from_system_accent(rgb(40, 120, 220), true);
+        assert_eq!(light.accent, rgb(40, 120, 220));
+        assert_ne!(light.bg, ThemePalette::dark().bg);
+
+        let sys = ThemePalette::system_accent();
+        assert_eq!(ThemePalette::for_theme("system", true), ThemePalette::high_contrast());
+        let _ = sys.accent;
+    }
+
+    #[test]
+    fn devmode_size_and_refresh_hz_helpers() {
+        assert_eq!(std::mem::size_of::<DevModeW>(), 220);
+        assert_eq!(normalize_refresh_hz(0), 0);
+        assert_eq!(normalize_refresh_hz(1), 0);
+        assert_eq!(normalize_refresh_hz(144), 144);
+        assert_eq!(format_refresh_hz(0), "unknown");
+        assert_eq!(format_refresh_hz(1), "unknown");
+        assert_eq!(format_refresh_hz(60), "60");
+        let _ = get_monitor_refresh_hz();
+    }
+
+    #[test]
+    fn process_cpu_time_filetime_math_and_formatter() {
+        assert!((filetime_pair_to_cpu_ms((10_000, 0), (25_000, 0)) - 3.5).abs() < 0.001);
+        assert!((filetime_pair_to_cpu_ms((0, 1), (0, 0)) - 429_496.729_6).abs() < 0.01);
+        assert_eq!(format_cpu_ms(12.345), "12.35");
+        assert_eq!(format_cpu_ms(-5.0), "0.00");
+        assert_eq!(format_cpu_ms(f64::NAN), "0.00");
+        assert!(get_process_cpu_ms() >= 0.0);
+    }
+
+    #[test]
+    fn xinput_button_mapping_is_edge_triggered_and_covers_nav() {
+        assert!(map_xinput_buttons(0, 0).is_empty());
+        assert_eq!(
+            map_xinput_buttons(0, XINPUT_GAMEPAD_LEFT_SHOULDER),
+            vec![GamepadAction::PrevTab]
+        );
+        assert_eq!(
+            map_xinput_buttons(0, XINPUT_GAMEPAD_RIGHT_SHOULDER),
+            vec![GamepadAction::NextTab]
+        );
+        // Holding the same button emits no duplicate event.
+        assert!(map_xinput_buttons(XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_LEFT_SHOULDER).is_empty());
+        let combo = map_xinput_buttons(
+            XINPUT_GAMEPAD_A,
+            XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_DPAD_RIGHT | XINPUT_GAMEPAD_START,
+        );
+        assert_eq!(
+            combo,
+            vec![
+                GamepadAction::Back,
+                GamepadAction::HistoryForward,
+                GamepadAction::FocusAddressBar,
+            ]
+        );
+        let mut noop = XInputController::unavailable();
+        assert!(!noop.is_available());
+        assert!(noop.poll_actions().is_empty());
+    }
+
+    #[test]
+    fn gesture_info_size_and_swipe_pinch_logic() {
+        assert_eq!(std::mem::size_of::<GestureInfo>(), 56);
+        let mut tr = GestureTracker::default();
+        assert_eq!(tr.process(GID_PAN, GF_BEGIN, 100, 200, 0), None);
+        assert_eq!(tr.process(GID_PAN, GF_END, 220, 205, 0), Some(GestureAction::Back));
+
+        assert_eq!(tr.process(GID_PAN, GF_BEGIN, 300, 200, 0), None);
+        assert_eq!(tr.process(GID_PAN, GF_END, 180, 202, 0), Some(GestureAction::Forward));
+
+        // Vertical scroll or short swipe ignored.
+        assert_eq!(tr.process(GID_PAN, GF_BEGIN, 200, 100, 0), None);
+        assert_eq!(tr.process(GID_PAN, GF_END, 290, 220, 0), None);
+        assert_eq!(tr.process(GID_PAN, GF_BEGIN, 200, 200, 0), None);
+        assert_eq!(tr.process(GID_PAN, GF_END, 230, 200, 0), None);
+
+        // Pinch zoom in & out.
+        assert_eq!(tr.process(GID_ZOOM, GF_BEGIN, 0, 0, 100), None);
+        assert!(matches!(
+            tr.process(GID_ZOOM, 0, 0, 0, 120),
+            Some(GestureAction::ZoomDelta(d)) if d > 0.0
+        ));
+        assert!(matches!(
+            tr.process(GID_ZOOM, GF_END, 0, 0, 90),
+            Some(GestureAction::ZoomDelta(d)) if d < 0.0
+        ));
+        assert_eq!(tr.process(GID_END, 0, 0, 0, 0), None);
+    }
+
+    #[test]
+    fn enumerate_monitor_rects_and_topology_key_are_valid() {
+        let rects = enumerate_monitor_rects();
+        assert!(!rects.is_empty());
+        for (l, t, r, b) in rects {
+            assert!(r > l && b > t);
+        }
+        let key = current_monitor_topology_key();
+        assert_eq!(key.len(), 16);
+        assert!(key.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn double_buffer_guard_handles_null_dc_safely() {
+        let guard = unsafe { DoubleBufferGuard::new(ptr::null_mut(), 16, 16, true) };
+        drop(guard);
+    }
+
+    #[test]
+    fn xinput_all_remaining_buttons_map_distinctly() {
+        assert_eq!(map_xinput_buttons(0, XINPUT_GAMEPAD_X), vec![GamepadAction::Reload]);
+        assert_eq!(map_xinput_buttons(0, XINPUT_GAMEPAD_Y), vec![GamepadAction::NewTab]);
+        assert_eq!(map_xinput_buttons(0, XINPUT_GAMEPAD_A), vec![GamepadAction::Activate]);
+        assert_eq!(map_xinput_buttons(0, XINPUT_GAMEPAD_BACK), vec![GamepadAction::CloseTab]);
+        assert_eq!(map_xinput_buttons(0, XINPUT_GAMEPAD_DPAD_UP), vec![GamepadAction::ScrollUp]);
+        assert_eq!(map_xinput_buttons(0, XINPUT_GAMEPAD_DPAD_DOWN), vec![GamepadAction::ScrollDown]);
+        assert_eq!(map_xinput_buttons(0, XINPUT_GAMEPAD_DPAD_LEFT), vec![GamepadAction::HistoryBack]);
+    }
+
+    #[test]
+    fn gesture_tracker_ignores_small_pinch_and_resets_on_end() {
+        let mut tr = GestureTracker::default();
+        assert_eq!(tr.process(GID_ZOOM, GF_BEGIN, 0, 0, 100), None);
+        // 3% zoom change is below the 8% threshold.
+        assert_eq!(tr.process(GID_ZOOM, 0, 0, 0, 103), None);
+        assert_eq!(tr.process(GID_ZOOM, GF_END, 0, 0, 104), None);
+        // After GID_END, further pan end without begin is a no-op.
+        assert_eq!(tr.process(GID_PAN, GF_END, 500, 100, 0), None);
+        assert_eq!(tr.process(GID_BEGIN, 0, 0, 0, 0), None);
+        assert_eq!(tr.process(99, 0, 0, 0, 0), None);
+    }
+
+    #[test]
+    fn compositor_backend_covers_all_preferences() {
+        assert_eq!(resolve_compositor_backend("auto", true), "d2d");
+        assert_eq!(resolve_compositor_backend("d2d", true), "d2d");
+        assert_eq!(resolve_compositor_backend("gdi", true), "gdi");
+        assert_eq!(resolve_compositor_backend("d2d", false), "gdi");
+        assert_eq!(resolve_compositor_backend("bogus", true), "d2d");
+        assert_eq!(resolve_compositor_backend("bogus", false), "gdi");
     }
 }

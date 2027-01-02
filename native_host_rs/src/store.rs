@@ -16,6 +16,8 @@ pub const DEFAULT_FINGERPRINT_GUARD: bool = false;
 pub const DEFAULT_THEME: &str = "obsidian";
 pub const DEFAULT_RTL_UI: bool = false;
 pub const DEFAULT_UI_DENSITY: &str = "normal";
+pub const DEFAULT_COMPOSITOR: &str = "auto";
+pub const MAX_WINDOW_RECTS: usize = 32;
 pub const DEFAULT_NEVER_SLEEP_HOSTS: [&str; 5] = [
     "localhost",
     "127.0.0.1",
@@ -60,10 +62,87 @@ pub struct DownloadEntry {
     pub path: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl WindowRect {
+    pub const fn width(self) -> i32 {
+        self.right.saturating_sub(self.left)
+    }
+
+    pub const fn height(self) -> i32 {
+        self.bottom.saturating_sub(self.top)
+    }
+}
+
+/// Computes a deterministic, order-independent FNV-1a 64-bit hash for a multi-monitor topology.
+pub fn compute_topology_hash(monitors: &[(i32, i32, i32, i32)]) -> u64 {
+    let mut sorted = monitors.to_vec();
+    sorted.sort_unstable();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for (l, t, r, b) in sorted {
+        for coord in [l, t, r, b] {
+            for byte in coord.to_le_bytes() {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+pub fn format_topology_key(monitors: &[(i32, i32, i32, i32)]) -> String {
+    format!("{:016x}", compute_topology_hash(monitors))
+}
+
+pub const fn is_valid_window_rect(r: WindowRect) -> bool {
+    r.left > -16_000
+        && r.top > -16_000
+        && r.right <= 32_768
+        && r.bottom <= 32_768
+        && r.width() >= 320
+        && r.height() >= 200
+}
+
+/// Ensures a saved window rect stays visible within the current monitor topology.
+pub fn clamp_rect_to_monitors(rect: WindowRect, monitors: &[(i32, i32, i32, i32)]) -> WindowRect {
+    let Some(&(ml, mt, mr, mb)) = monitors.first() else {
+        return rect;
+    };
+    let cx = rect.left.saturating_add(rect.width() / 2);
+    let cy = rect.top.saturating_add(rect.height() / 2);
+    let visible = monitors
+        .iter()
+        .any(|&(l, t, r, b)| cx >= l && cx < r && cy >= t && cy < b);
+    if visible {
+        return rect;
+    }
+    let mw = (mr - ml).max(320);
+    let mh = (mb - mt).max(200);
+    let w = rect.width().clamp(320, mw);
+    let h = rect.height().clamp(200, mh);
+    let left = ml + (mw - w) / 2;
+    let top = mt + (mh - h) / 2;
+    WindowRect {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
+    }
+}
+
 pub fn normalize_theme_name(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "amoled" | "black" => "amoled",
         "high_contrast" | "high-contrast" | "hc" => "high_contrast",
+        "system" | "accent" => "system",
         _ => DEFAULT_THEME,
     }
 }
@@ -73,6 +152,14 @@ pub fn normalize_ui_density(raw: &str) -> &'static str {
         "compact" => "compact",
         "touch" => "touch",
         _ => DEFAULT_UI_DENSITY,
+    }
+}
+
+pub fn normalize_compositor(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "d2d" | "direct2d" => "d2d",
+        "gdi" => "gdi",
+        _ => DEFAULT_COMPOSITOR,
     }
 }
 
@@ -86,6 +173,7 @@ pub struct ShellSettings {
     pub theme: String,
     pub rtl_ui: bool,
     pub ui_density: String,
+    pub compositor: String,
 }
 
 impl Default for ShellSettings {
@@ -99,6 +187,7 @@ impl Default for ShellSettings {
             theme: DEFAULT_THEME.to_owned(),
             rtl_ui: DEFAULT_RTL_UI,
             ui_density: DEFAULT_UI_DENSITY.to_owned(),
+            compositor: DEFAULT_COMPOSITOR.to_owned(),
         }
     }
 }
@@ -342,6 +431,7 @@ pub struct ShellStore {
     pub snapshots: Vec<SessionSnapshot>,
     pub domain_notes: HashMap<String, String>,
     pub permissions: HashMap<(String, i32), i32>,
+    pub window_rects: HashMap<String, WindowRect>,
     pub settings: ShellSettings,
     pub recovered_files: usize,
 }
@@ -374,8 +464,9 @@ impl ShellStore {
         let (snapshots, r_sn) = Self::load_snapshots_file(&root.join("snapshots.tsv"));
         let (domain_notes, r_dn) = Self::load_domain_notes_file(&root.join("domain_notes.tsv"));
         let (permissions, r_pm) = Self::load_permissions_file(&root.join("permissions.tsv"));
+        let (window_rects, r_wr) = Self::load_window_rects_file(&root.join("window_rects.tsv"));
         let (settings, r_st) = Self::load_settings_file(&root.join("settings.tsv"));
-        for flag in [r_h, r_d, r_z, r_fd, r_ns, r_ab, r_rl, r_sn, r_dn, r_pm, r_st] {
+        for flag in [r_h, r_d, r_z, r_fd, r_ns, r_ab, r_rl, r_sn, r_dn, r_pm, r_wr, r_st] {
             if flag {
                 recovered += 1;
             }
@@ -393,6 +484,7 @@ impl ShellStore {
             snapshots,
             domain_notes,
             permissions,
+            window_rects,
             settings,
             recovered_files: recovered,
         }
@@ -414,6 +506,7 @@ impl ShellStore {
             "snapshots.tsv",
             "domain_notes.tsv",
             "permissions.tsv",
+            "window_rects.tsv",
             "settings.tsv",
             "session.tsv",
         ];
@@ -1050,6 +1143,77 @@ impl ShellStore {
         let _ = atomic_write(&self.root.join("permissions.tsv"), "");
     }
 
+    fn load_window_rects_file(path: &Path) -> (HashMap<String, WindowRect>, bool) {
+        let (Some(txt), rec) = read_text_with_recovery(path) else {
+            return (HashMap::new(), false);
+        };
+        let mut map = HashMap::new();
+        for line in txt.lines() {
+            let parts: Vec<&str> = line.splitn(5, '\t').collect();
+            if parts.len() == 5 {
+                let key = unesc_field(parts[0]);
+                if key.is_empty() {
+                    continue;
+                }
+                if let (Ok(left), Ok(top), Ok(right), Ok(bottom)) = (
+                    parts[1].trim().parse::<i32>(),
+                    parts[2].trim().parse::<i32>(),
+                    parts[3].trim().parse::<i32>(),
+                    parts[4].trim().parse::<i32>(),
+                ) {
+                    let rect = WindowRect {
+                        left,
+                        top,
+                        right,
+                        bottom,
+                    };
+                    if is_valid_window_rect(rect) {
+                        map.insert(key, rect);
+                    }
+                }
+            }
+        }
+        (map, rec)
+    }
+
+    fn save_window_rects(&self) {
+        let mut keys: Vec<&String> = self.window_rects.keys().collect();
+        keys.sort();
+        let mut buf = String::new();
+        for k in keys.into_iter().take(MAX_WINDOW_RECTS) {
+            if let Some(r) = self.window_rects.get(k) {
+                buf.push_str(&format!(
+                    "{}\t{}\t{}\t{}\t{}\n",
+                    esc_field(k),
+                    r.left,
+                    r.top,
+                    r.right,
+                    r.bottom
+                ));
+            }
+        }
+        let _ = atomic_write(&self.root.join("window_rects.tsv"), &buf);
+    }
+
+    pub fn get_window_rect(&self, topology_key: &str) -> Option<WindowRect> {
+        self.window_rects.get(topology_key).copied()
+    }
+
+    pub fn set_window_rect(&mut self, topology_key: &str, rect: WindowRect) -> bool {
+        let key = topology_key.trim();
+        if key.is_empty() || !is_valid_window_rect(rect) {
+            return false;
+        }
+        if !self.window_rects.contains_key(key) && self.window_rects.len() >= MAX_WINDOW_RECTS {
+            if let Some(oldest_key) = self.window_rects.keys().next().cloned() {
+                self.window_rects.remove(&oldest_key);
+            }
+        }
+        self.window_rects.insert(key.to_owned(), rect);
+        self.save_window_rects();
+        true
+    }
+
     pub fn clear_force_dark(&mut self) {
         self.force_dark_origins.clear();
         self.save_force_dark();
@@ -1106,6 +1270,9 @@ impl ShellStore {
                     "ui_density" => {
                         settings.ui_density = normalize_ui_density(&val).to_owned();
                     }
+                    "compositor" => {
+                        settings.compositor = normalize_compositor(&val).to_owned();
+                    }
                     _ => {}
                 }
             }
@@ -1115,7 +1282,7 @@ impl ShellStore {
 
     pub fn save_settings(&self) {
         let buf = format!(
-            "search_engine\t{}\nhomepage\t{}\nauto_sleep_minutes\t{}\ncookie_auto_reject\t{}\nfingerprint_guard\t{}\ntheme\t{}\nrtl_ui\t{}\nui_density\t{}\n",
+            "search_engine\t{}\nhomepage\t{}\nauto_sleep_minutes\t{}\ncookie_auto_reject\t{}\nfingerprint_guard\t{}\ntheme\t{}\nrtl_ui\t{}\nui_density\t{}\ncompositor\t{}\n",
             esc_field(&self.settings.search_engine),
             esc_field(&self.settings.homepage),
             self.settings.auto_sleep_minutes,
@@ -1124,6 +1291,7 @@ impl ShellStore {
             normalize_theme_name(&self.settings.theme),
             u8::from(self.settings.rtl_ui),
             normalize_ui_density(&self.settings.ui_density),
+            normalize_compositor(&self.settings.compositor),
         );
         let _ = atomic_write(&self.root.join("settings.tsv"), &buf);
     }
@@ -1629,9 +1797,85 @@ mod tests {
         assert_eq!(normalize_theme_name("AMOLED"), "amoled");
         assert_eq!(normalize_theme_name("high-contrast"), "high_contrast");
         assert_eq!(normalize_theme_name("hc"), "high_contrast");
+        assert_eq!(normalize_theme_name("system"), "system");
+        assert_eq!(normalize_theme_name("ACCENT"), "system");
         assert_eq!(normalize_theme_name("unknown"), "obsidian");
         assert_eq!(normalize_ui_density("COMPACT"), "compact");
         assert_eq!(normalize_ui_density("touch"), "touch");
         assert_eq!(normalize_ui_density("wide"), "normal");
+    }
+
+    #[test]
+    fn settings_v12_compositor_defaults_roundtrips_and_normalizes() {
+        let dir = std::env::temp_dir().join(format!("xeno_rs_store_v12_comp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut s = ShellStore::load(dir.clone());
+        assert_eq!(s.settings.compositor, "auto");
+        s.settings.compositor = "d2d".to_owned();
+        s.save_settings();
+        assert_eq!(ShellStore::load(dir.clone()).settings.compositor, "d2d");
+        s.settings.compositor = "gdi".to_owned();
+        s.save_settings();
+        assert_eq!(ShellStore::load(dir.clone()).settings.compositor, "gdi");
+
+        let _ = fs::write(dir.join("settings.tsv"), "compositor\tvulkan_bogus\n");
+        assert_eq!(ShellStore::load(dir.clone()).settings.compositor, "auto");
+        assert_eq!(normalize_compositor("Direct2D"), "d2d");
+        assert_eq!(normalize_compositor("GDI"), "gdi");
+        assert_eq!(normalize_compositor("other"), "auto");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn topology_hash_is_deterministic_order_independent_and_distinct() {
+        let a = [(0, 0, 1920, 1080), (1920, 0, 3840, 1080)];
+        let b = [(1920, 0, 3840, 1080), (0, 0, 1920, 1080)];
+        let c = [(0, 0, 2560, 1440)];
+        assert_eq!(compute_topology_hash(&a), compute_topology_hash(&b));
+        assert_ne!(compute_topology_hash(&a), compute_topology_hash(&c));
+        assert_eq!(format_topology_key(&a).len(), 16);
+    }
+
+    #[test]
+    fn window_rect_validation_and_clamping() {
+        let mons = [(0, 0, 1920, 1080)];
+        let good = WindowRect { left: 100, top: 80, right: 1200, bottom: 800 };
+        assert!(is_valid_window_rect(good));
+        assert_eq!(clamp_rect_to_monitors(good, &mons), good);
+
+        let offscreen = WindowRect { left: 3000, top: 200, right: 4200, bottom: 900 };
+        let clamped = clamp_rect_to_monitors(offscreen, &mons);
+        assert!(clamped.left >= 0 && clamped.right <= 1920);
+        assert!(clamped.top >= 0 && clamped.bottom <= 1080);
+        assert_eq!(clamped.width(), 1200);
+        assert_eq!(clamped.height(), 700);
+
+        let minimized = WindowRect { left: -32000, top: -32000, right: -31000, bottom: -31200 };
+        assert!(!is_valid_window_rect(minimized));
+    }
+
+    #[test]
+    fn window_rects_roundtrip_and_recover_from_bak() {
+        let dir = std::env::temp_dir().join(format!("xeno_rs_store_v12_wr_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let key1 = format_topology_key(&[(0, 0, 1920, 1080)]);
+        let r1 = WindowRect { left: 120, top: 90, right: 1400, bottom: 910 };
+        let r2 = WindowRect { left: 200, top: 100, right: 1500, bottom: 900 };
+
+        let mut s = ShellStore::load(dir.clone());
+        assert!(!s.set_window_rect("", r1));
+        assert!(s.set_window_rect(&key1, r1));
+        assert!(s.set_window_rect(&key1, r2));
+
+        let s2 = ShellStore::load(dir.clone());
+        assert_eq!(s2.get_window_rect(&key1), Some(r2));
+        let (prim, baks) = s2.bak_health();
+        assert!(prim >= 1 && baks >= 1);
+
+        let _ = fs::write(dir.join("window_rects.tsv"), b"\x00\xffCORRUPT");
+        let s3 = ShellStore::load(dir.clone());
+        assert!(s3.recovered_files >= 1);
+        assert_eq!(s3.get_window_rect(&key1), Some(r1));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

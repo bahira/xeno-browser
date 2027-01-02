@@ -12,8 +12,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-pub const SHELL_VERSION: &str = "v11.0.0";
-pub const SHELL_VERSION_NUM: &str = "11.0.0";
+pub const SHELL_VERSION: &str = "v12.0.0";
+pub const SHELL_VERSION_NUM: &str = "12.0.0";
 const EPHEMERAL_DIR_PREFIX: &str = "xeno_ephemeral_";
 static EPHEMERAL_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -205,16 +205,27 @@ fn run_doctor_report(
 
     let (gdi_objects, user_objects) = win32_shell::get_gui_resources();
     let rss_kb = win32_shell::get_process_rss_kb();
+    let cpu_ms = win32_shell::get_process_cpu_ms();
     let eco_qos_ok = win32_shell::probe_eco_qos();
+    let (has_d2d, has_dwrite) = win32_shell::probe_d2d_dwrite();
+    let (has_dxgi, has_vulkan) = win32_shell::probe_gpu_api();
+    let refresh_hz = win32_shell::get_monitor_refresh_hz();
+    let compositor =
+        win32_shell::resolve_compositor_backend(&st.settings.compositor, has_d2d && has_dwrite);
 
     let report = format!(
         "doctor.version={SHELL_VERSION}\n\
          doctor.exe_bytes={exe_bytes}\n\
          doctor.rss_kb={rss_kb}\n\
+         doctor.cpu_ms={}\n\
          doctor.startup_ms={startup_ms:.2}\n\
          doctor.webview2_loader={}\n\
          doctor.c99_kernels={}\n\
          doctor.eco_qos={}\n\
+         doctor.d2d_dwrite={}\n\
+         doctor.gpu_api={}\n\
+         doctor.compositor={compositor}\n\
+         doctor.refresh_hz={}\n\
          doctor.gdi_objects={gdi_objects}\n\
          doctor.user_objects={user_objects}\n\
          doctor.smoke_gui_available=OK\n\
@@ -224,9 +235,13 @@ fn run_doctor_report(
          doctor.store_bak_files={bak_ok}\n\
          doctor.store_recovered_files={}\n\
          RUST_DOCTOR={}",
+        win32_shell::format_cpu_ms(cpu_ms),
         if loader_ok { "OK" } else { "MISSING" },
         if kernels_ok { "OK (7/7)" } else { "FAIL" },
         if eco_qos_ok { "OK" } else { "FALLBACK" },
+        win32_shell::format_d2d_dwrite_status(has_d2d, has_dwrite),
+        win32_shell::format_gpu_api_status(has_dxgi, has_vulkan),
+        win32_shell::format_refresh_hz(refresh_hz),
         profile_dir.display(),
         if writable_ok { "OK" } else { "FAIL" },
         st.recovered_files,
@@ -686,11 +701,16 @@ mod tests {
         let report = run_doctor_report(&dir, 4.25);
         let _ = fs::remove_dir_all(&dir);
         let text = report.unwrap();
-        assert!(text.contains("doctor.version=v11.0.0"));
+        assert!(text.contains("doctor.version=v12.0.0"));
         assert!(text.contains("doctor.rss_kb="));
+        assert!(text.contains("doctor.cpu_ms="));
         assert!(text.contains("doctor.startup_ms=4.25"));
         assert!(text.contains("doctor.c99_kernels=OK (7/7)"));
         assert!(text.contains("doctor.eco_qos="));
+        assert!(text.contains("doctor.d2d_dwrite="));
+        assert!(text.contains("doctor.gpu_api="));
+        assert!(text.contains("doctor.compositor="));
+        assert!(text.contains("doctor.refresh_hz="));
         assert!(text.contains("doctor.gdi_objects="));
         assert!(text.contains("doctor.user_objects="));
         assert!(text.contains("doctor.smoke_gui_available=OK"));
@@ -699,9 +719,9 @@ mod tests {
     }
 
     #[test]
-    fn shell_version_is_v11_0_0() {
-        assert_eq!(SHELL_VERSION, "v11.0.0");
-        assert_eq!(SHELL_VERSION_NUM, "11.0.0");
+    fn shell_version_is_v12_0_0() {
+        assert_eq!(SHELL_VERSION, "v12.0.0");
+        assert_eq!(SHELL_VERSION_NUM, "12.0.0");
     }
 
     #[test]
