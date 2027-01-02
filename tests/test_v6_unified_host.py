@@ -128,7 +128,16 @@ def test_v62_workspaces_isolation_bookmarks_and_host_prefs(tmp_path):
     # Host prefs persistence (sidebar + auto-sleep + active workspace)
     save_host_prefs(base, {"auto_sleep_minutes": 15, "sidebar_visible": False, "active_workspace": "dev"})
     loaded = load_host_prefs(base)
-    assert loaded == {"auto_sleep_minutes": 15, "sidebar_visible": False, "top_tabs_visible": True, "active_workspace": "dev", "zoom_by_site": {}, "window_bounds": {}}
+    assert loaded == {
+        "auto_sleep_minutes": 15,
+        "sidebar_visible": False,
+        "top_tabs_visible": True,
+        "active_workspace": "dev",
+        "zoom_by_site": {},
+        "window_bounds": {},
+        "strip_tracking_params": True,
+        "force_dark_origins": [],
+    }
 
 
 def test_v63_native_webview2_network_adblock_shield():
@@ -358,7 +367,7 @@ def test_round1_pure_helpers_shortcuts_azerty_and_session():
     assert match_shortcut(False, False, True, "Left") == "back"
     assert match_shortcut(False, False, True, "Right") == "forward"
     assert match_shortcut(False, False, False, "Escape") == "escape"
-    assert match_shortcut(False, True, False, "Escape") is None
+    assert match_shortcut(False, True, False, "Escape") == "task_manager"
     assert match_shortcut(False, False, False, "F5") == "reload"
     assert match_shortcut(False, False, False, "F11") == "fullscreen"
 

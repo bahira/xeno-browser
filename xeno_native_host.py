@@ -31,7 +31,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from xeno_tabs_state import (
     TAB_GROUP_COLORS,
@@ -56,7 +56,50 @@ except Exception:
 try:
     from xeno_updater import CURRENT_VERSION as XENO_CURRENT_VERSION
 except Exception:
-    XENO_CURRENT_VERSION = "v7.2.0"
+    XENO_CURRENT_VERSION = "v8.0.0"
+
+try:
+    from xeno_power_features import (
+        BookmarkFolderTree as _BookmarkFolderTreeCls,
+        DomainNotesStore as _DomainNotesStoreCls,
+        ReadingListStore as _ReadingListStoreCls,
+        SHORTCUTS_CATALOG as _SHORTCUTS_CATALOG,
+        SearchBangsEngine as _SearchBangsEngineCls,
+        SessionSnapshotStore as _SessionSnapshotStoreCls,
+        build_force_dark_toggle_js as _pf_build_force_dark_toggle_js,
+        build_site_info_summary as _pf_build_site_info_summary,
+        build_speed_dial_ntp_html as _pf_build_speed_dial_ntp_html,
+        encode_qr_matrix as _pf_encode_qr_matrix,
+        estimate_tab_memory_mb as _pf_estimate_tab_memory_mb,
+        find_duplicate_tabs as _pf_find_duplicate_tabs,
+        list_audio_tabs as _pf_list_audio_tabs,
+    )
+    _DEFAULT_BANGS_ENGINE: Any = _SearchBangsEngineCls()
+except Exception:
+    _BookmarkFolderTreeCls = None  # type: ignore[assignment,misc]
+    _DomainNotesStoreCls = None  # type: ignore[assignment,misc]
+    _ReadingListStoreCls = None  # type: ignore[assignment,misc]
+    _SHORTCUTS_CATALOG = ()
+    _SearchBangsEngineCls = None  # type: ignore[assignment,misc]
+    _SessionSnapshotStoreCls = None  # type: ignore[assignment,misc]
+    _pf_build_force_dark_toggle_js = None  # type: ignore[assignment]
+    _pf_build_site_info_summary = None  # type: ignore[assignment]
+    _pf_build_speed_dial_ntp_html = None  # type: ignore[assignment]
+    _pf_encode_qr_matrix = None  # type: ignore[assignment]
+    _pf_estimate_tab_memory_mb = None  # type: ignore[assignment]
+    _pf_find_duplicate_tabs = None  # type: ignore[assignment]
+    _pf_list_audio_tabs = None  # type: ignore[assignment]
+    _DEFAULT_BANGS_ENGINE = None
+
+try:
+    from xeno_adblock import AdblockEngine as _AdblockEngineCls
+except Exception:
+    _AdblockEngineCls = None  # type: ignore[assignment,misc]
+
+try:
+    from xeno_network_profile import strip_tracking_params as _np_strip_tracking_params
+except Exception:
+    _np_strip_tracking_params = None  # type: ignore[assignment]
 
 
 AUTO_SLEEP_CHOICES: Tuple[int, ...] = (5, 10, 15, 30, 0)  # 0 = Off
@@ -367,17 +410,192 @@ def build_find_in_page_js(query: str, direction: int = 0) -> str:
     )
 
 
-def _normalize_nav_url(raw: str, search_template: str = "") -> str:
+def normalize_nav_url_with_meta(
+    raw: str,
+    search_template: str = "",
+    *,
+    strip_trackers: bool = True,
+    bangs_engine: Any = None,
+) -> Tuple[str, List[str]]:
+    """Normalize omnibox input with xeno://newtab, Search Bangs (!gh, !w…), and tracker stripping."""
     s = (raw or "").strip()
     if not s:
-        return "https://www.google.com/"
+        return "https://www.google.com/", []
+    if s.lower().startswith("xeno://newtab"):
+        return "xeno://newtab", []
+    engine = bangs_engine if bangs_engine is not None else _DEFAULT_BANGS_ENGINE
+    if engine is not None and "!" in s and not s.startswith(("http://", "https://")):
+        try:
+            resolved = engine.resolve_bang(s)
+        except Exception:
+            resolved = None
+        if resolved:
+            return resolved, []
     if s.startswith(("http://", "https://")):
-        return s
-    if " " not in s and ("." in s or s.startswith(("localhost", "127.0.0.1"))):
+        url = s
+    elif " " not in s and ("." in s or s.startswith(("localhost", "127.0.0.1"))):
         scheme = "http://" if s.startswith(("localhost", "127.0.0.1")) else "https://"
-        return scheme + s
-    tpl = search_template if "{q}" in (search_template or "") else "https://www.google.com/search?q={q}"
-    return tpl.replace("{q}", urllib.parse.quote_plus(s))
+        url = scheme + s
+    else:
+        tpl = search_template if "{q}" in (search_template or "") else "https://www.google.com/search?q={q}"
+        url = tpl.replace("{q}", urllib.parse.quote_plus(s))
+    removed: List[str] = []
+    if strip_trackers and _np_strip_tracking_params is not None:
+        try:
+            url, removed = _np_strip_tracking_params(url)
+        except Exception:
+            removed = []
+    return url, list(removed)
+
+
+def _normalize_nav_url(
+    raw: str,
+    search_template: str = "",
+    *,
+    strip_trackers: bool = False,
+    bangs_engine: Any = None,
+) -> str:
+    url, _removed = normalize_nav_url_with_meta(
+        raw,
+        search_template,
+        strip_trackers=strip_trackers,
+        bangs_engine=bangs_engine,
+    )
+    return url
+
+
+def render_speed_dial_ntp(
+    bookmarks: Sequence[Mapping[str, Any]],
+    stats: Optional[Mapping[str, Any]] = None,
+    recent_tabs: Optional[Sequence[Mapping[str, Any]]] = None,
+    theme: str = "obsidian",
+) -> str:
+    """Render standalone Obsidian & Warm Brass Speed Dial HTML for ``xeno://newtab``."""
+    if _pf_build_speed_dial_ntp_html is not None:
+        return _pf_build_speed_dial_ntp_html(bookmarks, stats=stats, recent_tabs=recent_tabs, theme=theme)
+    return (
+        "<!doctype html><html><body style='background:#0b0c0f;color:#f2ede4;font-family:sans-serif;padding:40px'>"
+        "<h1>XENO — New Tab</h1><p>xeno://newtab</p></body></html>"
+    )
+
+
+def build_adblock_cosmetic_js(engine: Any, url: str) -> str:
+    """Build safe JS injecting cosmetic hiding CSS when Adblock v2 is active for ``url``."""
+    if engine is None or not url:
+        return ""
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").rstrip(".").lower()
+        if not host:
+            return ""
+        css = str(engine.build_cosmetic_css(host) or "")
+    except Exception:
+        return ""
+    if not css:
+        return ""
+    css_json = json.dumps(css).replace("<", "\\u003c")
+    return (
+        "(() => {"
+        " const id = 'xeno-adblock-cosmetic';"
+        " let el = document.getElementById(id);"
+        " if (!el) { el = document.createElement('style'); el.id = id;"
+        " (document.head || document.documentElement).appendChild(el); }"
+        f" el.textContent = {css_json};"
+        " return true;"
+        "})()"
+    )
+
+
+def toggle_adblock_site_pause(engine: Any, url: str) -> bool:
+    """Toggle per-site Adblock v2 allowlist pause for ``url``; returns new paused state."""
+    if engine is None or not url:
+        return False
+    try:
+        if engine.is_site_paused(url):
+            engine.resume_site(url)
+            return False
+        engine.pause_site(url)
+        return True
+    except ValueError:
+        return False
+
+
+def build_site_info_for_url(
+    url: str,
+    *,
+    engine: Any = None,
+    blocked_count: int = 0,
+    permissions: Optional[Mapping[str, Any]] = None,
+    zoom: float = 1.0,
+    force_dark: bool = False,
+    tracker_stripped: int = 0,
+) -> Dict[str, Any]:
+    """Build a Site Info summary dict wired to AdblockEngine pause state."""
+    paused = False
+    if engine is not None and url:
+        try:
+            paused = bool(engine.is_site_paused(url))
+        except Exception:
+            paused = False
+    if _pf_build_site_info_summary is not None:
+        return _pf_build_site_info_summary(
+            url,
+            blocked_count=blocked_count,
+            adblock_paused=paused,
+            permissions=permissions,
+            zoom=zoom,
+            force_dark=force_dark,
+            tracker_stripped=tracker_stripped,
+        )
+    return {
+        "url": str(url or ""),
+        "scheme": urllib.parse.urlparse(str(url or "")).scheme.lower(),
+        "host": (urllib.parse.urlparse(str(url or "")).hostname or "").lower(),
+        "origin": _normalize_origin_url(str(url or "")),
+        "is_secure": str(url or "").lower().startswith(("https://", "xeno://")),
+        "is_onion": False,
+        "connection_label": "Secure" if str(url or "").lower().startswith("https://") else "HTTP",
+        "blocked_count": max(0, int(blocked_count)),
+        "tracker_stripped": max(0, int(tracker_stripped)),
+        "adblock_paused": paused,
+        "permissions": dict(permissions) if permissions else {},
+        "zoom": round(float(zoom), 2),
+        "force_dark": bool(force_dark),
+        "gpc_enabled": True,
+    }
+
+
+def toggle_tab_group_collapsed(tabs: List[Dict[str, Any]], group_name: str) -> bool:
+    """Toggle ``group_collapsed`` for all tabs in ``group_name`` preserving color & pin order."""
+    target = str(group_name or "").strip().lower()
+    if not target:
+        return False
+    matched = [t for t in tabs if str(t.get("group") or "").strip().lower() == target]
+    if not matched:
+        return False
+    new_state = not all(bool(t.get("group_collapsed")) for t in matched)
+    for t in matched:
+        t["group_collapsed"] = new_state
+    return new_state
+
+
+def is_tab_group_collapsed(tabs: Sequence[Mapping[str, Any]], group_name: str) -> bool:
+    """Return True if tabs in ``group_name`` are currently collapsed."""
+    target = str(group_name or "").strip().lower()
+    if not target:
+        return False
+    matched = [t for t in tabs if str(t.get("group") or "").strip().lower() == target]
+    return bool(matched) and all(bool(t.get("group_collapsed")) for t in matched)
+
+
+def build_visible_tab_indices(tabs: Sequence[Mapping[str, Any]], active_idx: int) -> List[int]:
+    """Return tab indices visible when collapsed groups hide non-active, non-pinned tabs."""
+    out: List[int] = []
+    for idx, tab in enumerate(tabs):
+        grp = str(tab.get("group") or "").strip()
+        if grp and bool(tab.get("group_collapsed")) and idx != active_idx and not bool(tab.get("pinned")):
+            continue
+        out.append(idx)
+    return out
 
 
 def sanitize_workspace_id(ws_id: str) -> str:
@@ -877,6 +1095,11 @@ def match_shortcut(ctrl: bool, shift: bool, alt: bool, key_name: str) -> Optiona
             return "fullscreen"
         return None
 
+    if not ctrl and shift and not alt:
+        if k == "Escape":
+            return "task_manager"
+        return None
+
     if alt and not ctrl and not shift:
         if k == "Left":
             return "back"
@@ -905,6 +1128,18 @@ def match_shortcut(ctrl: bool, shift: bool, alt: bool, key_name: str) -> Optiona
             return "userscripts"
         if k == "Y":
             return "sync"
+        if k == "D":
+            return "force_dark"
+        if k == "R":
+            return "reading_list"
+        if k == "E":
+            return "domain_notes"
+        if k == "S":
+            return "screenshot"
+        if k == "O":
+            return "bookmark_manager"
+        if k == "V":
+            return "paste_and_go"
         if k in ("Oemplus", "Add"):
             return "zoom_in"
         return None
@@ -920,6 +1155,8 @@ def match_shortcut(ctrl: bool, shift: bool, alt: bool, key_name: str) -> Optiona
             return "zoom_reset"
         if k in ("OemPipe", "Oem5"):
             return "toggle_split"
+        if k in ("OemQuestion", "Oem2", "Divide"):
+            return "shortcuts_help"
         return {
             "F": "find_page",
             "P": "print",
@@ -973,6 +1210,8 @@ def load_host_prefs(base_profile_dir: str) -> Dict[str, Any]:
         "active_workspace": "perso",
         "zoom_by_site": {},
         "window_bounds": {},
+        "strip_tracking_params": True,
+        "force_dark_origins": [],
     }
     if not os.path.isfile(path):
         return dict(defaults)
@@ -988,6 +1227,12 @@ def load_host_prefs(base_profile_dir: str) -> Dict[str, Any]:
             out["sidebar_visible"] = data["sidebar_visible"]
         if isinstance(data.get("top_tabs_visible"), bool):
             out["top_tabs_visible"] = data["top_tabs_visible"]
+        if isinstance(data.get("strip_tracking_params"), bool):
+            out["strip_tracking_params"] = data["strip_tracking_params"]
+        if isinstance(data.get("force_dark_origins"), list):
+            out["force_dark_origins"] = [
+                str(o).strip() for o in data["force_dark_origins"] if isinstance(o, str) and str(o).strip()
+            ][:512]
         if isinstance(data.get("active_workspace"), str):
             out["active_workspace"] = sanitize_workspace_id(data["active_workspace"])
         if isinstance(data.get("zoom_by_site"), dict):
@@ -1201,6 +1446,19 @@ PALETTE_COMMANDS: List[Dict[str, str]] = [
     {"kind": "cmd", "id": "reopen_tab", "label": "↩ Reopen Closed Tab (Ctrl+Shift+T)", "keywords": "reopen undo close tab"},
     {"kind": "cmd", "id": "check_updates", "label": "⬆ Check for Updates", "keywords": "update upgrade release version"},
     {"kind": "cmd", "id": "toggle_fullscreen", "label": "⛶ Toggle Fullscreen (F11)", "keywords": "fullscreen f11 immersive"},
+    {"kind": "cmd", "id": "open_ntp", "label": "✦ Open Speed Dial New Tab (xeno://newtab)", "keywords": "newtab speed dial obsidian home"},
+    {"kind": "cmd", "id": "site_info", "label": "🛡 Site Info & Privacy Shield Popover", "keywords": "site info lock tls privacy shield pause"},
+    {"kind": "cmd", "id": "force_dark", "label": "🌙 Toggle Force-Dark Mode (Ctrl+Shift+D)", "keywords": "dark mode theme force invert"},
+    {"kind": "cmd", "id": "reading_list", "label": "📚 Reading List (Ctrl+Shift+R)", "keywords": "reading list later articles save"},
+    {"kind": "cmd", "id": "domain_notes", "label": "📝 Domain Scratchpad Notes (Ctrl+Shift+E)", "keywords": "notes scratchpad markdown domain"},
+    {"kind": "cmd", "id": "task_manager", "label": "📊 Tab Task Manager & Duplicates (Shift+Esc)", "keywords": "task manager memory ram duplicates sleep"},
+    {"kind": "cmd", "id": "screenshot", "label": "📸 Capture Page Screenshot (Ctrl+Shift+S)", "keywords": "screenshot capture png image"},
+    {"kind": "cmd", "id": "shortcuts_help", "label": "⌨ Keyboard Shortcuts Cheat-Sheet (Ctrl+/)", "keywords": "shortcuts help keys catalog"},
+    {"kind": "cmd", "id": "bookmark_manager", "label": "⭐ Bookmark Folders Manager (Ctrl+Shift+O)", "keywords": "bookmarks folders manager tree"},
+    {"kind": "cmd", "id": "paste_and_go", "label": "📋 Paste and Go (Ctrl+Shift+V)", "keywords": "paste go clipboard url"},
+    {"kind": "cmd", "id": "session_snapshots", "label": "💾 Named Session Snapshots", "keywords": "session snapshots save restore workspace"},
+    {"kind": "cmd", "id": "media_hub", "label": "🎵 Media Controls Hub (Audio Tabs)", "keywords": "media audio mute playing sound hub"},
+    {"kind": "cmd", "id": "qr_share", "label": "▣ Share Page via QR Code", "keywords": "qr code share mobile scan link"},
 ]
 
 
@@ -1461,11 +1719,52 @@ def _run_unified_win32_host_sta(
 
     from xeno_password_vault import (
         PasswordVault,
+        audit_vault_entries,
         build_autofill_login_js,
+        export_csv,
         generate_strong_password,
+        generate_totp,
+        import_csv,
+        totp_seconds_remaining,
     )
 
     pw_vault = PasswordVault(profile_dir)
+
+    adblock_engine: Any = None
+    if _AdblockEngineCls is not None:
+        try:
+            adblock_engine = _AdblockEngineCls(state_path=os.path.join(profile_dir, "adblock_v2.json"))
+        except Exception as exc:
+            print(f"[xeno-host] AdblockEngine v2 init error: {exc}", flush=True)
+
+    reading_list_store: Any = (
+        _ReadingListStoreCls(storage_path=os.path.join(profile_dir, "reading_list.json"))
+        if _ReadingListStoreCls is not None
+        else None
+    )
+    domain_notes_store: Any = (
+        _DomainNotesStoreCls(storage_path=os.path.join(profile_dir, "domain_notes.json"))
+        if _DomainNotesStoreCls is not None
+        else None
+    )
+    session_snapshots_store: Any = (
+        _SessionSnapshotStoreCls(storage_path=os.path.join(profile_dir, "session_snapshots.json"))
+        if _SessionSnapshotStoreCls is not None
+        else None
+    )
+    bookmark_tree_store: Any = None
+    if _BookmarkFolderTreeCls is not None:
+        try:
+            bm_tree_path = os.path.join(profile_dir, "bookmark_tree.json")
+            bm_existed = os.path.isfile(bm_tree_path)
+            bookmark_tree_store = _BookmarkFolderTreeCls(storage_path=bm_tree_path)
+            if not bm_existed:
+                for _wdef in WORKSPACE_DEFS:
+                    _wid_m = str(_wdef["id"])
+                    _flat_bms = load_workspace_bookmarks(profile_dir, _wid_m)
+                    bookmark_tree_store.migrate_flat_bookmarks(_flat_bms, default_folder_name=_wid_m.capitalize())
+        except Exception as exc:
+            print(f"[xeno-host] BookmarkFolderTree init error: {exc}", flush=True)
 
     from xeno_userscripts import UserScriptStore, wrap_userscript_js
 
@@ -2045,6 +2344,46 @@ def _run_unified_win32_host_sta(
     restore_bar.Controls.Add(restore_lbl)
     restore_bar.Controls.Add(restore_btns)
 
+    # Non-intrusive Onion-Location notice bar (1-click open)
+    onion_banner = Panel()
+    onion_banner.Dock = DockStyle.Top
+    onion_banner.Height = px(32)
+    onion_banner.BackColor = Color.FromArgb(26, 20, 38)
+    onion_banner.Visible = False
+    onion_target_url = [""]
+
+    onion_lbl = Label()
+    onion_lbl.Dock = DockStyle.Fill
+    onion_lbl.ForeColor = c_brass
+    onion_lbl.Font = f_small
+    onion_lbl.TextAlign = ContentAlignment.MiddleLeft
+    onion_lbl.Padding = Padding(px(12), 0, px(8), 0)
+    onion_lbl.Text = "Onion-Location available for this site."
+
+    onion_btns = FlowLayoutPanel()
+    onion_btns.Dock = DockStyle.Right
+    onion_btns.Width = px(180)
+    onion_btns.FlowDirection = FlowDirection.RightToLeft
+    onion_btns.WrapContents = False
+    onion_btns.Padding = Padding(px(4), px(2), px(8), px(2))
+
+    btn_onion_close = make_btn("×", 28, fg=c_muted, height=24, font=f_small)
+    btn_onion_open = make_btn("Open .onion", 110, fg=c_brass, height=24, font=f_small)
+    onion_btns.Controls.Add(btn_onion_close)
+    onion_btns.Controls.Add(btn_onion_open)
+    onion_banner.Controls.Add(onion_lbl)
+    onion_banner.Controls.Add(onion_btns)
+
+    btn_onion_close.Click += lambda _s, _e: setattr(onion_banner, "Visible", False)
+
+    def _on_onion_open(_s: Any = None, _e: Any = None) -> None:
+        target_o = onion_target_url[0]
+        onion_banner.Visible = False
+        if target_o:
+            add_tab(target_o, switch=True, ws_id=current_ws[0])
+
+    btn_onion_open.Click += _on_onion_open
+
     # Secondary Split-View Chrome + WebView2 container
     split_top = FlowLayoutPanel()
     split_top.Dock = DockStyle.Top
@@ -2078,6 +2417,7 @@ def _run_unified_win32_host_sta(
     # Add to form in proper Dock order
     form.Controls.Add(split_container)
     form.Controls.Add(sidebar_panel)
+    form.Controls.Add(onion_banner)
     form.Controls.Add(restore_bar)
     form.Controls.Add(top_panel)
 
@@ -2104,6 +2444,12 @@ def _run_unified_win32_host_sta(
     split_open = [False]
     shield_enabled = [True]
     shield_blocked = [0]
+    blocked_by_origin: Dict[str, int] = {}
+    tracker_stripped_total = [0]
+    tracker_stripped_by_origin: Dict[str, int] = {}
+    force_dark_origins: set[str] = set(host_prefs.get("force_dark_origins") or [])
+    strip_trackers_enabled = [bool(host_prefs.get("strip_tracking_params", True))]
+    vault_totp_secrets: Dict[str, str] = {}
     split_wv_holder: Dict[str, Any] = {"wv": None, "ws": None}
     pip_forms: List[Any] = []
     layout_timers: List[Any] = []
@@ -2228,8 +2574,24 @@ def _run_unified_win32_host_sta(
             except Exception:
                 pass
 
+    def _build_current_ntp_html() -> str:
+        ws_id = current_ws[0]
+        bms = load_workspace_bookmarks(profile_dir, ws_id)
+        recent = [
+            {"title": str(t.get("title") or t.get("url") or "Tab"), "url": str(t.get("url") or "")}
+            for t in reversed(_cur_tabs()[:10])
+            if str(t.get("url") or "").startswith(("http://", "https://"))
+        ][:6]
+        stats_map: Dict[str, Any] = {
+            "Tabs": len(_cur_tabs()),
+            "Ads Blocked": shield_blocked[0],
+            "Trackers Stripped": tracker_stripped_total[0],
+            "Workspace": ws_id.upper(),
+        }
+        return render_speed_dial_ntp(bms, stats=stats_map, recent_tabs=recent, theme="obsidian")
+
     def _update_lock(u: str) -> None:
-        if (u or "").startswith("https://"):
+        if (u or "").startswith("https://") or (u or "").lower().startswith("xeno://"):
             lock_pic.Image = _vec_bmp("lock", COLOR_EMERALD, 15)
         elif (u or "").startswith("http://127.0.0.1"):
             lock_pic.Image = _vec_bmp("bolt", COLOR_BRASS, 15)
@@ -2437,9 +2799,33 @@ def _run_unified_win32_host_sta(
                     return
                 try:
                     uri = str(args.Request.Uri or "")
-                    if should_block_webview_request(uri):
+                    doc_url = ""
+                    try:
+                        doc_url = str(core.Source or "")
+                    except Exception:
+                        doc_url = ""
+                    blocked = False
+                    reason = "builtin"
+                    matched_rule = ""
+                    if adblock_engine is not None:
+                        if doc_url and adblock_engine.is_site_paused(doc_url):
+                            return
+                        blocked, reason, matched_rule = adblock_engine.evaluate_url(uri, doc_url)
+                        if not blocked and should_block_webview_request(uri):
+                            blocked, reason, matched_rule = True, "builtin", "builtin_filter"
+                    else:
+                        blocked = should_block_webview_request(uri)
+                    if blocked:
                         args.Response = env.CreateWebResourceResponse(None, 403, "Blocked by XENO Shield", "")
                         shield_blocked[0] += 1
+                        doc_orig = _site_origin(doc_url)
+                        if doc_orig:
+                            blocked_by_origin[doc_orig] = blocked_by_origin.get(doc_orig, 0) + 1
+                        if adblock_engine is not None:
+                            try:
+                                adblock_engine.record_blocked(uri, document_url=doc_url, reason=reason, rule=matched_rule)
+                            except Exception:
+                                pass
                         if shield_blocked[0] <= 20 or shield_blocked[0] % 5 == 0:
                             _ui_dispatch(form, _update_shield_btn)
                 except Exception as exc:
@@ -3030,6 +3416,15 @@ def _run_unified_win32_host_sta(
                 clear_tab_group(tl[i])
                 _update_single_tab_widget(tl[i])
 
+        def _toggle_group_collapse_tid() -> None:
+            tl = _cur_tabs()
+            i = _index_of_tab_id(tid)
+            if 0 <= i < len(tl):
+                grp = str(tl[i].get("group") or "")
+                if grp:
+                    toggle_tab_group_collapsed(tl, grp)
+                    refresh_sidebar_tabs()
+
         i_now = _index_of_tab_id(tid, ws_id)
         t_now = workspace_tabs.get(ws_id, [])[i_now] if 0 <= i_now < len(workspace_tabs.get(ws_id, [])) else {}
         entries_m: List[Any] = [
@@ -3045,6 +3440,9 @@ def _run_unified_win32_host_sta(
             ("Grouper (Emerald)…", lambda: _group_tid("emerald")),
         ]
         if t_now.get("group"):
+            _g_name = str(t_now.get("group") or "")
+            _is_col = is_tab_group_collapsed(workspace_tabs.get(ws_id, []), _g_name)
+            entries_m.append(("Développer le groupe" if _is_col else "Réduire le groupe", _toggle_group_collapse_tid))
             entries_m.append(("Retirer du groupe", _ungroup_tid))
         entries_m.extend([
             ("Mettre en veille (XVM mmap)", _sleep_tid),
@@ -3442,15 +3840,21 @@ def _run_unified_win32_host_sta(
                 top_tab_widgets.update(ordered_top)
                 drop_indicator.BringToFront()
 
+        visible_indices = set(build_visible_tab_indices(tlist, aidx))
         for idx, t in enumerate(tlist):
             tid = int(t["id"])
             is_cur = (idx == aidx)
+            is_vis = (idx in visible_indices)
             ws_cur = side_tab_widgets.get(tid)
             wt_cur = top_tab_widgets.get(tid)
             if ws_cur is not None:
-                _update_tab_widget_visual(ws_cur, t, is_cur, ws_id, accent, len(tlist))
+                ws_cur["panel"].Visible = is_vis
+                if is_vis:
+                    _update_tab_widget_visual(ws_cur, t, is_cur, ws_id, accent, len(tlist))
             if wt_cur is not None:
-                _update_tab_widget_visual(wt_cur, t, is_cur, ws_id, accent, len(tlist))
+                wt_cur["panel"].Visible = is_vis
+                if is_vis:
+                    _update_tab_widget_visual(wt_cur, t, is_cur, ws_id, accent, len(tlist))
             if not t.get("sleeping") and not t.get("private"):
                 fav_key = f"{t['url']}|{t.get('favicon_uri', '')}"
                 if (wt_cur is not None and wt_cur.get("fav_url") != fav_key) or (ws_cur is not None and ws_cur.get("fav_url") != fav_key):
@@ -3828,13 +4232,52 @@ def _run_unified_win32_host_sta(
 
                 _ui_dispatch(eff_form, _apply_pip_fs)
 
-        sec_tuple = (_on_start, _on_accel, _on_failed, _on_perm, _on_download, _on_fs_element)
+        def _on_resp_received(_s: Any, args: Any) -> None:
+            if _netprof is None or not hasattr(_netprof, "parse_onion_location_header"):
+                return
+            try:
+                req_obj = getattr(args, "Request", None)
+                resp_obj = getattr(args, "Response", None)
+                if req_obj is None or resp_obj is None:
+                    return
+                src_uri = str(getattr(req_obj, "Uri", "") or "")
+                if not src_uri.lower().startswith("https://"):
+                    return
+                hdrs = getattr(resp_obj, "Headers", None)
+                if hdrs is None:
+                    return
+                onion_hdr = ""
+                try:
+                    if hdrs.Contains("Onion-Location"):
+                        onion_hdr = str(hdrs.GetHeader("Onion-Location") or "")
+                except Exception:
+                    onion_hdr = ""
+                if not onion_hdr:
+                    return
+                parsed_onion = _netprof.parse_onion_location_header(onion_hdr, src_uri)
+                if not parsed_onion:
+                    return
+
+                def _show_onion_banner(target_o: str = str(parsed_onion)) -> None:
+                    onion_target_url[0] = target_o
+                    onion_lbl.Text = f"🧅 .onion available: {target_o[:84]}"
+                    onion_banner.Visible = True
+
+                _ui_dispatch(eff_form, _show_onion_banner)
+            except Exception:
+                pass
+
+        sec_tuple = (_on_start, _on_accel, _on_failed, _on_perm, _on_download, _on_fs_element, _on_resp_received)
         if state_holder is not None:
             state_holder["_sec_handlers"] = sec_tuple
         else:
             shield_handlers.append(sec_tuple)
 
         core.NavigationStarting += _on_start
+        try:
+            core.WebResourceResponseReceived += _on_resp_received
+        except Exception:
+            pass
         try:
             core.ProcessFailed += _on_failed
         except Exception:
@@ -4086,6 +4529,22 @@ def _run_unified_win32_host_sta(
                                             core.ExecuteScriptAsync(wrap_userscript_js(_us["name"], _us["code"]))
                                         except Exception:
                                             pass
+                                # Adblock v2 cosmetic CSS hiding & per-origin Force Dark mode
+                                if ok and u_now.startswith(("http://", "https://")):
+                                    if shield_enabled[0] and adblock_engine is not None:
+                                        _cos_js = build_adblock_cosmetic_js(adblock_engine, u_now)
+                                        if _cos_js:
+                                            try:
+                                                core.ExecuteScriptAsync(_cos_js)
+                                            except Exception:
+                                                pass
+                                    if _pf_build_force_dark_toggle_js is not None:
+                                        _orig_fd = _site_origin(u_now)
+                                        if _orig_fd and _orig_fd in force_dark_origins:
+                                            try:
+                                                core.ExecuteScriptAsync(_pf_build_force_dark_toggle_js(True))
+                                            except Exception:
+                                                pass
                                 # Silent background XPv4 semantic auto-indexing for Ctrl+K (never for private/non-persist tabs!).
                                 now_t = time.time()
                                 if ok and should_index_tab(
@@ -4127,7 +4586,7 @@ def _run_unified_win32_host_sta(
                         def _on_nav(_s: Any, _e: Any) -> None:
                             u = str(core.Source or "")
                             if u.startswith(("data:text/html", "about:blank")):
-                                return  # keep the failed URL (session/restore) while the error page is shown
+                                return  # keep the failed URL / xeno://newtab while NavigateToString HTML is shown
                             tab["url"] = u
                             tab["last_active_ts"] = time.time()
                             if current_ws[0] == ws_id and _cur_tabs() and _cur_idx() < len(_cur_tabs()) and _cur_tabs()[_cur_idx()] is tab:
@@ -4256,7 +4715,12 @@ def _run_unified_win32_host_sta(
                             on_nav_start=_on_tab_nav_start,
                             on_reload_fallback=_tab_crash_fallback,
                         ):
-                            core.Navigate(initial_url)
+                            if str(initial_url or "").lower().startswith("xeno://newtab"):
+                                tab["url"] = "xeno://newtab"
+                                tab["title"] = "XENO — New Tab"
+                                core.NavigateToString(_build_current_ntp_html())
+                            else:
+                                core.Navigate(initial_url)
                     except Exception as exc:
                         print(f"[xeno-host] _ui_ready error ({initial_url}): {exc}", flush=True)
 
@@ -4553,7 +5017,35 @@ def _run_unified_win32_host_sta(
         tlist = _cur_tabs()
         if not tlist:
             return
-        u = _normalize_nav_url(raw, str(daily.get_setting("search_engine") or "") if daily is not None else "")
+        se_tpl = str(daily.get_setting("search_engine") or "") if daily is not None else ""
+        u, stripped_params = normalize_nav_url_with_meta(
+            raw,
+            se_tpl,
+            strip_trackers=strip_trackers_enabled[0],
+        )
+        if stripped_params:
+            tracker_stripped_total[0] += len(stripped_params)
+            orig_s = _site_origin(u)
+            if orig_s:
+                tracker_stripped_by_origin[orig_s] = tracker_stripped_by_origin.get(orig_s, 0) + len(stripped_params)
+        if u.lower().startswith("xeno://newtab"):
+            cur = tlist[_cur_idx()]
+            cur["last_active_ts"] = time.time()
+            cur["url"] = "xeno://newtab"
+            cur["title"] = "XENO — New Tab"
+            cur["_err_page_for"] = ""
+            url_box.Text = "xeno://newtab"
+            _update_lock("xeno://newtab")
+            _update_star_btn("xeno://newtab")
+            if cur.get("sleeping"):
+                wake_tab(cur, current_ws[0])
+                return
+            try:
+                if cur["wv"] is not None and cur["wv"].CoreWebView2 is not None:
+                    cur["wv"].CoreWebView2.NavigateToString(_build_current_ntp_html())
+            except Exception:
+                pass
+            return
         allowed_onion, onion_reason = _check_onion_nav(u, current_ws[0])
         if not allowed_onion:
             MessageBox.Show(
@@ -5096,6 +5588,32 @@ def _run_unified_win32_host_sta(
                     _check_updates_interactive()
                 elif cid == "toggle_fullscreen":
                     toggle_fullscreen()
+                elif cid == "open_ntp":
+                    add_tab("xeno://newtab", switch=True)
+                elif cid == "site_info":
+                    open_site_info_dialog()
+                elif cid == "force_dark":
+                    toggle_force_dark_active()
+                elif cid == "reading_list":
+                    open_reading_list_dialog()
+                elif cid == "domain_notes":
+                    open_domain_notes_dialog()
+                elif cid == "task_manager":
+                    open_task_manager_dialog()
+                elif cid == "screenshot":
+                    capture_screenshot_active()
+                elif cid == "shortcuts_help":
+                    open_shortcuts_help_dialog()
+                elif cid == "bookmark_manager":
+                    open_bookmark_manager_dialog()
+                elif cid == "paste_and_go":
+                    _paste_and_go()
+                elif cid == "session_snapshots":
+                    open_session_snapshots_dialog()
+                elif cid == "media_hub":
+                    open_media_hub_dialog()
+                elif cid == "qr_share":
+                    open_qr_share_dialog()
                 elif cid and cid.startswith("ws_"):
                     switch_workspace(cid[3:])
 
@@ -5168,6 +5686,795 @@ def _run_unified_win32_host_sta(
                             wv2.CoreWebView2.Settings.IsGeneralAutofillEnabled = gen
                 except Exception:
                     pass
+
+    def toggle_force_dark_active(_s: Any = None, _e: Any = None) -> None:
+        tlist = _cur_tabs()
+        if not tlist or not (0 <= _cur_idx() < len(tlist)):
+            return
+        cur = tlist[_cur_idx()]
+        orig = _site_origin(str(cur.get("url") or ""))
+        if not orig:
+            return
+        if orig in force_dark_origins:
+            force_dark_origins.discard(orig)
+            enabled = False
+        else:
+            force_dark_origins.add(orig)
+            enabled = True
+        if not cur.get("private") and _ws_persist_allowed(current_ws[0]):
+            host_prefs["force_dark_origins"] = sorted(force_dark_origins)
+            save_host_prefs(profile_dir, host_prefs)
+        if _pf_build_force_dark_toggle_js is not None:
+            core = _active_core()
+            if core is not None:
+                try:
+                    core.ExecuteScriptAsync(_pf_build_force_dark_toggle_js(enabled))
+                except Exception:
+                    pass
+
+    def open_qr_share_dialog(_s: Any = None, _e: Any = None) -> None:
+        tlist = _cur_tabs()
+        cur_u = str(tlist[_cur_idx()].get("url") or "") if tlist and 0 <= _cur_idx() < len(tlist) else ""
+        if not cur_u or not cur_u.startswith(("http://", "https://")):
+            MessageBox.Show("Open an http:// or https:// page to share a QR code.", "XENO QR Share", MessageBoxButtons.OK, MessageBoxIcon.Information)
+            return
+        if _pf_encode_qr_matrix is None:
+            MessageBox.Show("QR encoder module is unavailable.", "XENO QR Share", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+            return
+        try:
+            matrix = _pf_encode_qr_matrix(cur_u)
+        except Exception as exc:
+            MessageBox.Show(f"Could not encode URL as QR code:\n{exc}", "XENO QR Share", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+            return
+        quiet = 2
+        mod_n = len(matrix)
+        total_m = mod_n + 2 * quiet
+        cell_px = max(4, min(10, 260 // max(1, total_m)))
+        img_px = total_m * cell_px
+        qr_bmp: Any = None
+        try:
+            qr_bmp = Bitmap(img_px, img_px)
+            from System.Drawing import Brushes, Graphics
+            g = Graphics.FromImage(qr_bmp)
+            try:
+                g.FillRectangle(Brushes.White, 0, 0, img_px, img_px)
+                for r_i, row_m in enumerate(matrix):
+                    for c_i, cell_v in enumerate(row_m):
+                        if cell_v:
+                            g.FillRectangle(Brushes.Black, (c_i + quiet) * cell_px, (r_i + quiet) * cell_px, cell_px, cell_px)
+            finally:
+                g.Dispose()
+        except Exception as exc:
+            MessageBox.Show(f"Failed to render QR bitmap: {exc}", "XENO QR Share", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+            return
+
+        d = _dialog_form("XENO QR Code Share", 380, 420)
+        pic_qr = PictureBox()
+        pic_qr.Image = qr_bmp
+        pic_qr.SizeMode = PictureBoxSizeMode.CenterImage
+        pic_qr.Dock = DockStyle.Fill
+        pic_qr.BackColor = c_bg
+        lbl_u = Label()
+        lbl_u.Dock = DockStyle.Top
+        lbl_u.Height = px(44)
+        lbl_u.Padding = Padding(px(10), px(8), px(10), px(4))
+        lbl_u.ForeColor = c_brass
+        lbl_u.Font = f_small
+        lbl_u.Text = cur_u[:120]
+        bot = Panel()
+        bot.Dock = DockStyle.Bottom
+        bot.Height = px(44)
+        b_cp = make_btn("Copy URL", 110, fg=c_cyan, height=28)
+        b_cp.SetBounds(px(12), px(8), px(110), px(28))
+        b_cp.Click += lambda _s2, _e2: _copy_text(cur_u)
+        b_cl = make_btn("Close", 90, fg=c_muted, height=28)
+        b_cl.SetBounds(px(266), px(8), px(90), px(28))
+        b_cl.Click += lambda _s2, _e2: d.Close()
+        bot.Controls.Add(b_cp)
+        bot.Controls.Add(b_cl)
+        d.CancelButton = b_cl
+        d.Controls.Add(pic_qr)
+        d.Controls.Add(bot)
+        d.Controls.Add(lbl_u)
+        d.FormClosed += lambda _s2, _e2: _retired_bmps.append(qr_bmp)
+        d.ShowDialog(form)
+
+    def open_site_info_dialog(_s: Any = None, _e: Any = None) -> None:
+        tlist = _cur_tabs()
+        cur = tlist[_cur_idx()] if tlist and 0 <= _cur_idx() < len(tlist) else {}
+        cur_u = str(cur.get("url") or "")
+        orig = _site_origin(cur_u)
+        perms_for_site: Dict[str, Any] = {}
+        if daily is not None and orig:
+            try:
+                for p in daily.list_permissions():
+                    if str(p.get("origin") or "") == orig:
+                        perms_for_site[str(p.get("kind") or "")] = str(p.get("decision") or "")
+            except Exception:
+                pass
+        info = build_site_info_for_url(
+            cur_u,
+            engine=adblock_engine,
+            blocked_count=blocked_by_origin.get(orig, 0),
+            permissions=perms_for_site,
+            zoom=_zoom_for(cur_u),
+            force_dark=(orig in force_dark_origins),
+            tracker_stripped=tracker_stripped_by_origin.get(orig, 0),
+        )
+        d = _dialog_form("XENO Site Info & Shield", 460, 320)
+        p_main = Panel()
+        p_main.Dock = DockStyle.Fill
+        p_main.Padding = Padding(px(14), px(12), px(14), px(12))
+        d.Controls.Add(p_main)
+
+        lbl_conn = Label()
+        lbl_conn.SetBounds(px(14), px(12), px(420), px(24))
+        lbl_conn.Font = f_ui
+        lbl_conn.ForeColor = c_emerald if info["is_secure"] else c_amber
+        lbl_conn.Text = f"●  {info['connection_label']}"
+
+        lbl_host = Label()
+        lbl_host.SetBounds(px(14), px(38), px(420), px(22))
+        lbl_host.Font = f_mono
+        lbl_host.ForeColor = c_text
+        lbl_host.Text = info["origin"] or info["host"] or cur_u[:60]
+
+        lbl_stats = Label()
+        lbl_stats.SetBounds(px(14), px(68), px(420), px(64))
+        lbl_stats.Font = f_small
+        lbl_stats.ForeColor = c_muted
+        lbl_stats.Text = (
+            f"Ads/trackers blocked (site): {info['blocked_count']}  (total: {shield_blocked[0]})\n"
+            f"Tracking params stripped (site): {info['tracker_stripped']}  (total: {tracker_stripped_total[0]})\n"
+            f"Global Privacy Control: {'Sec-GPC: 1' if info['gpc_enabled'] else 'Off'}   ·   "
+            f"Zoom: {int(round(info['zoom'] * 100))}%"
+        )
+
+        b_pause = make_btn(
+            "Resume Shield" if info["adblock_paused"] else "Pause Shield",
+            140,
+            fg=c_emerald if info["adblock_paused"] else c_amber,
+            height=30,
+        )
+        b_pause.SetBounds(px(14), px(142), px(140), px(30))
+
+        def _do_pause(_s2: Any = None, _e2: Any = None) -> None:
+            now_paused = toggle_adblock_site_pause(adblock_engine, cur_u)
+            b_pause.Text = "Resume Shield" if now_paused else "Pause Shield"
+            b_pause.ForeColor = c_emerald if now_paused else c_amber
+
+        b_pause.Click += _do_pause
+
+        b_dark = make_btn(
+            "Force Dark: ON" if info["force_dark"] else "Force Dark: OFF",
+            140,
+            fg=c_brass if info["force_dark"] else c_muted,
+            height=30,
+        )
+        b_dark.SetBounds(px(164), px(142), px(140), px(30))
+
+        def _do_dark(_s2: Any = None, _e2: Any = None) -> None:
+            toggle_force_dark_active()
+            on_now = orig in force_dark_origins
+            b_dark.Text = "Force Dark: ON" if on_now else "Force Dark: OFF"
+            b_dark.ForeColor = c_brass if on_now else c_muted
+
+        b_dark.Click += _do_dark
+
+        b_zreset = make_btn("Reset Zoom", 118, fg=c_cyan, height=30)
+        b_zreset.SetBounds(px(314), px(142), px(118), px(30))
+        b_zreset.Click += lambda _s2, _e2: _zoom_active(0.0)
+
+        b_qr = make_btn("QR Code Share", 140, fg=c_brass, height=30)
+        b_qr.SetBounds(px(14), px(184), px(140), px(30))
+
+        def _open_qr_from_info(_s2: Any = None, _e2: Any = None) -> None:
+            d.Close()
+            open_qr_share_dialog()
+
+        b_qr.Click += _open_qr_from_info
+
+        b_perms_open = make_btn("Open Permissions Manager", 200, fg=c_cyan, height=30)
+        b_perms_open.SetBounds(px(164), px(184), px(200), px(30))
+
+        def _open_perms_from_info(_s2: Any = None, _e2: Any = None) -> None:
+            d.Close()
+            open_permissions_dialog()
+
+        b_perms_open.Click += _open_perms_from_info
+
+        b_cl = make_btn("Close", 96, fg=c_muted, height=30)
+        b_cl.SetBounds(px(336), px(236), px(96), px(30))
+        b_cl.Click += lambda _s2, _e2: d.Close()
+        d.CancelButton = b_cl
+        for _ctrl_s in (lbl_conn, lbl_host, lbl_stats, b_pause, b_dark, b_zreset, b_qr, b_perms_open, b_cl):
+            p_main.Controls.Add(_ctrl_s)
+        d.ShowDialog(form)
+
+    def open_reading_list_dialog(_s: Any = None, _e: Any = None) -> None:
+        if reading_list_store is None:
+            MessageBox.Show("Reading List store unavailable.", "XENO Reading List", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+            return
+        d = _dialog_form("XENO Reading List (Ctrl+Shift+R)", 760, 480)
+        lb = ListBox()
+        lb.Dock = DockStyle.Fill
+        lb.BackColor = c_bg
+        lb.ForeColor = c_text
+        lb.Font = f_mono
+        lb.BorderStyle = BorderStyle.FixedSingle
+        bot = Panel()
+        bot.Dock = DockStyle.Bottom
+        bot.Height = px(44)
+        items_state: List[Dict[str, Any]] = []
+
+        def _refresh() -> None:
+            items_state[:] = reading_list_store.list_articles()
+            lb.BeginUpdate()
+            try:
+                lb.Items.Clear()
+                for it in items_state:
+                    mark = "✓" if it.get("read") else "●"
+                    lb.Items.Add(f"{mark}  {str(it.get('title') or '')[:44]:<44}  |  {str(it.get('url') or '')}")
+            finally:
+                lb.EndUpdate()
+
+        def _add_cur(_s2: Any = None, _e2: Any = None) -> None:
+            tl = _cur_tabs()
+            if not tl or not (0 <= _cur_idx() < len(tl)):
+                return
+            cur_t = tl[_cur_idx()]
+            try:
+                reading_list_store.add(str(cur_t.get("url") or ""), title=str(cur_t.get("title") or ""))
+                _refresh()
+            except Exception as exc:
+                MessageBox.Show(str(exc), "XENO Reading List", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+
+        def _sel_item() -> Optional[Dict[str, Any]]:
+            idx = lb.SelectedIndex
+            return items_state[idx] if 0 <= idx < len(items_state) else None
+
+        def _open_sel(_s2: Any = None, _e2: Any = None) -> None:
+            it = _sel_item()
+            if it:
+                add_tab(str(it["url"]), switch=True)
+                d.Close()
+
+        def _toggle_read(_s2: Any = None, _e2: Any = None) -> None:
+            it = _sel_item()
+            if it:
+                reading_list_store.mark_read(it["id"], not bool(it.get("read")))
+                _refresh()
+
+        def _del_sel(_s2: Any = None, _e2: Any = None) -> None:
+            it = _sel_item()
+            if it:
+                reading_list_store.delete(it["id"])
+                _refresh()
+
+        b_add = make_btn("Add current page", 140, fg=c_emerald, height=30)
+        b_add.SetBounds(px(8), px(7), px(140), px(30))
+        b_add.Click += _add_cur
+        b_open = make_btn("Open", 88, fg=c_cyan, height=30)
+        b_open.SetBounds(px(156), px(7), px(88), px(30))
+        b_open.Click += _open_sel
+        b_mark = make_btn("Toggle Read", 110, fg=c_brass, height=30)
+        b_mark.SetBounds(px(252), px(7), px(110), px(30))
+        b_mark.Click += _toggle_read
+        b_rem = make_btn("Remove", 90, fg=c_amber, height=30)
+        b_rem.SetBounds(px(370), px(7), px(90), px(30))
+        b_rem.Click += _del_sel
+        b_cl = make_btn("Close", 90, fg=c_muted, height=30)
+        b_cl.SetBounds(px(646), px(7), px(90), px(30))
+        b_cl.Click += lambda _s2, _e2: d.Close()
+        for _b in (b_add, b_open, b_mark, b_rem, b_cl):
+            bot.Controls.Add(_b)
+        d.CancelButton = b_cl
+        lb.DoubleClick += _open_sel
+        d.Controls.Add(lb)
+        d.Controls.Add(bot)
+        d.Shown += lambda _s2, _e2: _refresh()
+        d.ShowDialog(form)
+
+    def open_domain_notes_dialog(_s: Any = None, _e: Any = None) -> None:
+        if domain_notes_store is None:
+            MessageBox.Show("Domain Notes store unavailable.", "XENO Notes", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+            return
+        tl = _cur_tabs()
+        cur_u = str(tl[_cur_idx()].get("url") or "") if tl and 0 <= _cur_idx() < len(tl) else ""
+        host_key = (urllib.parse.urlparse(cur_u).hostname or "").lower().rstrip(".") or "global"
+        d = _dialog_form(f"XENO Scratchpad — {host_key} (Ctrl+Shift+E)", 640, 440)
+        lbl_h = Label()
+        lbl_h.Dock = DockStyle.Top
+        lbl_h.Height = px(28)
+        lbl_h.ForeColor = c_brass
+        lbl_h.Padding = Padding(px(10), px(6), px(10), px(2))
+        lbl_h.Text = f"Markdown notes for: {host_key}"
+        tb_note = TextBox()
+        tb_note.Dock = DockStyle.Fill
+        tb_note.Multiline = True
+        tb_note.ScrollBars = ScrollBars.Vertical
+        tb_note.BackColor = c_bg
+        tb_note.ForeColor = c_text
+        tb_note.Font = f_mono
+        tb_note.BorderStyle = BorderStyle.FixedSingle
+        tb_note.Text = domain_notes_store.get_global_note() if host_key == "global" else domain_notes_store.get_note(host_key)
+        bot = Panel()
+        bot.Dock = DockStyle.Bottom
+        bot.Height = px(44)
+
+        def _save_note(_s2: Any = None, _e2: Any = None) -> None:
+            if host_key == "global":
+                domain_notes_store.set_global_note(tb_note.Text)
+            else:
+                domain_notes_store.set_note(host_key, tb_note.Text)
+            d.Close()
+
+        def _clear_note(_s2: Any = None, _e2: Any = None) -> None:
+            tb_note.Text = ""
+            if host_key == "global":
+                domain_notes_store.set_global_note("")
+            else:
+                domain_notes_store.delete_note(host_key)
+
+        b_sv = make_btn("Save", 100, fg=c_emerald, height=30)
+        b_sv.SetBounds(px(8), px(7), px(100), px(30))
+        b_sv.Click += _save_note
+        b_cr = make_btn("Clear", 90, fg=c_amber, height=30)
+        b_cr.SetBounds(px(116), px(7), px(90), px(30))
+        b_cr.Click += _clear_note
+        b_cl = make_btn("Close", 90, fg=c_muted, height=30)
+        b_cl.SetBounds(px(526), px(7), px(90), px(30))
+        b_cl.Click += lambda _s2, _e2: d.Close()
+        bot.Controls.Add(b_sv)
+        bot.Controls.Add(b_cr)
+        bot.Controls.Add(b_cl)
+        d.CancelButton = b_cl
+        d.Controls.Add(tb_note)
+        d.Controls.Add(bot)
+        d.Controls.Add(lbl_h)
+        d.ShowDialog(form)
+
+    def open_task_manager_dialog(_s: Any = None, _e: Any = None) -> None:
+        d = _dialog_form("XENO Tab Task Manager & Duplicates (Shift+Esc)", 820, 500)
+        lbl_mem = Label()
+        lbl_mem.Dock = DockStyle.Top
+        lbl_mem.Height = px(30)
+        lbl_mem.ForeColor = c_brass
+        lbl_mem.Padding = Padding(px(10), px(6), px(10), px(4))
+        lb = ListBox()
+        lb.Dock = DockStyle.Fill
+        lb.BackColor = c_bg
+        lb.ForeColor = c_text
+        lb.Font = f_mono
+        lb.BorderStyle = BorderStyle.FixedSingle
+        bot = Panel()
+        bot.Dock = DockStyle.Bottom
+        bot.Height = px(44)
+        rows_ref: List[Tuple[str, int]] = []
+
+        def _refresh() -> None:
+            all_tab_dicts: List[Dict[str, Any]] = []
+            rows_ref.clear()
+            lb.BeginUpdate()
+            try:
+                lb.Items.Clear()
+                for wid, tl in workspace_tabs.items():
+                    for idx, t in enumerate(tl):
+                        td: Dict[str, Any] = {
+                            "url": str(t.get("url") or ""),
+                            "title": str(t.get("title") or ""),
+                            "suspended": bool(t.get("sleeping")),
+                            "audible": bool(t.get("playing_audio")),
+                        }
+                        all_tab_dicts.append(td)
+                        est_single = _pf_estimate_tab_memory_mb([td]) if _pf_estimate_tab_memory_mb is not None else 0.0
+                        state_s = "SLEEP" if t.get("sleeping") else ("AUDIO" if t.get("playing_audio") else "LIVE ")
+                        lb.Items.Add(f"[{wid.upper():<7}] {state_s}  {est_single:5.0f} MB  |  {td['title'][:36]:<36}  |  {td['url'][:48]}")
+                        rows_ref.append((wid, idx))
+            finally:
+                lb.EndUpdate()
+            total_mb = _pf_estimate_tab_memory_mb(all_tab_dicts) if _pf_estimate_tab_memory_mb is not None else 0.0
+            dups = _pf_find_duplicate_tabs(all_tab_dicts) if _pf_find_duplicate_tabs is not None else []
+            dup_count = sum(max(0, len(g) - 1) for g in dups)
+            lbl_mem.Text = f"Tabs: {len(all_tab_dicts)}   ·   Est. RAM: {total_mb:.1f} MB   ·   Duplicate tabs: {dup_count}"
+
+        def _dedupe(_s2: Any = None, _e2: Any = None) -> None:
+            tl = _cur_tabs()
+            seen_u: set[str] = set()
+            to_close: List[int] = []
+            for idx, t in enumerate(tl):
+                if t.get("pinned"):
+                    continue
+                u = str(t.get("url") or "").split("#", 1)[0].strip().lower()
+                if u and u in seen_u:
+                    to_close.append(idx)
+                elif u:
+                    seen_u.add(u)
+            if to_close:
+                close_tabs_batch(sorted(to_close, reverse=True))
+            _refresh()
+
+        def _sleep_idle(_s2: Any = None, _e2: Any = None) -> None:
+            tl = _cur_tabs()
+            aidx = _cur_idx()
+            local_pref = local_server_url.rstrip("/")
+            for idx in range(len(tl)):
+                t = tl[idx]
+                if idx == aidx or t.get("pinned") or t.get("sleeping"):
+                    continue
+                if str(t.get("url") or "").startswith(local_pref):
+                    continue
+                sleep_tab(idx, current_ws[0])
+            _refresh()
+
+        def _jump(_s2: Any = None, _e2: Any = None) -> None:
+            sel = lb.SelectedIndex
+            if 0 <= sel < len(rows_ref):
+                wid, idx = rows_ref[sel]
+                if wid != current_ws[0]:
+                    switch_workspace(wid)
+                switch_tab(idx)
+                d.Close()
+
+        b_dd = make_btn("Close Duplicates", 140, fg=c_amber, height=30)
+        b_dd.SetBounds(px(8), px(7), px(140), px(30))
+        b_dd.Click += _dedupe
+        b_sl = make_btn("Sleep Idle Tabs", 140, fg=c_cyan, height=30)
+        b_sl.SetBounds(px(156), px(7), px(140), px(30))
+        b_sl.Click += _sleep_idle
+        b_jp = make_btn("Switch To", 100, fg=c_emerald, height=30)
+        b_jp.SetBounds(px(304), px(7), px(100), px(30))
+        b_jp.Click += _jump
+        b_cl = make_btn("Close", 90, fg=c_muted, height=30)
+        b_cl.SetBounds(px(706), px(7), px(90), px(30))
+        b_cl.Click += lambda _s2, _e2: d.Close()
+        for _b in (b_dd, b_sl, b_jp, b_cl):
+            bot.Controls.Add(_b)
+        d.CancelButton = b_cl
+        lb.DoubleClick += _jump
+        d.Controls.Add(lb)
+        d.Controls.Add(bot)
+        d.Controls.Add(lbl_mem)
+        d.Shown += lambda _s2, _e2: _refresh()
+        d.ShowDialog(form)
+
+    def capture_screenshot_active(_s: Any = None, _e: Any = None) -> None:
+        core = _active_core()
+        if core is None:
+            MessageBox.Show("No active WebView2 tab to capture.", "XENO Screenshot", MessageBoxButtons.OK, MessageBoxIcon.Information)
+            return
+        shots_dir = os.path.join(profile_dir, "downloads", "Screenshots")
+        os.makedirs(shots_dir, exist_ok=True)
+        out_path = os.path.join(shots_dir, f"xeno-shot-{int(time.time())}.png")
+        try:
+            from System.IO import FileMode, FileStream
+            from Microsoft.Web.WebView2.Core import CoreWebView2CapturePreviewImageFormat
+            fs = FileStream(out_path, FileMode.Create)
+            tk = core.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png, fs)
+
+            def _after_shot(t_s: Any) -> None:
+                try:
+                    fs.Dispose()
+                except Exception:
+                    pass
+                failed = False
+                try:
+                    failed = bool(t_s.IsFaulted)
+                except Exception:
+                    pass
+                msg = f"Screenshot saved to:\n{out_path}" if not failed else "Screenshot capture failed."
+                _ui_dispatch(form, lambda m=msg: MessageBox.Show(m, "XENO Screenshot", MessageBoxButtons.OK, MessageBoxIcon.Information))
+
+            tk.ContinueWith(System.Action[System.Threading.Tasks.Task](_after_shot))
+        except Exception as exc:
+            MessageBox.Show(f"CapturePreviewAsync unavailable:\n{exc}", "XENO Screenshot", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+
+    def open_shortcuts_help_dialog(_s: Any = None, _e: Any = None) -> None:
+        d = _dialog_form("XENO Keyboard Shortcuts (Ctrl+/)", 640, 520)
+        tb = TextBox()
+        tb.Dock = DockStyle.Fill
+        tb.Multiline = True
+        tb.ReadOnly = True
+        tb.ScrollBars = ScrollBars.Vertical
+        tb.BackColor = c_bg
+        tb.ForeColor = c_text
+        tb.Font = f_mono
+        tb.BorderStyle = BorderStyle.FixedSingle
+        lines_out: List[str] = []
+        for cat in _SHORTCUTS_CATALOG:
+            lines_out.append(f"=== {str(cat.get('category') or '').upper()} ===")
+            for item in cat.get("items") or []:
+                lines_out.append(f"  {str(item.get('keys') or ''):<22}  {item.get('action') or ''}")
+            lines_out.append("")
+        lines_out.append("=== V8.0 INTEGRATED HOST ===")
+        for ks, act_desc in (
+            ("Ctrl+Shift+D", "Toggle Force-Dark mode for current site"),
+            ("Ctrl+Shift+R", "Open Reading List"),
+            ("Ctrl+Shift+E", "Open Per-Domain Scratchpad Notes"),
+            ("Shift+Esc", "Open Tab Task Manager & Duplicates"),
+            ("Ctrl+Shift+S", "Capture Page Screenshot (PNG)"),
+            ("Ctrl+Shift+O", "Open Bookmark Folders Manager"),
+            ("Ctrl+Shift+V", "Paste-and-Go in Omnibox"),
+            ("Ctrl+/", "Show this Keyboard Shortcuts Cheat-Sheet"),
+        ):
+            lines_out.append(f"  {ks:<22}  {act_desc}")
+        tb.Text = "\r\n".join(lines_out)
+        bot = Panel()
+        bot.Dock = DockStyle.Bottom
+        bot.Height = px(44)
+        b_cl = make_btn("Close", 96, fg=c_brass, height=30)
+        b_cl.SetBounds(px(520), px(7), px(96), px(30))
+        b_cl.Click += lambda _s2, _e2: d.Close()
+        bot.Controls.Add(b_cl)
+        d.CancelButton = b_cl
+        d.Controls.Add(tb)
+        d.Controls.Add(bot)
+        d.ShowDialog(form)
+
+    def open_bookmark_manager_dialog(_s: Any = None, _e: Any = None) -> None:
+        if bookmark_tree_store is None:
+            MessageBox.Show("Bookmark Folder Tree store unavailable.", "XENO Bookmarks", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+            return
+        d = _dialog_form("XENO Bookmark Folders Manager (Ctrl+Shift+O)", 780, 500)
+        top_p = Panel()
+        top_p.Dock = DockStyle.Top
+        top_p.Height = px(40)
+        top_p.BackColor = c_bar
+        tb_q = TextBox()
+        tb_q.SetBounds(px(10), px(8), px(300), px(24))
+        tb_q.BackColor = c_bg
+        tb_q.ForeColor = c_text
+        tb_q.Font = f_mono
+        tb_q.BorderStyle = BorderStyle.FixedSingle
+        tb_folder = TextBox()
+        tb_folder.SetBounds(px(320), px(8), px(180), px(24))
+        tb_folder.BackColor = c_bg
+        tb_folder.ForeColor = c_text
+        tb_folder.Font = f_mono
+        tb_folder.BorderStyle = BorderStyle.FixedSingle
+        tb_folder.Text = "Reading"
+        b_add_f = make_btn("New Folder", 110, fg=c_brass, height=26, font=f_small)
+        b_add_f.SetBounds(px(508), px(7), px(110), px(26))
+        b_add_cur = make_btn("Bookmark Tab", 128, fg=c_emerald, height=26, font=f_small)
+        b_add_cur.SetBounds(px(626), px(7), px(128), px(26))
+        for _w_bm in (tb_q, tb_folder, b_add_f, b_add_cur):
+            top_p.Controls.Add(_w_bm)
+
+        lb = ListBox()
+        lb.Dock = DockStyle.Fill
+        lb.BackColor = c_bg
+        lb.ForeColor = c_text
+        lb.Font = f_mono
+        lb.BorderStyle = BorderStyle.FixedSingle
+        bot = Panel()
+        bot.Dock = DockStyle.Bottom
+        bot.Height = px(44)
+        bm_rows: List[Dict[str, Any]] = []
+
+        def _refresh() -> None:
+            bm_rows[:] = bookmark_tree_store.search(tb_q.Text)
+            lb.BeginUpdate()
+            try:
+                lb.Items.Clear()
+                for bm in bm_rows:
+                    lb.Items.Add(f"{str(bm.get('title') or '')[:38]:<38}  |  {bm.get('url') or ''}")
+            finally:
+                lb.EndUpdate()
+
+        def _new_folder(_s2: Any = None, _e2: Any = None) -> None:
+            fn = tb_folder.Text.strip()
+            if fn:
+                try:
+                    bookmark_tree_store.add_folder(fn)
+                    MessageBox.Show(f"Created folder '{fn}'.", "XENO Bookmarks", MessageBoxButtons.OK, MessageBoxIcon.Information)
+                except Exception as exc:
+                    MessageBox.Show(str(exc), "XENO Bookmarks", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+
+        def _bm_cur(_s2: Any = None, _e2: Any = None) -> None:
+            tl = _cur_tabs()
+            if not tl or not (0 <= _cur_idx() < len(tl)):
+                return
+            cur_t = tl[_cur_idx()]
+            try:
+                bookmark_tree_store.add_bookmark(str(cur_t.get("url") or ""), title=str(cur_t.get("title") or ""))
+                _refresh()
+            except Exception as exc:
+                MessageBox.Show(str(exc), "XENO Bookmarks", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+
+        def _open_bm(_s2: Any = None, _e2: Any = None) -> None:
+            sel = lb.SelectedIndex
+            if 0 <= sel < len(bm_rows):
+                add_tab(str(bm_rows[sel]["url"]), switch=True)
+                d.Close()
+
+        def _del_bm(_s2: Any = None, _e2: Any = None) -> None:
+            sel = lb.SelectedIndex
+            if 0 <= sel < len(bm_rows):
+                bookmark_tree_store.delete_bookmark(str(bm_rows[sel]["id"]))
+                _refresh()
+
+        tb_q.TextChanged += lambda _s2, _e2: _refresh()
+        b_add_f.Click += _new_folder
+        b_add_cur.Click += _bm_cur
+        b_op = make_btn("Open", 92, fg=c_cyan, height=30)
+        b_op.SetBounds(px(8), px(7), px(92), px(30))
+        b_op.Click += _open_bm
+        b_dl = make_btn("Delete", 92, fg=c_amber, height=30)
+        b_dl.SetBounds(px(108), px(7), px(92), px(30))
+        b_dl.Click += _del_bm
+        b_cl = make_btn("Close", 92, fg=c_muted, height=30)
+        b_cl.SetBounds(px(664), px(7), px(92), px(30))
+        b_cl.Click += lambda _s2, _e2: d.Close()
+        bot.Controls.Add(b_op)
+        bot.Controls.Add(b_dl)
+        bot.Controls.Add(b_cl)
+        d.CancelButton = b_cl
+        lb.DoubleClick += _open_bm
+        d.Controls.Add(lb)
+        d.Controls.Add(bot)
+        d.Controls.Add(top_p)
+        d.Shown += lambda _s2, _e2: _refresh()
+        d.ShowDialog(form)
+
+    def open_session_snapshots_dialog(_s: Any = None, _e: Any = None) -> None:
+        if session_snapshots_store is None:
+            MessageBox.Show("Session Snapshots store unavailable.", "XENO Snapshots", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+            return
+        d = _dialog_form("XENO Named Session Snapshots", 700, 440)
+        top_p = Panel()
+        top_p.Dock = DockStyle.Top
+        top_p.Height = px(40)
+        top_p.BackColor = c_bar
+        tb_name = TextBox()
+        tb_name.SetBounds(px(10), px(8), px(480), px(24))
+        tb_name.BackColor = c_bg
+        tb_name.ForeColor = c_text
+        tb_name.Font = f_mono
+        tb_name.BorderStyle = BorderStyle.FixedSingle
+        tb_name.Text = f"{current_ws[0]}-{int(time.time()) % 10000}"
+        b_sv = make_btn("Save Current Tabs", 170, fg=c_emerald, height=26, font=f_small)
+        b_sv.SetBounds(px(500), px(7), px(170), px(26))
+        top_p.Controls.Add(tb_name)
+        top_p.Controls.Add(b_sv)
+        lb = ListBox()
+        lb.Dock = DockStyle.Fill
+        lb.BackColor = c_bg
+        lb.ForeColor = c_text
+        lb.Font = f_mono
+        lb.BorderStyle = BorderStyle.FixedSingle
+        bot = Panel()
+        bot.Dock = DockStyle.Bottom
+        bot.Height = px(44)
+        snaps_ref: List[Dict[str, Any]] = []
+
+        def _refresh() -> None:
+            snaps_ref[:] = session_snapshots_store.list_snapshots()
+            lb.BeginUpdate()
+            try:
+                lb.Items.Clear()
+                for sn in snaps_ref:
+                    lb.Items.Add(f"[{sn.get('workspace', 'default'):<8}] {str(sn.get('name') or ''):<30}  ({len(sn.get('tabs') or [])} tabs)")
+            finally:
+                lb.EndUpdate()
+
+        def _save_snap(_s2: Any = None, _e2: Any = None) -> None:
+            nm = tb_name.Text.strip()
+            if not nm:
+                return
+            tabs_pay = [
+                {"url": str(t.get("url") or ""), "title": str(t.get("title") or ""), "pinned": bool(t.get("pinned"))}
+                for t in _cur_tabs()
+                if not t.get("private")
+            ]
+            try:
+                session_snapshots_store.save_snapshot(nm, tabs_pay, workspace=current_ws[0])
+                _refresh()
+            except Exception as exc:
+                MessageBox.Show(str(exc), "XENO Snapshots", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+
+        def _restore_snap(_s2: Any = None, _e2: Any = None) -> None:
+            sel = lb.SelectedIndex
+            if 0 <= sel < len(snaps_ref):
+                snap = session_snapshots_store.restore_snapshot(str(snaps_ref[sel]["id"]))
+                if snap:
+                    for t_s in snap.get("tabs") or []:
+                        u = str(t_s.get("url") or "")
+                        if u:
+                            add_sleeping_tab(u, current_ws[0])
+                    refresh_sidebar_tabs()
+                    d.Close()
+
+        def _del_snap(_s2: Any = None, _e2: Any = None) -> None:
+            sel = lb.SelectedIndex
+            if 0 <= sel < len(snaps_ref):
+                session_snapshots_store.delete_snapshot(str(snaps_ref[sel]["id"]))
+                _refresh()
+
+        b_sv.Click += _save_snap
+        b_res = make_btn("Restore Snapshot", 148, fg=c_cyan, height=30)
+        b_res.SetBounds(px(8), px(7), px(148), px(30))
+        b_res.Click += _restore_snap
+        b_del = make_btn("Delete", 92, fg=c_amber, height=30)
+        b_del.SetBounds(px(164), px(7), px(92), px(30))
+        b_del.Click += _del_snap
+        b_cl = make_btn("Close", 92, fg=c_muted, height=30)
+        b_cl.SetBounds(px(584), px(7), px(92), px(30))
+        b_cl.Click += lambda _s2, _e2: d.Close()
+        bot.Controls.Add(b_res)
+        bot.Controls.Add(b_del)
+        bot.Controls.Add(b_cl)
+        d.CancelButton = b_cl
+        lb.DoubleClick += _restore_snap
+        d.Controls.Add(lb)
+        d.Controls.Add(bot)
+        d.Controls.Add(top_p)
+        d.Shown += lambda _s2, _e2: _refresh()
+        d.ShowDialog(form)
+
+    def open_media_hub_dialog(_s: Any = None, _e: Any = None) -> None:
+        d = _dialog_form("XENO Media Controls Hub", 680, 380)
+        lb = ListBox()
+        lb.Dock = DockStyle.Fill
+        lb.BackColor = c_bg
+        lb.ForeColor = c_text
+        lb.Font = f_mono
+        lb.BorderStyle = BorderStyle.FixedSingle
+        bot = Panel()
+        bot.Dock = DockStyle.Bottom
+        bot.Height = px(44)
+        media_refs: List[Tuple[str, int, Dict[str, Any]]] = []
+
+        def _refresh() -> None:
+            media_refs.clear()
+            lb.BeginUpdate()
+            try:
+                lb.Items.Clear()
+                for wid, tl in workspace_tabs.items():
+                    for idx, t in enumerate(tl):
+                        cand = [{"playing_audio": bool(t.get("playing_audio"))}]
+                        hits = _pf_list_audio_tabs(cand) if _pf_list_audio_tabs is not None else (cand if t.get("playing_audio") else [])
+                        if hits or t.get("muted"):
+                            st = "MUTED  " if t.get("muted") else "PLAYING"
+                            lb.Items.Add(f"[{wid.upper():<7}] {st}  |  {str(t.get('title') or '')[:38]:<38}  |  {t.get('url') or ''}")
+                            media_refs.append((wid, idx, t))
+                if not media_refs:
+                    lb.Items.Add("No tabs currently playing audio.")
+            finally:
+                lb.EndUpdate()
+
+        def _jump(_s2: Any = None, _e2: Any = None) -> None:
+            sel = lb.SelectedIndex
+            if 0 <= sel < len(media_refs):
+                wid, idx, _t = media_refs[sel]
+                if wid != current_ws[0]:
+                    switch_workspace(wid)
+                switch_tab(idx)
+                d.Close()
+
+        def _mute(_s2: Any = None, _e2: Any = None) -> None:
+            sel = lb.SelectedIndex
+            if 0 <= sel < len(media_refs):
+                _toggle_mute_tab(media_refs[sel][2])
+                _refresh()
+
+        b_jp = make_btn("Jump to Tab", 120, fg=c_emerald, height=30)
+        b_jp.SetBounds(px(8), px(7), px(120), px(30))
+        b_jp.Click += _jump
+        b_mt = make_btn("Mute / Unmute", 130, fg=c_brass, height=30)
+        b_mt.SetBounds(px(136), px(7), px(130), px(30))
+        b_mt.Click += _mute
+        b_cl = make_btn("Close", 92, fg=c_muted, height=30)
+        b_cl.SetBounds(px(564), px(7), px(92), px(30))
+        b_cl.Click += lambda _s2, _e2: d.Close()
+        bot.Controls.Add(b_jp)
+        bot.Controls.Add(b_mt)
+        bot.Controls.Add(b_cl)
+        d.CancelButton = b_cl
+        lb.DoubleClick += _jump
+        d.Controls.Add(lb)
+        d.Controls.Add(bot)
+        d.Shown += lambda _s2, _e2: _refresh()
+        d.ShowDialog(form)
 
     def open_permissions_dialog(_s: Any = None, _e: Any = None) -> None:
         d = _dialog_form("XENO Site Permissions", 780, 480)
@@ -5299,7 +6606,7 @@ def _run_unified_win32_host_sta(
         d.ShowDialog(form)
 
     def open_passwords_dialog(_s: Any = None, _e: Any = None) -> None:
-        d = _dialog_form(f"XENO Encrypted Password Vault ({pw_vault.backend_name.upper()})", 820, 520)
+        d = _dialog_form(f"XENO Encrypted Password Vault v2 ({pw_vault.backend_name.upper()})", 900, 580)
 
         search_bar = Panel()
         search_bar.Dock = DockStyle.Top
@@ -5310,20 +6617,26 @@ def _run_unified_win32_host_sta(
         lbl_q.SetBounds(px(10), px(10), px(58), px(20))
         lbl_q.ForeColor = c_muted
         tb_q = TextBox()
-        tb_q.SetBounds(px(72), px(7), px(720), px(24))
+        tb_q.SetBounds(px(72), px(7), px(540), px(24))
         tb_q.BackColor = c_bar
         tb_q.ForeColor = c_text
         tb_q.Font = f_mono
         tb_q.BorderStyle = BorderStyle.FixedSingle
+        lbl_totp = Label()
+        lbl_totp.SetBounds(px(624), px(10), px(260), px(20))
+        lbl_totp.ForeColor = c_brass
+        lbl_totp.Font = f_mono
+        lbl_totp.Text = "2FA: select entry"
         search_bar.Controls.Add(lbl_q)
         search_bar.Controls.Add(tb_q)
+        search_bar.Controls.Add(lbl_totp)
 
         add_bar = Panel()
         add_bar.Dock = DockStyle.Top
         add_bar.Height = px(44)
         add_bar.BackColor = c_bar
         tb_origin = TextBox()
-        tb_origin.SetBounds(px(8), px(10), px(230), px(24))
+        tb_origin.SetBounds(px(8), px(10), px(210), px(24))
         tb_origin.BackColor = c_bg
         tb_origin.ForeColor = c_text
         tb_origin.Font = f_mono
@@ -5335,25 +6648,32 @@ def _run_unified_win32_host_sta(
         )
         tb_origin.Text = _site_origin(cur_u) or "https://"
         tb_user = TextBox()
-        tb_user.SetBounds(px(246), px(10), px(170), px(24))
+        tb_user.SetBounds(px(224), px(10), px(150), px(24))
         tb_user.BackColor = c_bg
         tb_user.ForeColor = c_text
         tb_user.Font = f_mono
         tb_user.BorderStyle = BorderStyle.FixedSingle
         tb_pass = TextBox()
-        tb_pass.SetBounds(px(424), px(10), px(176), px(24))
+        tb_pass.SetBounds(px(380), px(10), px(150), px(24))
         tb_pass.BackColor = c_bg
         tb_pass.ForeColor = c_text
         tb_pass.Font = f_mono
         tb_pass.BorderStyle = BorderStyle.FixedSingle
         tb_pass.UseSystemPasswordChar = True
+        tb_totp_in = TextBox()
+        tb_totp_in.SetBounds(px(536), px(10), px(146), px(24))
+        tb_totp_in.BackColor = c_bg
+        tb_totp_in.ForeColor = c_brass
+        tb_totp_in.Font = f_mono
+        tb_totp_in.BorderStyle = BorderStyle.FixedSingle
         b_gen = make_btn("Generate", 88, fg=c_cyan, height=26, font=f_small)
-        b_gen.SetBounds(px(608), px(9), px(88), px(26))
+        b_gen.SetBounds(px(690), px(9), px(88), px(26))
         b_save = make_btn("Save", 88, fg=c_emerald, height=26, font=f_small)
-        b_save.SetBounds(px(704), px(9), px(88), px(26))
+        b_save.SetBounds(px(786), px(9), px(88), px(26))
         add_bar.Controls.Add(tb_origin)
         add_bar.Controls.Add(tb_user)
         add_bar.Controls.Add(tb_pass)
+        add_bar.Controls.Add(tb_totp_in)
         add_bar.Controls.Add(b_gen)
         add_bar.Controls.Add(b_save)
 
@@ -5366,8 +6686,35 @@ def _run_unified_win32_host_sta(
 
         bottom = Panel()
         bottom.Dock = DockStyle.Bottom
-        bottom.Height = px(44)
+        bottom.Height = px(78)
         items_state: List[Dict[str, Any]] = []
+
+        def _selected() -> Optional[Dict[str, Any]]:
+            idx = lb.SelectedIndex
+            if 0 <= idx < len(items_state):
+                return items_state[idx]
+            return None
+
+        def _update_totp_lbl(_s2: Any = None, _e2: Any = None) -> None:
+            it = _selected()
+            sec = ""
+            if it is not None:
+                sec = vault_totp_secrets.get(str(it["id"]), "")
+            if not sec:
+                sec = tb_totp_in.Text.strip()
+            if not sec:
+                lbl_totp.Text = "2FA: none"
+                return
+            try:
+                code = generate_totp(sec)
+                rem = totp_seconds_remaining()
+                lbl_totp.Text = f"2FA: {code} ({rem}s)"
+            except Exception:
+                lbl_totp.Text = "2FA: invalid secret"
+
+        totp_timer = Timer()
+        totp_timer.Interval = 1000
+        totp_timer.Tick += _update_totp_lbl
 
         def _refresh() -> None:
             items_state[:] = pw_vault.list_credentials(tb_q.Text)
@@ -5375,9 +6722,11 @@ def _run_unified_win32_host_sta(
             try:
                 lb.Items.Clear()
                 for it in items_state:
-                    lb.Items.Add(f"{it['origin']:<38}  |  {it['username']}")
+                    badge_2fa = " [2FA]" if it["id"] in vault_totp_secrets else ""
+                    lb.Items.Add(f"{it['origin']:<38}  |  {it['username']}{badge_2fa}")
             finally:
                 lb.EndUpdate()
+            _update_totp_lbl()
 
         def _gen(_s2: Any = None, _e2: Any = None) -> None:
             tb_pass.UseSystemPasswordChar = False
@@ -5385,18 +6734,17 @@ def _run_unified_win32_host_sta(
 
         def _save(_s2: Any = None, _e2: Any = None) -> None:
             try:
-                pw_vault.save_credential(tb_origin.Text, tb_user.Text, tb_pass.Text)
+                rec = pw_vault.save_credential(tb_origin.Text, tb_user.Text, tb_pass.Text)
+                sec = tb_totp_in.Text.strip()
+                if sec:
+                    generate_totp(sec)
+                    vault_totp_secrets[str(rec["id"])] = sec
                 tb_pass.Text = ""
+                tb_totp_in.Text = ""
                 tb_pass.UseSystemPasswordChar = True
                 _refresh()
             except Exception as exc:
                 MessageBox.Show(str(exc), "XENO Password Vault", MessageBoxButtons.OK, MessageBoxIcon.Warning)
-
-        def _selected() -> Optional[Dict[str, Any]]:
-            idx = lb.SelectedIndex
-            if 0 <= idx < len(items_state):
-                return items_state[idx]
-            return None
 
         def _autofill(_s2: Any = None, _e2: Any = None) -> None:
             it = _selected()
@@ -5427,6 +6775,16 @@ def _run_unified_win32_host_sta(
             it = _selected()
             if it is not None:
                 _copy_text(it["username"])
+
+        def _copy_totp(_s2: Any = None, _e2: Any = None) -> None:
+            it = _selected()
+            sec = vault_totp_secrets.get(str(it["id"]), "") if it is not None else tb_totp_in.Text.strip()
+            if not sec:
+                return
+            try:
+                _copy_text(generate_totp(sec))
+            except Exception as exc:
+                MessageBox.Show(str(exc), "XENO 2FA", MessageBoxButtons.OK, MessageBoxIcon.Warning)
 
         def _copy_pass(_s2: Any = None, _e2: Any = None) -> None:
             it = _selected()
@@ -5461,6 +6819,75 @@ def _run_unified_win32_host_sta(
             _ctmr.Start()
             layout_timers.append(_ctmr)
 
+        def _health_audit(_s2: Any = None, _e2: Any = None) -> None:
+            rows = pw_vault.list_credentials()
+            payload = [
+                {
+                    "id": r["id"],
+                    "origin": r["origin"],
+                    "username": r["username"],
+                    "password": pw_vault.get_password(r["id"]) or "",
+                }
+                for r in rows
+            ]
+            rep = audit_vault_entries(payload)
+            msg = (
+                f"Health Score: {rep['score']} / 100\n"
+                f"Total Entries: {rep['total']}\n\n"
+                f"Weak: {rep['weak']}   Fair: {rep['fair']}   Strong: {rep['strong']}   Excellent: {rep['excellent']}\n"
+                f"Reused: {rep['reused_count']}   Short: {rep['short_count']}   Common: {rep['common_count']}\n\n"
+                "(Offline audit — no plaintext passwords exposed.)"
+            )
+            MessageBox.Show(msg, "XENO Password Health Audit", MessageBoxButtons.OK, MessageBoxIcon.Information)
+
+        def _do_import_csv(_s2: Any = None, _e2: Any = None) -> None:
+            try:
+                from System.Windows.Forms import OpenFileDialog
+                ofd = OpenFileDialog()
+                ofd.Filter = "CSV files (*.csv)|*.csv|All files (*.*)|*.*"
+                if ofd.ShowDialog(d) != DialogResult.OK:
+                    return
+                with open(str(ofd.FileName), "r", encoding="utf-8") as fh:
+                    recs = import_csv(fh.read())
+                count = 0
+                for rec in recs:
+                    try:
+                        saved = pw_vault.save_credential(rec["url"], rec["username"], rec["password"])
+                        if rec.get("totp"):
+                            vault_totp_secrets[str(saved["id"])] = str(rec["totp"])
+                        count += 1
+                    except Exception:
+                        continue
+                _refresh()
+                MessageBox.Show(f"Imported {count} credential(s).", "XENO Vault CSV Import", MessageBoxButtons.OK, MessageBoxIcon.Information)
+            except Exception as exc:
+                MessageBox.Show(str(exc), "XENO Vault CSV Import", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+
+        def _do_export_csv(_s2: Any = None, _e2: Any = None) -> None:
+            try:
+                from System.Windows.Forms import SaveFileDialog
+                sfd = SaveFileDialog()
+                sfd.Filter = "CSV files (*.csv)|*.csv"
+                sfd.FileName = "xeno-vault-export.csv"
+                if sfd.ShowDialog(d) != DialogResult.OK:
+                    return
+                rows = pw_vault.list_credentials()
+                payload = [
+                    {
+                        "url": r["origin"],
+                        "username": r["username"],
+                        "password": pw_vault.get_password(r["id"]) or "",
+                        "totp": vault_totp_secrets.get(str(r["id"]), ""),
+                    }
+                    for r in rows
+                ]
+                csv_out = export_csv(payload, format="bitwarden", neutralize_formulas=True)
+                with open(str(sfd.FileName), "w", encoding="utf-8") as fh:
+                    fh.write(csv_out)
+                MessageBox.Show(f"Exported {len(payload)} credential(s) to CSV.", "XENO Vault CSV Export", MessageBoxButtons.OK, MessageBoxIcon.Information)
+            except Exception as exc:
+                MessageBox.Show(str(exc), "XENO Vault CSV Export", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+
         def _delete(_s2: Any = None, _e2: Any = None) -> None:
             it = _selected()
             if it is None:
@@ -5471,6 +6898,7 @@ def _run_unified_win32_host_sta(
                 MessageBoxButtons.YesNo,
                 MessageBoxIcon.Warning,
             ) == DialogResult.Yes:
+                vault_totp_secrets.pop(str(it["id"]), None)
                 pw_vault.delete_credential(it["id"])
                 _refresh()
 
@@ -5481,42 +6909,65 @@ def _run_unified_win32_host_sta(
                 MessageBoxButtons.YesNo,
                 MessageBoxIcon.Warning,
             ) == DialogResult.Yes:
+                vault_totp_secrets.clear()
                 pw_vault.clear()
                 _refresh()
 
         tb_q.TextChanged += lambda _s2, _e2: _refresh()
+        lb.SelectedIndexChanged += _update_totp_lbl
         b_gen.Click += _gen
         b_save.Click += _save
-        b_fill = make_btn("Autofill tab", 110, fg=c_emerald, height=30)
-        b_fill.SetBounds(px(8), px(6), px(110), px(30))
+        b_fill = make_btn("Autofill tab", 110, fg=c_emerald, height=28)
+        b_fill.SetBounds(px(8), px(6), px(110), px(28))
         b_fill.Click += _autofill
-        b_cp_p = make_btn("Copy pass", 96, fg=c_cyan, height=30)
-        b_cp_p.SetBounds(px(124), px(6), px(96), px(30))
+        b_cp_p = make_btn("Copy pass", 96, fg=c_cyan, height=28)
+        b_cp_p.SetBounds(px(124), px(6), px(96), px(28))
         b_cp_p.Click += _copy_pass
-        b_cp_u = make_btn("Copy user", 96, fg=c_text, height=30)
-        b_cp_u.SetBounds(px(226), px(6), px(96), px(30))
+        b_cp_u = make_btn("Copy user", 96, fg=c_text, height=28)
+        b_cp_u.SetBounds(px(226), px(6), px(96), px(28))
         b_cp_u.Click += _copy_user
-        b_del = make_btn("Delete", 84, fg=c_amber, height=30)
-        b_del.SetBounds(px(328), px(6), px(84), px(30))
+        b_cp_2fa = make_btn("Copy 2FA", 96, fg=c_brass, height=28)
+        b_cp_2fa.SetBounds(px(328), px(6), px(96), px(28))
+        b_cp_2fa.Click += _copy_totp
+        b_del = make_btn("Delete", 84, fg=c_amber, height=28)
+        b_del.SetBounds(px(430), px(6), px(84), px(28))
         b_del.Click += _delete
-        b_clr = make_btn("Clear all", 90, fg=c_amber, height=30)
-        b_clr.SetBounds(px(418), px(6), px(90), px(30))
+        b_clr = make_btn("Clear all", 90, fg=c_amber, height=28)
+        b_clr.SetBounds(px(520), px(6), px(90), px(28))
         b_clr.Click += _clear_all
-        b_close = make_btn("Close", 90, fg=c_muted, height=30)
-        b_close.SetBounds(px(706), px(6), px(90), px(30))
+        b_audit = make_btn("Health Audit", 118, fg=c_emerald, height=28)
+        b_audit.SetBounds(px(8), px(40), px(118), px(28))
+        b_audit.Click += _health_audit
+        b_imp = make_btn("Import CSV", 110, fg=c_cyan, height=28)
+        b_imp.SetBounds(px(134), px(40), px(110), px(28))
+        b_imp.Click += _do_import_csv
+        b_exp = make_btn("Export CSV", 110, fg=c_brass, height=28)
+        b_exp.SetBounds(px(252), px(40), px(110), px(28))
+        b_exp.Click += _do_export_csv
+        b_close = make_btn("Close", 90, fg=c_muted, height=28)
+        b_close.SetBounds(px(786), px(40), px(90), px(28))
         b_close.Click += lambda _s2, _e2: d.Close()
-        bottom.Controls.Add(b_fill)
-        bottom.Controls.Add(b_cp_p)
-        bottom.Controls.Add(b_cp_u)
-        bottom.Controls.Add(b_del)
-        bottom.Controls.Add(b_clr)
-        bottom.Controls.Add(b_close)
+        for _btn_v in (b_fill, b_cp_p, b_cp_u, b_cp_2fa, b_del, b_clr, b_audit, b_imp, b_exp, b_close):
+            bottom.Controls.Add(_btn_v)
         d.CancelButton = b_close
         d.Controls.Add(lb)
         d.Controls.Add(bottom)
         d.Controls.Add(add_bar)
         d.Controls.Add(search_bar)
-        d.Shown += lambda _s2, _e2: _refresh()
+
+        def _on_pw_shown(_s2: Any = None, _e2: Any = None) -> None:
+            _refresh()
+            totp_timer.Start()
+
+        def _on_pw_closed(_s2: Any = None, _e2: Any = None) -> None:
+            try:
+                totp_timer.Stop()
+                totp_timer.Dispose()
+            except Exception:
+                pass
+
+        d.Shown += _on_pw_shown
+        d.FormClosed += _on_pw_closed
         d.ShowDialog(form)
 
     def open_userscripts_dialog(_s: Any = None, _e: Any = None) -> None:
@@ -5995,7 +7446,36 @@ def _run_unified_win32_host_sta(
         except Exception:
             chk_phish.Checked = True
         panel.Controls.Add(chk_phish)
+        y += 28
+
+        chk_strip = CheckBox()
+        chk_strip.Text = "Strip tracking URL params (utm_*, fbclid, gclid)"
+        chk_strip.SetBounds(px(210), px(y), px(440), px(24))
+        chk_strip.ForeColor = c_text
+        chk_strip.Checked = bool(strip_trackers_enabled[0])
+        panel.Controls.Add(chk_strip)
         y += 32
+
+        lbl_ab_rules = Label()
+        lbl_ab_rules.Text = "Adblock custom rules (1/line)"
+        lbl_ab_rules.SetBounds(px(14), px(y + 4), px(190), px(22))
+        lbl_ab_rules.ForeColor = c_muted
+        tb_ab_rules = TextBox()
+        tb_ab_rules.Multiline = True
+        tb_ab_rules.ScrollBars = ScrollBars.Vertical
+        tb_ab_rules.SetBounds(px(210), px(y), px(520), px(58))
+        tb_ab_rules.BackColor = c_bg
+        tb_ab_rules.ForeColor = c_text
+        tb_ab_rules.BorderStyle = BorderStyle.FixedSingle
+        tb_ab_rules.Font = f_mono
+        if adblock_engine is not None:
+            try:
+                tb_ab_rules.Text = "\r\n".join(adblock_engine.list_custom_rules())
+            except Exception:
+                pass
+        panel.Controls.Add(lbl_ab_rules)
+        panel.Controls.Add(tb_ab_rules)
+        y += 66
 
         def _clear(kind: str) -> None:
             if daily is None:
@@ -6114,19 +7594,26 @@ def _run_unified_win32_host_sta(
         panel.Controls.Add(tb_doh_tpl)
         y += 36
 
-        b_test_proxy = make_btn("Test Proxy", 112, fg=c_cyan, height=28)
-        b_test_proxy.SetBounds(px(210), px(y), px(112), px(28))
-        b_detect_warp = make_btn("Detect WARP", 118, fg=c_emerald, height=28)
-        b_detect_warp.SetBounds(px(330), px(y), px(118), px(28))
-        lbl_net_status = Label()
-        lbl_net_status.Text = ""
-        lbl_net_status.SetBounds(px(458), px(y + 4), px(272), px(24))
-        lbl_net_status.ForeColor = c_cyan
-        lbl_net_status.Font = f_small
+        b_test_proxy = make_btn("Test Proxy", 104, fg=c_cyan, height=28)
+        b_test_proxy.SetBounds(px(210), px(y), px(104), px(28))
+        b_detect_warp = make_btn("Detect WARP", 108, fg=c_emerald, height=28)
+        b_detect_warp.SetBounds(px(320), px(y), px(108), px(28))
+        b_tor_newnym = make_btn("New Tor ID", 98, fg=c_brass, height=28)
+        b_tor_newnym.SetBounds(px(434), px(y), px(98), px(28))
+        b_tor_circ = make_btn("Circuits", 84, fg=c_brass, height=28)
+        b_tor_circ.SetBounds(px(538), px(y), px(84), px(28))
         panel.Controls.Add(b_test_proxy)
         panel.Controls.Add(b_detect_warp)
+        panel.Controls.Add(b_tor_newnym)
+        panel.Controls.Add(b_tor_circ)
+        y += 34
+        lbl_net_status = Label()
+        lbl_net_status.Text = ""
+        lbl_net_status.SetBounds(px(210), px(y), px(520), px(22))
+        lbl_net_status.ForeColor = c_cyan
+        lbl_net_status.Font = f_small
         panel.Controls.Add(lbl_net_status)
-        y += 38
+        y += 28
 
         lbl_tor_warn = Label()
         lbl_tor_warn.Text = ""
@@ -6312,10 +7799,57 @@ def _run_unified_win32_host_sta(
 
             threading.Thread(target=_warp_worker, daemon=True).start()
 
+        def _set_net_status(msg_t: str, col_t: Any) -> None:
+            lbl_net_status.ForeColor = col_t
+            lbl_net_status.Text = msg_t
+
+        def _on_tor_newnym(_s2: Any = None, _e2: Any = None) -> None:
+            if _netprof is None or not hasattr(_netprof, "TorControlClient"):
+                lbl_net_status.ForeColor = c_amber
+                lbl_net_status.Text = "TorControlClient unavailable."
+                return
+            lbl_net_status.ForeColor = c_cyan
+            lbl_net_status.Text = "Requesting NEWNYM..."
+
+            def _newnym_worker() -> None:
+                try:
+                    with _netprof.TorControlClient(timeout=3.0) as tc:
+                        tc.authenticate()
+                        tc.signal_newnym()
+                    msg_t, col_t = "Tor NEWNYM OK — new circuit requested.", c_emerald
+                except Exception as exc:
+                    msg_t, col_t = f"Tor NEWNYM failed: {exc}", c_amber
+                _ui_dispatch(d, lambda m=msg_t, col=col_t: _set_net_status(m, col))
+
+            threading.Thread(target=_newnym_worker, daemon=True).start()
+
+        def _on_tor_circuits(_s2: Any = None, _e2: Any = None) -> None:
+            if _netprof is None or not hasattr(_netprof, "TorControlClient"):
+                lbl_net_status.ForeColor = c_amber
+                lbl_net_status.Text = "TorControlClient unavailable."
+                return
+            lbl_net_status.ForeColor = c_cyan
+            lbl_net_status.Text = "Querying Tor circuits..."
+
+            def _circ_worker() -> None:
+                try:
+                    with _netprof.TorControlClient(timeout=3.0) as tc:
+                        tc.authenticate()
+                        circs = tc.get_circuit_status()
+                    built = sum(1 for c in circs if c.get("status") == "BUILT")
+                    msg_t, col_t = f"Tor circuits: {len(circs)} total ({built} BUILT)", c_emerald
+                except Exception as exc:
+                    msg_t, col_t = f"Tor circuit query failed: {exc}", c_amber
+                _ui_dispatch(d, lambda m=msg_t, col=col_t: _set_net_status(m, col))
+
+            threading.Thread(target=_circ_worker, daemon=True).start()
+
         cb_net_ws.SelectedIndexChanged += _on_net_ws_changed
         cb_net_kind.SelectedIndexChanged += _on_net_kind_changed
         b_test_proxy.Click += _on_test_proxy
         b_detect_warp.Click += _on_detect_warp
+        b_tor_newnym.Click += _on_tor_newnym
+        b_tor_circ.Click += _on_tor_circuits
         _load_ws_into_net_ui()
 
         def _save(_s2: Any = None, _e2: Any = None) -> None:
@@ -6359,6 +7893,21 @@ def _run_unified_win32_host_sta(
                     except Exception as exc:
                         MessageBox.Show(str(exc), "XENO Network Privacy", MessageBoxButtons.OK, MessageBoxIcon.Warning)
                         return
+            strip_trackers_enabled[0] = bool(chk_strip.Checked)
+            host_prefs["strip_tracking_params"] = strip_trackers_enabled[0]
+            save_host_prefs(profile_dir, host_prefs)
+            if adblock_engine is not None:
+                try:
+                    existing_r = set(adblock_engine.list_custom_rules())
+                    wanted_r = [ln.strip() for ln in str(tb_ab_rules.Text or "").splitlines() if ln.strip()]
+                    wanted_set = set(wanted_r)
+                    for old_r in list(existing_r - wanted_set):
+                        adblock_engine.remove_custom_rule(old_r)
+                    for new_r in wanted_r:
+                        if new_r not in existing_r:
+                            adblock_engine.add_custom_rule(new_r)
+                except Exception as exc:
+                    print(f"[xeno-host] custom adblock rules save error: {exc}", flush=True)
             _apply_live_settings()
             want_top = bool(chk_top_tabs.Checked)
             if want_top != bool(top_tabs_visible[0]):
@@ -6645,7 +8194,7 @@ def _run_unified_win32_host_sta(
         ws_bar.Controls.Add(wb)
 
     # Wire Events
-    lock_pic.Click += open_permissions_dialog
+    lock_pic.Click += open_site_info_dialog
     btn_sidebar.Click += toggle_sidebar
     btn_top_new_tab.Click += lambda _s, _e: add_tab(_home_url(), switch=True)
     def _scroll_top_tabs_left(_s: Any, _e: Any) -> None:
@@ -7053,6 +8602,22 @@ def _run_unified_win32_host_sta(
             _reload_active()
         elif action == "toggle_bookmark":
             bookmark_active_tab()
+        elif action == "force_dark":
+            toggle_force_dark_active()
+        elif action == "reading_list":
+            open_reading_list_dialog()
+        elif action == "domain_notes":
+            open_domain_notes_dialog()
+        elif action == "task_manager":
+            open_task_manager_dialog()
+        elif action == "screenshot":
+            capture_screenshot_active()
+        elif action == "shortcuts_help":
+            open_shortcuts_help_dialog()
+        elif action == "bookmark_manager":
+            open_bookmark_manager_dialog()
+        elif action == "paste_and_go":
+            _paste_and_go()
         elif action.startswith("tab_"):
             tl = _cur_tabs()
             if tl:

@@ -77,6 +77,7 @@ _hiddenimports = [
     "xvm_mmap_vault",
     "xeno_v5_utils",
     "xeno_adblock",
+    "xeno_power_features",
     "xeno_modules",
     "session_recorder",
     "prefs_store",

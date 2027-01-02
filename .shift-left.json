@@ -93,5 +93,16 @@
         "-Ikernels"
       ]
     }
+  ],
+  "python_modules": [
+    "xeno_power_features.py"
+  ],
+  "v8_tests": [
+    "tests/test_adblock_v2.py",
+    "tests/test_vault_v2.py",
+    "tests/test_tor_control_live.py",
+    "tests/test_power_features.py",
+    "tests/test_xl_p3_render.py",
+    "tests/test_v8_integration.py"
   ]
 }
