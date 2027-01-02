@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-XENO-Browser v5.1 — SHA-256 Verified Cross-Platform Self-Updater.
+XENO-Browser v9.0.0 — SHA-256 Verified Cross-Platform Self-Updater + XDLT1 Delta Patcher.
 
 Checks GitHub Releases (bahira/xeno-browser), downloads the matching OS binary
 and SHA256SUMS.txt, verifies exact cryptographic SHA-256 integrity (fail-closed),
@@ -10,10 +10,12 @@ and atomically swaps + relaunches the executable (Win32 PowerShell / POSIX os.re
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import re
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -22,8 +24,19 @@ import urllib.request
 from typing import Any, Dict, List, Tuple
 
 REPO = "bahira/xeno-browser"
-CURRENT_VERSION = "v8.2.0"
+CURRENT_VERSION = "v9.0.0"
 USER_AGENT = f"XENO-Browser/{CURRENT_VERSION} (+https://github.com/{REPO})"
+
+DELTA_MAGIC = b"XDLT1"
+DELTA_VERSION = 1
+_DELTA_OP_COPY = 1
+_DELTA_OP_INSERT = 2
+_DELTA_HEADER = struct.Struct("<5sBQQ32s32sI")
+_DELTA_COPY_BODY = struct.Struct("<QI")
+_DELTA_INSERT_BODY = struct.Struct("<I")
+_DELTA_BLOCK_SIZE = 64
+MAX_DELTA_BYTES = 250 * 1024 * 1024
+MAX_DELTA_OPS = 1_000_000
 
 ALLOWED_UPDATE_HOSTS = frozenset({
     "api.github.com",
@@ -307,3 +320,206 @@ def apply_self_update(current_version: str = CURRENT_VERSION, relaunch: bool = T
     if relaunch:
         subprocess.Popen([cur_exe, "--desktop"])
     return {"updated": True, "mode": "posix-atomic-replace", "restarting": relaunch, **info}
+
+
+def _emit_copy_op(ops: List[Tuple[int, int, int | bytes]], offset: int, length: int) -> None:
+    if length <= 0:
+        return
+    if ops and ops[-1][0] == _DELTA_OP_COPY:
+        prev_off = ops[-1][1]
+        prev_len = ops[-1][2]
+        if isinstance(prev_len, int) and prev_off + prev_len == offset:
+            ops[-1] = (_DELTA_OP_COPY, prev_off, prev_len + length)
+            return
+    ops.append((_DELTA_OP_COPY, offset, length))
+
+
+def _emit_insert_op(ops: List[Tuple[int, int, int | bytes]], data: bytearray) -> None:
+    if not data:
+        return
+    ops.append((_DELTA_OP_INSERT, 0, bytes(data)))
+    data.clear()
+
+
+def _common_prefix_len(a: bytes, b: bytes) -> int:
+    limit = min(len(a), len(b))
+    i = 0
+    while i < limit and a[i] == b[i]:
+        i += 1
+    return i
+
+
+def _common_suffix_len(a: bytes, b: bytes, prefix_len: int) -> int:
+    limit = min(len(a), len(b)) - prefix_len
+    i = 0
+    while i < limit and a[len(a) - 1 - i] == b[len(b) - 1 - i]:
+        i += 1
+    return i
+
+
+def create_delta_patch(old_bytes: bytes, new_bytes: bytes, block_size: int = _DELTA_BLOCK_SIZE) -> bytes:
+    """Create a deterministic ``XDLT1`` binary delta patch transforming ``old_bytes`` into ``new_bytes``.
+
+    The header stores source/target lengths and raw SHA-256 digests so :func:`apply_delta_patch`
+    strictly fails closed on source mismatch, corruption, truncation, or trailing bytes.
+    """
+    if not isinstance(old_bytes, (bytes, bytearray, memoryview)):
+        raise ValueError("old_bytes must be bytes-like")
+    if not isinstance(new_bytes, (bytes, bytearray, memoryview)):
+        raise ValueError("new_bytes must be bytes-like")
+    src = bytes(old_bytes)
+    dst = bytes(new_bytes)
+    if len(src) > MAX_DELTA_BYTES or len(dst) > MAX_DELTA_BYTES:
+        raise ValueError("Delta input exceeds MAX_DELTA_BYTES")
+    if block_size < 8 or block_size > 4096:
+        raise ValueError("block_size must be between 8 and 4096")
+
+    ops: List[Tuple[int, int, int | bytes]] = []
+    src_len = len(src)
+    dst_len = len(dst)
+
+    if dst_len == 0:
+        pass
+    elif src == dst:
+        _emit_copy_op(ops, 0, src_len)
+    elif src_len < block_size or dst_len < block_size:
+        prefix = _common_prefix_len(src, dst)
+        suffix = _common_suffix_len(src, dst, prefix)
+        if prefix > 0:
+            _emit_copy_op(ops, 0, prefix)
+        mid = dst[prefix : dst_len - suffix]
+        if mid:
+            ops.append((_DELTA_OP_INSERT, 0, mid))
+        if suffix > 0:
+            _emit_copy_op(ops, src_len - suffix, suffix)
+    else:
+        index: Dict[bytes, int] = {}
+        for off in range(0, src_len - block_size + 1, block_size):
+            chunk = src[off : off + block_size]
+            if chunk not in index:
+                index[chunk] = off
+
+        pending = bytearray()
+        pos = 0
+        while pos < dst_len:
+            if pos + block_size <= dst_len:
+                cand = dst[pos : pos + block_size]
+                match_off = index.get(cand)
+                if match_off is not None:
+                    _emit_insert_op(ops, pending)
+                    match_len = block_size
+                    # Extend match forward in fast slices, then byte-by-byte.
+                    while pos + match_len + 4096 <= dst_len and match_off + match_len + 4096 <= src_len:
+                        if src[match_off + match_len : match_off + match_len + 4096] != dst[pos + match_len : pos + match_len + 4096]:
+                            break
+                        match_len += 4096
+                    while pos + match_len < dst_len and match_off + match_len < src_len:
+                        if src[match_off + match_len] != dst[pos + match_len]:
+                            break
+                        match_len += 1
+                    _emit_copy_op(ops, match_off, match_len)
+                    pos += match_len
+                    continue
+            pending.append(dst[pos])
+            pos += 1
+        _emit_insert_op(ops, pending)
+
+    if len(ops) > MAX_DELTA_OPS:
+        raise ValueError(f"Delta patch exceeded MAX_DELTA_OPS ({MAX_DELTA_OPS})")
+
+    src_digest = hashlib.sha256(src).digest()
+    dst_digest = hashlib.sha256(dst).digest()
+    out = bytearray(_DELTA_HEADER.pack(DELTA_MAGIC, DELTA_VERSION, src_len, dst_len, src_digest, dst_digest, len(ops)))
+    for opcode, offset, payload in ops:
+        out.append(opcode)
+        if opcode == _DELTA_OP_COPY and isinstance(payload, int):
+            out.extend(_DELTA_COPY_BODY.pack(offset, payload))
+        elif opcode == _DELTA_OP_INSERT and isinstance(payload, bytes):
+            out.extend(_DELTA_INSERT_BODY.pack(len(payload)))
+            out.extend(payload)
+        else:
+            raise ValueError("Internal error encoding delta operation")
+    return bytes(out)
+
+
+def apply_delta_patch(old_bytes: bytes, patch_bytes: bytes) -> bytes:
+    """Apply and cryptographically verify an ``XDLT1`` binary delta patch.
+
+    Raises ``ValueError`` on any header mismatch, truncation, out-of-bounds offset,
+    unknown/empty opcode, trailing data, or source/target SHA-256 mismatch.
+    """
+    if not isinstance(old_bytes, (bytes, bytearray, memoryview)):
+        raise ValueError("old_bytes must be bytes-like")
+    if not isinstance(patch_bytes, (bytes, bytearray, memoryview)):
+        raise ValueError("patch_bytes must be bytes-like")
+    src = bytes(old_bytes)
+    patch = bytes(patch_bytes)
+
+    if len(patch) < _DELTA_HEADER.size:
+        raise ValueError("Truncated XDLT1 delta patch header")
+
+    magic, version, src_size, dst_size, src_sha, dst_sha, op_count = _DELTA_HEADER.unpack_from(patch, 0)
+    if magic != DELTA_MAGIC:
+        raise ValueError(f"Invalid delta patch magic: {magic!r}")
+    if version != DELTA_VERSION:
+        raise ValueError(f"Unsupported delta patch version: {version}")
+    if src_size != len(src):
+        raise ValueError(f"Source length mismatch: expected {src_size}, got {len(src)}")
+    if dst_size > MAX_DELTA_BYTES:
+        raise ValueError(f"Declared target size exceeds limit: {dst_size}")
+    if op_count > MAX_DELTA_OPS:
+        raise ValueError(f"Declared delta op count exceeds limit: {op_count}")
+
+    actual_src_sha = hashlib.sha256(src).digest()
+    if not hmac.compare_digest(actual_src_sha, src_sha):
+        raise ValueError("Source SHA-256 mismatch for XDLT1 delta patch")
+
+    cursor = _DELTA_HEADER.size
+    patch_len = len(patch)
+    out = bytearray()
+
+    for _ in range(op_count):
+        if cursor >= patch_len:
+            raise ValueError("Truncated XDLT1 delta operation stream")
+        opcode = patch[cursor]
+        cursor += 1
+        if opcode == _DELTA_OP_COPY:
+            end_hdr = cursor + _DELTA_COPY_BODY.size
+            if end_hdr > patch_len:
+                raise ValueError("Truncated XDLT1 COPY operation")
+            offset, length = _DELTA_COPY_BODY.unpack_from(patch, cursor)
+            cursor = end_hdr
+            if length == 0:
+                raise ValueError("Zero-length XDLT1 COPY operation rejected")
+            if offset > src_size or length > src_size - offset:
+                raise ValueError("XDLT1 COPY operation exceeds source bounds")
+            if length > dst_size - len(out):
+                raise ValueError("XDLT1 COPY operation exceeds declared target size")
+            out.extend(src[offset : offset + length])
+        elif opcode == _DELTA_OP_INSERT:
+            end_hdr = cursor + _DELTA_INSERT_BODY.size
+            if end_hdr > patch_len:
+                raise ValueError("Truncated XDLT1 INSERT header")
+            (length,) = _DELTA_INSERT_BODY.unpack_from(patch, cursor)
+            cursor = end_hdr
+            if length == 0:
+                raise ValueError("Zero-length XDLT1 INSERT operation rejected")
+            if length > patch_len - cursor:
+                raise ValueError("Truncated XDLT1 INSERT payload")
+            if length > dst_size - len(out):
+                raise ValueError("XDLT1 INSERT operation exceeds declared target size")
+            out.extend(patch[cursor : cursor + length])
+            cursor += length
+        else:
+            raise ValueError(f"Unknown XDLT1 opcode: {opcode:#x}")
+
+    if cursor != patch_len:
+        raise ValueError("Unexpected trailing bytes after XDLT1 delta stream")
+    if len(out) != dst_size:
+        raise ValueError(f"Target length mismatch: expected {dst_size}, got {len(out)}")
+
+    result = bytes(out)
+    actual_dst_sha = hashlib.sha256(result).digest()
+    if not hmac.compare_digest(actual_dst_sha, dst_sha):
+        raise ValueError("Target SHA-256 verification failed after applying XDLT1 delta")
+    return result
