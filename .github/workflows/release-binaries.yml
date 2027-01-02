@@ -324,7 +324,9 @@ jobs:
 
   build-macos:
     name: Build binary (macos-latest, non-blocking)
-    needs: [preflight]
+    needs: [publish-release]
+    permissions:
+      contents: write
     runs-on: macos-latest
     continue-on-error: true
     timeout-minutes: 15
@@ -439,6 +441,21 @@ jobs:
                           proc.kill()
                           proc.wait(timeout=5)
           PYEOF
+      - name: Upload optional macOS binary to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          CURRENT_VER="$(python3 -c 'import re; s=open("xeno_updater.py",encoding="utf-8").read(); m=re.search(r"CURRENT_VERSION\s*=\s*\"([^\"]+)\"", s); assert m; print(m.group(1))')"
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "$TAG" == v* ]]; then
+            if [[ "$TAG" != "$CURRENT_VER" ]]; then
+              echo "Tag mismatch: ref=$TAG vs xeno_updater.CURRENT_VERSION=$CURRENT_VER" >&2
+              exit 1
+            fi
+          else
+            TAG="$CURRENT_VER"
+          fi
+          gh release upload "$TAG" dist/xeno-browser-macos-arm64 -R "${GITHUB_REPOSITORY}" --clobber
       - uses: actions/upload-artifact@v7
         with:
           name: xeno-browser-macos-arm64
@@ -446,8 +463,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [preflight, build-binary, build-macos]
-    if: ${{ always() && needs.preflight.result == 'success' && needs.build-binary.result == 'success' }}
+    needs: [preflight, build-binary]
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -473,24 +489,12 @@ jobs:
         with:
           name: xeno-browser-linux-x64
           path: release-assets
-      - name: Download optional macOS artifact
-        if: ${{ always() && needs.build-macos.result == 'success' }}
-        continue-on-error: true
-        uses: actions/download-artifact@v8
-        with:
-          name: xeno-browser-macos-arm64
-          path: release-assets
       - name: Verify expected artifacts & generate SHA-256 checksums
         run: |
           cd release-assets
           for f in xeno-browser-windows-x64.exe xeno-browser-setup-windows-x64.exe xeno-shell-windows-x64.exe xeno-browser-linux-x64; do
             test -s "$f" || { echo "Missing required artifact: $f" >&2; exit 1; }
           done
-          if [ -s "xeno-browser-macos-arm64" ]; then
-            echo "Optional macOS artifact present: xeno-browser-macos-arm64"
-          else
-            echo "::warning title=macOS artifact omitted::Optional macOS build did not produce xeno-browser-macos-arm64; continuing release."
-          fi
           rm -f SHA256SUMS.txt
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt

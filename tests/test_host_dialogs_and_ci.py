@@ -56,7 +56,11 @@ def test_release_workflow_decouples_macos_non_blocking() -> None:
     assert build_macos["runs-on"] == "macos-latest"
     assert build_macos["continue-on-error"] is True
     assert build_macos["timeout-minutes"] == 15
-    assert "preflight" in build_macos["needs"]
+    assert build_macos["needs"] == ["publish-release"]
+    assert build_macos["permissions"]["contents"] == "write"
+    macos_text = _job_steps_text(build_macos)
+    assert "gh release upload" in macos_text
+    assert "xeno-browser-macos-arm64" in macos_text
 
 
 def test_release_workflow_preserves_signing_preflight_and_manifests() -> None:
@@ -78,22 +82,13 @@ def test_release_workflow_preserves_signing_preflight_and_manifests() -> None:
     needs = publish["needs"]
     assert "preflight" in needs
     assert "build-binary" in needs
-    cond = str(publish.get("if") or "")
-    assert "needs.preflight.result == 'success'" in cond
-    assert "needs.build-binary.result == 'success'" in cond
-    assert "always()" in cond
+    assert "build-macos" not in needs
 
     publish_text = _job_steps_text(publish)
     assert "SHA256SUMS.txt" in publish_text
     assert "gen_pkg_manifests.py" in publish_text
     assert "release-manifests/winget/*.yaml" in publish_text
     assert "release-manifests/scoop/*.json" in publish_text
-
-    macos_dl = next(
-        step for step in publish["steps"] if step.get("with", {}).get("name") == "xeno-browser-macos-arm64"
-    )
-    assert macos_dl.get("continue-on-error") is True
-    assert "needs.build-macos.result == 'success'" in str(macos_dl.get("if") or "")
 
 
 # ---------------------------------------------------------------------------

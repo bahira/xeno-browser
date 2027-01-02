@@ -37,6 +37,43 @@ static int xp_is_finite_f(float v) {
     return isfinite(v) ? 1 : 0;
 }
 
+static int xp_is_finite_d(double v) {
+    uint64_t bits = 0u;
+    memcpy(&bits, &v, sizeof(bits));
+    return ((bits & 0x7FF0000000000000ULL) != 0x7FF0000000000000ULL) ? 1 : 0;
+}
+
+static double xp_fabs_d(double v) {
+    return (v < 0.0) ? -v : v;
+}
+
+static double xp_floor_d(double v) {
+    if (!(v >= -2147483648.0 && v <= 2147483647.0)) return v;
+    int64_t i = (int64_t)v;
+    double di = (double)i;
+    return (v < di) ? (di - 1.0) : di;
+}
+
+static double xp_ceil_d(double v) {
+    if (!(v >= -2147483648.0 && v <= 2147483647.0)) return v;
+    int64_t i = (int64_t)v;
+    double di = (double)i;
+    return (v > di) ? (di + 1.0) : di;
+}
+
+static double xp_sqrt_d(double x) {
+    if (!(x > 0.0)) return 0.0;
+    uint64_t bits = 0u;
+    memcpy(&bits, &x, sizeof(bits));
+    bits = (bits >> 1) + 0x1FF8000000000000ULL;
+    double g = 0.0;
+    memcpy(&g, &bits, sizeof(g));
+    for (int i = 0; i < 6; i++) {
+        g = 0.5 * (g + x / g);
+    }
+    return g;
+}
+
 static int xp_clamp_box_d(
     double dx0, double dy0, double dw, double dh,
     uint32_t fb_w, uint32_t fb_h,
@@ -749,10 +786,10 @@ XENO_KERNEL_API size_t xl_paint_text_aa(
             continue;
         }
 
-        int32_t px0 = (int32_t)floor(gx - 0.5);
-        int32_t py0 = (int32_t)floor(gy - 0.5);
-        int32_t px1 = (int32_t)ceil(gx + adv + 0.5);
-        int32_t py1 = (int32_t)ceil(gy + adv + 0.5);
+        int32_t px0 = (int32_t)xp_floor_d(gx - 0.5);
+        int32_t py0 = (int32_t)xp_floor_d(gy - 0.5);
+        int32_t px1 = (int32_t)xp_ceil_d(gx + adv + 0.5);
+        int32_t py1 = (int32_t)xp_ceil_d(gy + adv + 0.5);
         if (px0 < cx0) px0 = cx0;
         if (py0 < cy0) py0 = cy0;
         if (px1 > cx1) px1 = cx1;
@@ -865,11 +902,11 @@ XENO_KERNEL_API int xl_paint_box_shadow(
     if (r > half_h) r = half_h;
 
     int32_t bx0, by0, bx1, by1;
-    double ox0 = floor(sx - bl);
-    double oy0 = floor(sy - bl);
-    double ox1 = ceil(sx + sw + bl);
-    double oy1 = ceil(sy + sh + bl);
-    if (!isfinite(ox0) || !isfinite(oy0) || !isfinite(ox1) || !isfinite(oy1)) return 0;
+    double ox0 = xp_floor_d(sx - bl);
+    double oy0 = xp_floor_d(sy - bl);
+    double ox1 = xp_ceil_d(sx + sw + bl);
+    double oy1 = xp_ceil_d(sy + sh + bl);
+    if (!xp_is_finite_d(ox0) || !xp_is_finite_d(oy0) || !xp_is_finite_d(ox1) || !xp_is_finite_d(oy1)) return 0;
     if (ox0 < (double)cx0) ox0 = (double)cx0;
     if (oy0 < (double)cy0) oy0 = (double)cy0;
     if (ox1 > (double)cx1) ox1 = (double)cx1;
@@ -898,7 +935,7 @@ XENO_KERNEL_API int xl_paint_box_shadow(
 
     for (int32_t py = by0; py < by1; py++) {
         double pcy = (double)py + 0.5;
-        double ay = fabs(pcy - mid_y);
+        double ay = xp_fabs_d(pcy - mid_y);
         double qy = ay - inner_hh;
         double oy = (qy > 0.0) ? qy : 0.0;
         double oy2 = oy * oy;
@@ -906,8 +943,8 @@ XENO_KERNEL_API int xl_paint_box_shadow(
         int32_t fx0 = bx1;
         int32_t fx1 = bx0;
         if (ay <= core_ay_max && core_hw > 0.0) {
-            fx0 = (int32_t)ceil((mid_x - core_hw) - 0.5);
-            fx1 = (int32_t)floor((mid_x + core_hw) - 0.5) + 1;
+            fx0 = (int32_t)xp_ceil_d((mid_x - core_hw) - 0.5);
+            fx1 = (int32_t)xp_floor_d((mid_x + core_hw) - 0.5) + 1;
             if (fx0 < bx0) fx0 = bx0;
             if (fx1 > bx1) fx1 = bx1;
         }
@@ -923,11 +960,11 @@ XENO_KERNEL_API int xl_paint_box_shadow(
             }
 
             double pcx = (double)px + 0.5;
-            double qx = fabs(pcx - mid_x) - inner_hw;
+            double qx = xp_fabs_d(pcx - mid_x) - inner_hw;
             double ox = (qx > 0.0) ? qx : 0.0;
             double inside = (qx > qy) ? qx : qy;
             if (inside > 0.0) inside = 0.0;
-            double sd = sqrt(ox * ox + oy2) + inside - r;
+            double sd = xp_sqrt_d(ox * ox + oy2) + inside - r;
 
             uint32_t cov;
             if (!soft) {
