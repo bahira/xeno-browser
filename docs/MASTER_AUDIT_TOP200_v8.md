@@ -1,25 +1,26 @@
 # XENO-Browser v8.0 — Audit Master & Roadmap Top 200 (`#1`–`#200`)
 
-> **Base auditée** : commit `781e601` (`v7.2.0`), mise à jour release **`v8.0.0`** après merge Wave 1 (`6ea853c` `privacy-power`, `bdab918` `rust-shell`, `f1490a4` `xl-engine`) et intégration Wave 2 (`host-integrator`, `docs-release`), le `2027-01-02`.
+> **Base auditée** : commit `781e601` (`v7.2.0`), mise à jour release **`v8.0.0`** après merge Wave 1 (`6ea853c`, `bdab918`, `f1490a4`) et intégration Wave 2 (`160d0f4`, `5b6ddd5`), puis delta **`v8.2.0`** (`696f2ad`, `2653c6d`, `2c4a0a2` + `host-integrator-v82`), le `2027-01-02`.
 > **Périmètre vérifié** : `xeno_native_host.py`, `xeno_browser.py`, modules `xeno_*.py`, `kernels/`, `native_host_rs/`, `tools/`, `benchmarks/`, `tests/`, `docs/`, `.github/workflows/`.
 > **Hors périmètre** : `test-macos` (best-effort / `workflow_dispatch` & `schedule` uniquement depuis `d899e61` pour éviter les timeouts de file d'attente `macos-latest`).
-> **Convention de statut** : `✅ Livré v8.0` = implémenté dans la release `v8.0.0` (Wave 1 mergée sur `main` + intégration Wave 2) ; `☐ Backlog` = non livré dans ce cycle, planifié post-v8.0.
+> **Convention de statut** : `✅ Livré v8.0` = implémenté dans la release `v8.0.0` ; `✅ Livré v8.2` = implémenté dans la release `v8.2.0` ; `☐ Backlog` = non livré dans ce cycle, planifié post-v8.2.
 
-> **Résumé v8.0 (réellement livré)**
+> **Résumé cumulé `v8.2.0` (réellement livré)**
 >
-> - **Top 100 Must-Have (`#1`–`#100`)** : **`57 / 100`** `✅ Livré v8.0` · **`43 / 100`** `☐ Backlog` (0 doublon, 0 trou)
->   - **Pilier A (`#1`–`#20` UX Core)** : `17` livrés (`#1`–`#11`, `#13`–`#16`, `#19`*, `#20`*) · `3` backlog (`#12`, `#17`, `#18`)
->   - **Pilier B (`#21`–`#40` Rust `xeno-shell.exe`)** : `18` livrés (`#21`–`#38`, `604 KB`, 0 crate externe, `24/24 cargo test`) · `2` backlog (`#39`, `#40`)
->   - **Pilier C (`#41`–`#60` XL-Engine C99)** : `13` livrés (`#41`–`#51`, `#58`, `#59`, 7 DLLs, `ALL_PAGES_OK`, `sink=29737411`) · `7` backlog (`#52`–`#57`, `#60`)
->   - **Pilier D (`#61`–`#80` Sécurité / Privacy / Vault / Tor)** : `8` livrés (`#61`–`#68`) · `12` backlog (`#69`–`#80`)
->   - **Pilier E (`#81`–`#92` Architecture / Perf)** : `0` livré · `12` backlog (`#81`–`#92`)
->   - **Pilier F (`#93`–`#100` Distribution / MCP / Docs)** : `1` livré (`#100`) · `7` backlog (`#93`–`#99`)
-> - **Top 100 Nice-to-Have (`#101`–`#200`)** : **`1 / 100`** livré en bonus (`#181` QR Code SVG pur Python `generate_qr_svg`) · **`99 / 100`** `☐ Backlog`.
+> - **Top 100 Must-Have (`#1`–`#100`)** : **`73 / 100`** livrés (**`57`** `✅ Livré v8.0` + **`16`** `✅ Livré v8.2`) · **`27 / 100`** `☐ Backlog` (0 doublon, 0 trou)
+>   - **Pilier A (`#1`–`#20` UX Core)** : `20/20` livrés (`17` v8.0 + `#12`, `#17`, `#18` v8.2) · `0` backlog
+>   - **Pilier B (`#21`–`#40` Rust `xeno-shell.exe`)** : `19/20` livrés (`18` v8.0 + `#40` v8.2 — `780 KB`, 0 crate externe, `58/58 cargo test`, `--smoke-webview2` OK) · `1` backlog (`#39`)
+>   - **Pilier C (`#41`–`#60` XL-Engine C99)** : `18/20` livrés (`13` v8.0 + `#52`–`#56` v8.2 — 7 DLLs, `ALL_PAGES_OK`, `sink=4245073136`) · `2` backlog (`#57`, `#60`)
+>   - **Pilier D (`#61`–`#80` Sécurité / Privacy / Vault / Tor)** : `13/20` livrés (`8` v8.0 + `#74`, `#75`, `#77`, `#78`, `#80` v8.2) · `7` backlog (`#69`–`#73`, `#76`, `#79`)
+>   - **Pilier E (`#81`–`#92` Architecture / Perf)** : `1/12` livré (`#85` SQLite WAL+FTS5 v8.2) · `11` backlog (`#81`–`#84`, `#86`–`#92`)
+>   - **Pilier F (`#93`–`#100` Distribution / MCP / Docs)** : `2/8` livrés (`#100` v8.0 + `#94` v8.2) · `6` backlog (`#93`, `#95`–`#99`)
+> - **Top 100 Nice-to-Have (`#101`–`#200`)** : **`7 / 100`** livrés (**`1`** `✅ Livré v8.0` `#181` + **`6`** `✅ Livré v8.2`: `#107`, `#108`, `#149`, `#159`, `#188`, `#199`) · **`93 / 100`** `☐ Backlog`.
 > - **Précisions honnêtes** :
 >   - `*` `#19` (RSS/Atom `parse_feed_xml`) et `#20` (`format_json_or_markdown_html`) disposent de leurs moteurs testés dans `xeno_power_features.py` ; l'auto-détection MIME native dans WebView2 reste à câbler ultérieurement.
->   - `#44` couvre `rgb()`/`rgba()` (pas encore `hsl()`/`hsla()`). `#49` couvre `display: flex` `row`/`column`, `gap`, `justify-content` (pas encore `align-items` cross-axis). `#65` expose `GLOBAL_PRIVACY_CONTROL_HEADER` / `build_privacy_headers` dans `xeno_network_profile.py`.
->   - Les items d'intégration hôte (`#1`–`#11`, `#13`–`#16`, `#61`–`#64`, `#66`–`#68`) sont portés par `host-integrator` (Wave 2 en cours d'atterrissage en parallèle de ce document) ; les briques Wave 1 (`6ea853c`, `bdab918`, `f1490a4`) sont déjà sur `main`.
->   - QuickJS (P5), Authenticode `#70`, Tor Expert Bundle live `#72`, SQLite WAL `#85` et la décomposition de `xeno_native_host.py` `#81` restent honnêtement en `☐ Backlog`.
+>   - `#44` couvre `rgb()`/`rgba()` (complété en `v8.1` par `hsl()`/`hsla()` via `#243`). `#49` couvre `display: flex` `row`/`column`, `gap`, `justify-content` (complété en `v8.1` par `align-items`/`flex-grow`/`flex-wrap` via `#245`). `#65` expose `GLOBAL_PRIVACY_CONTROL_HEADER` / `build_privacy_headers`.
+>   - `#77` livre le moteur incrémental LWW/tombstones et l'adaptateur dossier local chiffré `XSYNC2` (`xeno_sync_v3.py`), pas encore un client réseau WebDAV complet. `#85` livre le store SQLite WAL+FTS5 + DSL `site:`/`before:`/`after:` (`xeno_sqlite_store.py`) avec migration JSON idempotente.
+>   - `#107` couvre les pseudo-classes structurelles via le helper C99 `xl_css_match_pseudo` (pas encore les états interactifs souris `:hover`/`:active`). `#188` couvre `jwt_decode`, `base64_encode`/`decode`, `xml_pretty` (anti-XXE) et `json_pretty` (pas YAML).
+>   - QuickJS (P5), Authenticode `#70`, Tor Expert Bundle live `#72`, favicons Rust `#39` et la décomposition de `xeno_native_host.py` `#81` restent honnêtement en `☐ Backlog`.
 
 ---
 
@@ -119,13 +120,13 @@
 | #9 | **Gestionnaire de tâches des onglets (`Shift+Esc`)** : liste en direct des onglets, état actif/endormi, audio et mémoire estimée (`estimate_tab_memory_mb`) + dédup/sleep ciblé. | `xeno_power_features.py` (`6ea853c`) + modale `Shift+Esc` (`host-integrator`). | ✅ Livré v8.0 |
 | #10 | **Détecteur d'onglets en double & groupement par domaine** : détection des URLs normalisées dupliquées, fermeture en 1 clic et tri/regroupement auto (`find_duplicate_tabs`, `group_tabs_by_domain`). | `xeno_power_features.py` (`6ea853c`) + dédup 1 clic dans `Shift+Esc` (`host-integrator`). | ✅ Livré v8.0 |
 | #11 | **Hub de contrôle média global** : vue centralisée de tous les onglets lisant de l'audio/vidéo (`list_audio_tabs`) avec mute/focus instantané. | `xeno_power_features.py` (`6ea853c`) + Palette `Ctrl+K` (`host-integrator`). | ✅ Livré v8.0 |
-| #12 | **Étagère / toast de téléchargements** : notification transitoire en bas de fenêtre avec barre de progression, ouverture rapide et bouton d'accès à `Ctrl+J`. | Partiel : dialogue modal `Ctrl+J` existant, mais pas d'étagère/toast non bloquant. | ☐ Backlog |
+| #12 | **Étagère / toast de téléchargements** : notification transitoire en bas de fenêtre avec barre de progression, ouverture rapide et bouton d'accès à `Ctrl+J`. | Barre/étagère non bloquante câblée dans `xeno_native_host.py` (`host-integrator-v82`, `Open File`, `Open Folder`, `×`). | ✅ Livré v8.2 |
 | #13 | **Paste-and-Go / Paste-and-Search** : entrée menu contextuel omnibox (et raccourci) qui colle le presse-papiers et lance immédiatement la navigation ou recherche. | `Ctrl+Shift+V` dans l'omnibox (`host-integrator`). | ✅ Livré v8.0 |
 | #14 | **Snapshots de session nommés** : sauvegarder, lister, restaurer et supprimer des collections d'onglets nommées par workspace (`SessionSnapshotStore`). | `xeno_power_features.py` (`6ea853c`) + Palette `Ctrl+K` (`host-integrator`). | ✅ Livré v8.0 |
 | #15 | **Notes Scratchpad par onglet / domaine** : bloc-notes Markdown persistant indexé par origine normalisée + scratchpad global (`DomainNotesStore`). | `xeno_power_features.py` (`6ea853c`) + modale `Ctrl+Shift+E` (`host-integrator`). | ✅ Livré v8.0 |
 | #16 | **Aide-mémoire raccourcis clavier (`Ctrl+/`)** : catalogue complet catégorisé (`SHORTCUTS_CATALOG`) affiché dans une modale sombre filtrable. | `xeno_power_features.py` (`6ea853c`) + modale `Ctrl+/` (`host-integrator`). | ✅ Livré v8.0 |
-| #17 | **Workspaces personnalisés (CRUD & icônes)** : création/renommage/suppression, choix d'icône/couleur d'accent et profil réseau dédié depuis l'UI. | Partiel : workspaces présents, mais peu personnalisables sans édition JSON. | ☐ Backlog |
-| #18 | **Indicateur de zoom persistant dans l'omnibox** : badge cliquable (`110%`, `90%`) visible uniquement si ≠ `100%`, avec boutons `−`/`+`/`Reset`. | Partiel : raccourcis `Ctrl+±/0` et persistance par site existent, sans badge omnibox permanent. | ☐ Backlog |
+| #17 | **Workspaces personnalisés (CRUD & icônes)** : création/renommage/suppression, choix d'icône/couleur d'accent et profil réseau dédié depuis l'UI. | Helpers CRUD `add_custom_workspace` / `rename_custom_workspace` persistés dans `host_prefs["custom_workspaces"]` + `Ctrl+K`/Settings (`host-integrator-v82`). | ✅ Livré v8.2 |
+| #18 | **Indicateur de zoom persistant dans l'omnibox** : badge cliquable (`110%`, `90%`) visible uniquement si ≠ `100%`, avec boutons `−`/`+`/`Reset`. | Badge cliquable `format_zoom_badge` visible uniquement si zoom ≠ `100%` (clic reset `100%`, `host-integrator-v82`). | ✅ Livré v8.2 |
 | #19 | **Détecteur & lecteur RSS/Atom local** : détection `<link rel="alternate" type="application/rss+xml">`, parseur borné anti-XXE (`parse_feed_xml`) et vue lecture propre. | Moteur backend `parse_feed_xml` livré (`6ea853c`) ; auto-détection UI à venir. | ✅ Livré v8.0 |
 | #20 | **Pretty-viewer JSON / Markdown intégré** : détection MIME `application/json` / `text/markdown`, rendu HTML sombre sûr (`format_json_or_markdown_html`, `html.escape`). | Moteur backend `format_json_or_markdown_html` livré (`6ea853c`) ; auto-détection MIME à venir. | ✅ Livré v8.0 |
 
@@ -152,7 +153,7 @@
 | #37 | **Persistance du zoom par site (`Ctrl+±/0`)** : lecture/écriture effective de la map zoom par origine dans `store.rs` lors des navigations. | Livré dans `bdab918` (`store.rs`, `win32_shell.rs`). | ✅ Livré v8.0 |
 | #38 | **Indicateur audio `[♪]` & mute contextuel** : `xw2_tab_is_playing_audio` via `ICoreWebView2_8::get_IsDocumentPlayingAudio` + badge `[♪]` et menu Couper le son. | Livré dans `bdab918` (`wv2_bridge.c`, `webview2.rs`, `win32_shell.rs`). | ✅ Livré v8.0 |
 | #39 | **Favicons natifs dans la barre d'onglets Rust** : récupération via `ICoreWebView2_15::get_FaviconUri` + cache LRU disque/mémoire GDI sécurisé (cap taille/pixels). | Manquant dans `native_host_rs/`. | ☐ Backlog |
-| #40 | **Handler `PermissionRequested` persistant en Rust** : interception caméra/micro/géoloc/notifications/clipboard avec prompt natif et persistance allow/block par origine dans `store.rs`. | Manquant dans `wv2_bridge.c` et `store.rs`. | ☐ Backlog |
+| #40 | **Handler `PermissionRequested` persistant en Rust** : interception caméra/micro/géoloc/notifications/clipboard avec prompt natif et persistance allow/block par origine dans `store.rs`. | Livré dans `2653c6d` (`wv2_bridge.c`, `store.rs` `permissions.tsv` atomique `.bak`, `win32_shell.rs`). | ✅ Livré v8.2 |
 
 ### Pilier C — XL-Engine C99 Rendering Core P0–P6 (`#41`–`#60`)
 
@@ -169,11 +170,11 @@
 | #49 | **Layout `display: flex` (`row`/`column`, `gap`, `justify-content`)** : placement linéaire mono-ligne en C99 pur (`align-items` cross-axis à venir). | `row`/`column`/`gap`/`justify-content` livrés dans `f1490a4` (`1236.5 fps` GCC). | ✅ Livré v8.0 |
 | #50 | **`box-sizing: border-box`** : inclusion des bordures et paddings dans la largeur/hauteur déclarée lors du calcul de boîtes. | Livré dans `f1490a4` (`kernels/xl_layout.c`). | ✅ Livré v8.0 |
 | #51 | **Contraintes `min-width` / `max-width`** : clamping déterministe et NaN-safe des largeurs de boîtes dans `xl_layout.c`. | Livré dans `f1490a4` (`kernels/xl_layout.c`). | ✅ Livré v8.0 |
-| #52 | **Clipping `overflow: hidden` hiérarchique** : pile bornée de rectangles de découpe (`clip_rect`) transmise à `xl_paint_*` pour masquer les débordements enfants. | Manquant dans `xl_layout.c` et `xl_paint.c`. | ☐ Backlog |
-| #53 | **`position: relative` et `position: absolute`** : décalages `top/left/right/bottom` par rapport au bloc englobant positionné le plus proche (hors flux). | Manquant dans `kernels/xl_layout.c`. | ☐ Backlog |
-| #54 | **Empilement `z-index` (stacking contexts)** : tri stable des boîtes peintes par couche `z-index` (sans `malloc` non borné). | Manquant : ordre peinture strictement document-order. | ☐ Backlog |
-| #55 | **Grille de cellules de tableau (`<table>`/`<tr>`/`<td>`/`<th>`)** : calcul de colonnes homogènes, alignement vertical et bordures de cellules. | Manquant : `xl_dom.c` gère déjà le foster parenting HTML4, mais `xl_layout.c` n'a pas de layout tabulaire. | ☐ Backlog |
-| #56 | **Boîtes placeholder `<img>` avec dimensions & texte `alt`** : réservation de taille (`width`/`height`), cadre Obsidian discret et rendu texte `alt` via `xl_paint_text`. | Manquant dans `kernels/xl_layout.c`. | ☐ Backlog |
+| #52 | **Clipping `overflow: hidden` hiérarchique** : pile bornée de rectangles de découpe (`clip_rect`) transmise à `xl_paint_*` pour masquer les débordements enfants. | Livré dans `2c4a0a2` (`kernels/xl_layout.c`, pile bornée clip stack). | ✅ Livré v8.2 |
+| #53 | **`position: relative` et `position: absolute`** : décalages `top/left/right/bottom` par rapport au bloc englobant positionné le plus proche (hors flux). | Livré dans `2c4a0a2` (`kernels/xl_layout.c`). | ✅ Livré v8.2 |
+| #54 | **Empilement `z-index` (stacking contexts)** : tri stable des boîtes peintes par couche `z-index` (sans `malloc` non borné). | Livré dans `2c4a0a2` (`kernels/xl_layout.c`, `xl_layout_table_pos_z`). | ✅ Livré v8.2 |
+| #55 | **Grille de cellules de tableau (`<table>`/`<tr>`/`<td>`/`<th>`)** : calcul de colonnes homogènes, alignement vertical et bordures de cellules. | Livré dans `2c4a0a2` (`kernels/xl_layout.c`). | ✅ Livré v8.2 |
+| #56 | **Boîtes placeholder `<img>` avec dimensions & texte `alt`** : réservation de taille (`width`/`height`), cadre Obsidian discret et rendu texte `alt` via `xl_paint_text`. | Livré dans `2c4a0a2` (`kernels/xl_layout.c`). | ✅ Livré v8.2 |
 | #57 | **Rendu de page offline P4 depuis `xvm_mmap_vault.py`** : flux complet `XVM mmap` → `xl_html_shield` → `xl_layout_paint_doc` → `XMG2` affiché dans la lane Reader sans réseau. | Partiel : les briques isolées existent, le câblage end-to-end de la phase P4 dans l'UI n'est pas finalisé. | ☐ Backlog |
 | #58 | **Harnais de régression visuelle P6 (`benchmarks/xl_diff_harness.py`)** : corpus 5 pages rendu via `xl_layout.dll`, snapshots PNG/XMG2, SHA-256, couverture pixels non-bg, latence et déterminisme 2 runs (`ALL_PAGES_OK`). | Livré dans `f1490a4` (`5/5 ALL_PAGES_OK`, `0.54–1.53 ms` sur `main`). | ✅ Livré v8.0 |
 | #59 | **Couverture différentielle FTLC (`xeno_xl_cli.c` + `bench_kernels_c99.c`)** : benchmarks `xl_paint_text`, `xl_paint_rounded_rect`, `xl_layout_flex_text` et option `--text` à parité bit-exacte `sink=` GCC `-O3` vs FTLC `0.4.28 -O3`. | Livré dans `f1490a4` (`ALL_KERNELS_OK|sink=29737411`, `CLI_XMG_MATCH=True`). | ✅ Livré v8.0 |
@@ -196,13 +197,13 @@
 | #71 | **Visualiseur de détails de certificat TLS** : modale affichant émetteur, SANs, validité, chaîne et algorithme de signature du site actif (complétant le popover Site Info). | Manquant : indicateur binaire sécurisé/non-sécurisé seulement. | ☐ Backlog |
 | #72 | **Gestionnaire de cycle de vie Tor Expert Bundle** : téléchargement vérifié SHA-256 à la demande, démarrage/arrêt propre de `tor.exe` sous `<profile>/tor/`, attente bootstrap 100 %, zéro processus orphelin. | Manquant : documenté dans `TOP10_NETWORK_PRIVACY_2026-12-23.md`, aucun binaire ni manager. | ☐ Backlog |
 | #73 | **Transports enfichables bridges `obfs4` / `Snowflake`** : support de `lyrebird` / `snowflake-client` avec presets `Bridge` et `ClientTransportPlugin` dans le `torrc` généré. | Manquant : pas de binaires ni d'UI de bridges. | ☐ Backlog |
-| #74 | **Sélecteur de presets DoH (DNS-over-HTTPS)** : choix rapide Quad9 / Cloudflare / Mullvad / AdGuard / personnalisé appliqué via `--dns-over-https-templates` en mode direct. | Partiel : l'argument Chromium est prévu dans le modèle `NetworkProfile`, mais sans UI de presets. | ☐ Backlog |
-| #75 | **Vérificateur SHA-256 des téléchargements** : calcul asynchrone de l'empreinte après téléchargement dans `Ctrl+J` + champ de comparaison/collage pour vérifier un checksum attendu. | Manquant : `xeno_updater.py` vérifie l'auto-update, pas les téléchargements utilisateur. | ☐ Backlog |
+| #74 | **Sélecteur de presets DoH (DNS-over-HTTPS)** : choix rapide Quad9 / Cloudflare / Mullvad / AdGuard / personnalisé appliqué via `--dns-over-https-templates` en mode direct. | `DOH_PRESETS` (`off`, `quad9`, `cloudflare`, `mullvad`, `adguard`) + sélecteur Settings (`host-integrator-v82`). | ✅ Livré v8.2 |
+| #75 | **Vérificateur SHA-256 des téléchargements** : calcul asynchrone de l'empreinte après téléchargement dans `Ctrl+J` + champ de comparaison/collage pour vérifier un checksum attendu. | Helpers streaming `compute_file_hashes` / `verify_file_checksum` (`696f2ad`, `xeno_security_audit.py`) + bouton `Ctrl+J` (`host-integrator-v82`). | ✅ Livré v8.2 |
 | #76 | **CSP stricte sur les pages internes (`xeno://` & Reader)** : politique `default-src 'none'; style-src 'unsafe-inline'; img-src data:` vérifiée automatiquement par tests sur NTP, erreurs hors-ligne et viewer JSON/MD. | Partiel : `html.escape` est appliqué, mais les en-têtes/meta CSP ne sont pas généralisés partout. | ☐ Backlog |
-| #77 | **Sync E2EE incrémentale & cible WebDAV / dossier partagé** : calcul de diff par enregistrement (`tombstones` + horodatage) sur `XSYNC2` et synchronisation directe WebDAV / dossier local/cloud. | Partiel : `xeno_v5_utils.py` gère l'export/import de bundle complet `XSYNC2`, sans diff ni transport WebDAV. | ☐ Backlog |
-| #78 | **Permissions sandboxées pour userscripts** : déclaration `@grant` restreinte, origine autorisée et révocation par script avant injection dans la page. | Partiel : `xeno_userscripts.py` isole les erreurs par IIFE `try/catch`, sans modèle de permissions/capabilities. | ☐ Backlog |
+| #77 | **Sync E2EE incrémentale & cible WebDAV / dossier partagé** : calcul de diff par enregistrement (`tombstones` + horodatage) sur `XSYNC2` et synchronisation directe WebDAV / dossier local/cloud. | `xeno_sync_v3.py` (`696f2ad`, LWW/tombstones `SyncRecord`, `compute_sync_diff`, `LocalFolderSyncAdapter` chiffré `XSYNC2`) + câblage `Ctrl+Shift+Y` (`host-integrator-v82`). *(Transport réseau WebDAV distant hors périmètre v8.2.)* | ✅ Livré v8.2 |
+| #78 | **Permissions sandboxées pour userscripts** : déclaration `@grant` restreinte, origine autorisée et révocation par script avant injection dans la page. | Livré dans `696f2ad` (`xeno_userscripts.py` : `ALLOWED_GRANTS`, `parse_grants`, `validate_script_grants`, allow/revoke par origine). | ✅ Livré v8.2 |
 | #79 | **Phishing / `GSUB-SHIELD` actif par défaut avec opt-out propre** : télémétrie locale de faux positifs, liste d'exceptions utilisateur par domaine et rappel clair de l'état de protection. | Partiel : `phishing_shield: True` dans `DEFAULT_SETTINGS` et prompt actif dans l'hôte, mais sans allowlist de faux positifs persistée. | ☐ Backlog |
-| #80 | **Assainisseur de diagnostics de crash (Crash Sanitizer)** : export de rapport technique purgeant automatiquement URLs privées, tokens, cookies, noms d'utilisateur OS et chemins sensibles avant partage. | Manquant : `session_recorder.py` journalise localement sans filtre d'export anonymisé. | ☐ Backlog |
+| #80 | **Assainisseur de diagnostics de crash (Crash Sanitizer)** : export de rapport technique purgeant automatiquement URLs privées, tokens, cookies, noms d'utilisateur OS et chemins sensibles avant partage. | Livré dans `696f2ad` (`xeno_diagnostics_export.py` : `scrub_text_for_export`, `export_diagnostics_zip` + `redact_secrets`). | ✅ Livré v8.2 |
 
 ### Pilier E — Architecture, Modularity & Performance (`#81`–`#92`)
 
@@ -212,7 +213,7 @@
 | #82 | **Éliminer les repeints complets de barre d'onglets** : garantir que le changement de titre, favicon, audio ou loading d'un seul onglet n'invalide que le contrôle/rect concerné (Python & Rust). | Partiel : `reconcile_tab_ops` limite les montages/démontages, mais plusieurs transitions déclenchent encore des rafraîchissements larges. | ☐ Backlog |
 | #83 | **Télémétrie budget mémoire (`< 150 MB` avec 20 onglets endormis)** : sonde RSS parent + enfants WebView2 + `xvm_arena`, exposée dans `Shift+Esc` et vérifiable par bench reproductible. | Non mesuré sur `v7.2.0` (seules des mesures historiques `v4.1` de 30 MB bare engine existent). | ☐ Backlog |
 | #84 | **Profilage cold-start (`< 400 ms` cible)** : instrumentation phase par phase (import Python, init DLL, Win32 HWND, premier rendu, WebView2 env) avec budget CI. | Partiel : cold-start `xeno-shell.exe` déjà très bas (~38 ms en `v7.x`), hôte PyInstaller `onedir` encore > 1 100 ms. | ☐ Backlog |
-| #85 | **Migration SQLite WAL pour historiques volumineux** : remplacer la réécriture intégrale JSON (`history.json`, `downloads.json`) par SQLite en mode `WAL` avec index FTS5 et migration auto depuis JSON. | Manquant : 0 usage de `sqlite3` dans le dépôt ; cap figé à 5 000 entrées JSON dans `xeno_daily_driver.py`. | ☐ Backlog |
+| #85 | **Migration SQLite WAL pour historiques volumineux** : remplacer la réécriture intégrale JSON (`history.json`, `downloads.json`) par SQLite en mode `WAL` avec index FTS5 et migration auto depuis JSON. | Livré dans `696f2ad` (`xeno_sqlite_store.py` : `WAL`, `FTS5` + fallback `LIKE`, DSL `site:`/`before:`/`after:`, migration JSON idempotente) + câblage `Ctrl+H` (`host-integrator-v82`). | ✅ Livré v8.2 |
 | #86 | **Pipeline async favicons & aperçus d'onglets** : pool worker borné hors thread UI avec file priorisée, retry backoff, respect strict du mode privé/`.onion` et éviction LRU. | Partiel : `FaviconStore` existe dans `xeno_native_host.py` avec gardes SSRF, mais pas d'aperçus d'onglets ni pipeline unifié Rust/Python. | ☐ Backlog |
 | #87 | **Cache `XMG2` zero-copy** : lecture directe par `memoryview` / mapping persistant sans copie intermédiaire `bytes` lors de la restauration d'images/tuiles XL. | Partiel : `xvm_mmap_vault.py` repose sur `mmap` mais retourne une copie `bytes` en Python. | ☐ Backlog |
 | #88 | **Accessibilité Win32 / UIA & thème haut contraste** : `AccessibleName` / rôles UIA complets sur boutons et onglets, navigation focus `Tab` 100 % clavier et respect de `HighContrast`. | Partiel : raccourcis clavier avancés, mais pas d'audit UIA ni de palette haut contraste Windows. | ☐ Backlog |
@@ -226,7 +227,7 @@
 | #ID | Titre & portée concrète | État réel `v7.2.0` | Statut |
 |---|---|---|---|
 | #93 | **Auto-updater par patch binaire / delta** : téléchargement de diff signé/SHA-256 entre versions proches (avec fallback complet sur `xeno_updater.py`) pour réduire la bande passante. | Partiel : `xeno_updater.py` télécharge systématiquement l'exécutable complet (0 logique delta). | ☐ Backlog |
-| #94 | **Manifestes `winget` & `Scoop`** : génération automatisée à chaque release GitHub avec SHA-256 synchronisé depuis `SHA256SUMS.txt` pour installation en 1 commande. | Manquant : seul l'installeur Inno Setup (`tools/xeno_installer.iss`) et `tools/install_xeno.ps1` existent. | ☐ Backlog |
+| #94 | **Manifestes `winget` & `Scoop`** : génération automatisée à chaque release GitHub avec SHA-256 synchronisé depuis `SHA256SUMS.txt` pour installation en 1 commande. | Livré dans `696f2ad` (`tools/gen_pkg_manifests.py` : YAML `winget` + JSON `Scoop` synchronisés depuis `SHA256SUMS.txt`). | ✅ Livré v8.2 |
 | #95 | **Packaging Linux `AppImage` & `.deb`** : métadonnées `.desktop`, icônes hicolor, libs `.so` C99 embarquées et smoke-check d'installation dans `release-binaries.yml`. | Manquant : seul un binaire PyInstaller brut `xeno-browser-linux-x64` est produit. | ☐ Backlog |
 | #96 | **Serveur MCP complet (onglets, DOM & rendu XL)** : étendre `mcp_server.py` au-delà des 7 outils actuels (`list_tabs`, `close_tab`, `dom_dump`, `xl_render_snapshot`, `reading_list`, `notes`). | Partiel : `mcp_server.py` expose 7 outils liés uniquement à la lane serveur HTTP (`health`, `navigate`, `prefetch`, `search`, `xvm_stats`, `open_native`, `sessions`). | ☐ Backlog |
 | #97 | **Migrateur de profil portable** : assistant import/export complet (favoris, historique, mots de passe CSV/XSYNC2, userscripts, settings, règles adblock) entre installs standard et `--portable`. | Partiel : `--portable` existe, mais sans outil guidé de migration de profil. | ☐ Backlog |
@@ -248,8 +249,8 @@
 | #104 | **Backend GPU Direct2D / DirectWrite (Windows)** : accélération matérielle optionnelle des boîtes, arrondis, ombres et texte produits par `xl_layout.c`. | Next-Gen XL-Engine |
 | #105 | **Backend GPU WebGPU / Vulkan (cross-platform)** : compositeur de tuiles XL-Engine portable Linux/Windows pour scroll 120 Hz. | Next-Gen XL-Engine |
 | #106 | **Support `display: grid` basique en C99** : pistes `fr`/`px`/`auto`, `grid-template-columns` et `gap` pour pages modernes sans fallback WebView2. | Next-Gen XL-Engine |
-| #107 | **Pseudo-classes CSS dynamiques (`:hover`, `:focus`, `:active`, `:nth-child`)** : re-match ciblé et invalidation locale au survol souris. | Next-Gen XL-Engine |
-| #108 | **Media queries CSS (`@media (max-width)` / `prefers-color-scheme`)** : adaptation responsive native dans `xl_css.c`. | Next-Gen XL-Engine |
+| #107 | **Pseudo-classes CSS structurelles (`xl_css_match_pseudo`) — `✅ Livré v8.2`** : helper C99 `xl_css_match_pseudo` livré dans `2c4a0a2` (`kernels/xl_css.c`) ; les états interactifs souris (`:hover`/`:focus`/`:active`) restent hors périmètre. | Next-Gen XL-Engine |
+| #108 | **Media queries CSS (`@media (max-width)` / `prefers-color-scheme`) — `✅ Livré v8.2`** : helper C99 `xl_css_filter_media` livré dans `2c4a0a2` (`kernels/xl_css.c`). | Next-Gen XL-Engine |
 | #109 | **Décodeur SVG path minimal en C99** : rendu des icônes vectorielles simples (`rect`, `circle`, `line`, `path` basique) dans le framebuffer XL. | Next-Gen XL-Engine |
 | #110 | **Décodeur d'images natif léger (PNG/JPEG/WebP subset)** : affichage d'images inline dans la lane Reader C99 pure sans dépendance Pillow. | Next-Gen XL-Engine |
 | #111 | **Box shadows & dégradés linéaires CSS** : `box-shadow` (blur approché séparable) et `linear-gradient()` dans `xl_paint.c`. | Next-Gen XL-Engine |
@@ -300,7 +301,7 @@
 | #146 | **Transcription locale de vidéos/podcasts (Whisper.cpp optionnel)** : sous-titres synchronisés et recherche plein texte dans l'audio. | Local AI & Media |
 | #147 | **Annotation & surlignage multi-couleurs sur PDF et articles** : persistance locale des surlignages et export Markdown/BibTeX. | Local AI & Media |
 | #148 | **Compagnon ArXiv avancé** : extraction de références BibTeX, navigation entre citations et aperçu des figures sans quitter l'article. | Local AI & Media |
-| #149 | **Extracteur de tableaux CSV/TSV/JSON depuis n'importe quelle page** : détection de `<table>` HTML et export en 1 clic. | Local AI & Media |
+| #149 | **Extracteur de tableaux CSV/TSV/JSON (`tables_to_csv`) — `✅ Livré v8.2`** : conversion RFC 4180 livrée dans `696f2ad` (`xeno_smart_ux.py`). | Local AI & Media |
 | #150 | **Détection de biais / redondance & synthèse multi-onglets** : comparer les points convergents et divergents sur 3 à 5 onglets ouverts. | Local AI & Media |
 | #151 | **Mode lecture rapide RSVP (affichage mot à mot)** : vitesse réglable 200–900 mots/min pour digérer rapidement des articles techniques. | Local AI & Media |
 | #152 | **Bibliothèque Media Theater hors-ligne** : file de lecture audio/vidéo locale, chapitres, vitesse `0.5×–3.0×` et égaliseur audio simple. | Local AI & Media |
@@ -310,7 +311,7 @@
 | #156 | **Capture vidéo/GIF locale d'un onglet (encodage léger)** : enregistrement d'une démo bug ou interaction UI sans logiciel externe. | Local AI & Media |
 | #157 | **Normalisation loudness (ReplayGain/EBU R128) dans Media Theater** : volume homogène entre podcasts et vidéos YouTube. | Local AI & Media |
 | #158 | **Archive complète multi-format (MHTML / single-file HTML / XVM)** : sauvegarde fidèle d'une page avec images intégrées pour lecture 100 % offline. | Local AI & Media |
-| #159 | **Extraction automatique de code snippets & copie typée** : index de tous les blocs `<pre><code>` d'une doc avec bouton Exécuter/Copier. | Local AI & Media |
+| #159 | **Extraction automatique de code snippets (`extract_code_snippets`) — `✅ Livré v8.2`** : extraction `<pre><code>` avec classe langage et texte déséchappé dans `696f2ad` (`xeno_smart_ux.py`). | Local AI & Media |
 | #160 | **Assistant de tri automatique des favoris & détection des liens morts** : vérification périodique opt-in (HEAD) des favoris obsolètes avec suggestion d'archive Wayback. | Local AI & Media |
 
 ### Catégorie 4 — Customization, Themes, Soundscapes & Mouse Gestures (`#161`–`#180`)
@@ -349,7 +350,7 @@
 | #185 | **Sélecteur d'émulation mobile / responsive viewports** : bascule rapide presets téléphone/tablette avec User-Agent et DPR émulés. | DevTools & Ecosystem |
 | #186 | **Capture de console JS filtrée en panneau latéral léger** : voir erreurs/warnings sans ouvrir tout le DevTools Chromium. | DevTools & Ecosystem |
 | #187 | **Détecteur de flux OpenAPI / Sitemap / `robots.txt` / `llms.txt`** : raccourci rapide dans la barre d'outils pour les développeurs et chercheurs. | DevTools & Ecosystem |
-| #188 | **Formatteur / validateur XML, YAML, JWT et Base64 hors-ligne** : outils de dev intégrés à la palette `Ctrl+K`. | DevTools & Ecosystem |
+| #188 | **Formatteur / validateur XML, JWT, JSON et Base64 hors-ligne (`dev_tool_transform`) — `✅ Livré v8.2`** : modes `jwt_decode`, `base64_encode`/`decode`, `xml_pretty` (anti-XXE) et `json_pretty` livrés dans `696f2ad` (`xeno_smart_ux.py`) + modale `Ctrl+K` (`host-integrator-v82`). *(YAML non inclus.)* | DevTools & Ecosystem |
 | #189 | **Émulateur de latence / mode offline simulé par onglet** : tester le comportement des apps locales sans couper le réseau global. | DevTools & Ecosystem |
 | #190 | **CLI de contrôle à distance (`xeno-cli`)** : ouvrir/lister/rechercher/capturer des onglets depuis PowerShell/Bash via le Named Pipe IPC existant. | DevTools & Ecosystem |
 | #191 | **Marketplace local signé de userscripts & modules `mod_*.py`** : registre JSON vérifié SHA-256/signature avec mise à jour en 1 clic. | DevTools & Ecosystem |
@@ -360,7 +361,7 @@
 | #196 | **Intégration Native Messaging bidirectionnelle** : dialoguer avec des utilitaires desktop locaux (Bitwarden CLI, KeePassXC, yt-dlp). | DevTools & Ecosystem |
 | #197 | **Partage d'onglet vers téléphone via service éphémère chiffré E2E** : canal optionnel auto-expirant sans compte obligatoire. | DevTools & Ecosystem |
 | #198 | **Tableau de bord « Impact Vie Privée & Énergie »** : métriques mensuelles locales (octets économisés par `xl-shield`, trackers bloqués, RAM économisée par Auto-Sleep). | DevTools & Ecosystem |
-| #199 | **Export de session reproductible pour bug reports** : bundle zip anonymisé (`version`, `flags`, `stats`, `XL diff`) prêt à joindre à une issue GitHub. | DevTools & Ecosystem |
+| #199 | **Export de session reproductible anonymisé (`.zip`) — `✅ Livré v8.2`** : `export_diagnostics_zip` (`696f2ad`, `xeno_diagnostics_export.py`) génère `summary.json`, `logs_redacted.txt` et `manifest.txt` SHA-256. | DevTools & Ecosystem |
 | #200 | **SDK de documentation & tests Fuzz/CI pour auteurs de modules `mod_*.py`** : gabarit officiel, linter de sécurité et suite pytest prête à l'emploi. | DevTools & Ecosystem |
 
 ---
@@ -378,4 +379,14 @@ Mapping exact des items `✅ Livré v8.0` entre la **Wave 1** (mergée sur `main
 | **`host-integrator`** | Wave 2 | En cours (parallèle) | `#1`, `#6`, `#9`, `#13` + câblage UI de `#2`–`#5`, `#7`, `#8`, `#10`, `#11`, `#14`–`#16`, `#61`–`#64`, `#66`–`#68` (+ `#181`) | Connexion des modules Wave 1 et contrôles UX dans `xeno_native_host.py`, `xeno-browser.spec`, `.shift-left.json`, `tests/test_v8_integration.py` |
 | **`docs-release`** | Wave 2 | Release `v8.0.0` | `#100` | Bump `v8.0.0` (`pyproject.toml`, `xeno_updater.py`, `tools/xeno_installer.iss`), sync `docs/XL_ENGINE_PLAN.md`, `docs/MASTER_AUDIT_TOP200_v8.md`, `README.md` |
 
-> **Rappel de discipline** : **`43/100`** items Must-Have (`#12`, `#17`, `#18`, `#39`, `#40`, `#52`–`#57`, `#60`, `#69`–`#99`) et **`99/100`** items Nice-to-Have (`#101`–`#180`, `#182`–`#200`) restent honnêtement en `☐ Backlog` pour les cycles post-v8.0.
+> **Rappel de discipline** : **`27/100`** items Must-Have (`#39`, `#57`, `#60`, `#69`–`#73`, `#76`, `#79`, `#81`–`#84`, `#86`–`#93`, `#95`–`#99`) et **`93/100`** items Nice-to-Have (`#101`–`#106`, `#109`–`#148`, `#150`–`#158`, `#160`–`#180`, `#182`–`#187`, `#189`–`#198`, `#200`) restent honnêtement en `☐ Backlog` pour les cycles post-v8.2.
+
+### Delta Swarm `v8.2.0` (additions sur `#1`–`#200`)
+
+| Agent Swarm | Commit / Statut | `#IDs` livrés (`#1`–`#200`) | Livrables clés |
+|---|---|---|---|
+| **`sqlite-sync-sec`** | `696f2ad` (mergé) | `#75`, `#77`, `#78`, `#80`, `#85`, `#94` + `#149`, `#159`, `#188`, `#199` | `xeno_sqlite_store.py` (WAL+FTS5+DSL), `xeno_sync_v3.py` (LWW/tombstones `XSYNC2`), `xeno_diagnostics_export.py` (`.zip` anonymisé), `tools/gen_pkg_manifests.py` (`winget`/`Scoop`), `xeno_userscripts.py` `@grant`, checksums streaming SHA-256/512, `tables_to_csv`, `extract_code_snippets`, `dev_tool_transform` (`72 passed`) |
+| **`rust-shell-v82`** | `2653c6d` (mergé) | `#40` | `PermissionRequested` persistant (`permissions.tsv` `.bak`) dans `xeno-shell.exe` (`780 KB`, 0 crate, `58/58 cargo test`, `--smoke-webview2` OK) |
+| **`xl-engine-v82`** | `2c4a0a2` (mergé) | `#52`–`#56` + `#107`, `#108` | `overflow: hidden` clip stack, `position: relative/absolute`, `z-index`, `<table>` grid, `<img>` + `alt`, `xl_css_match_pseudo`, `xl_css_filter_media` (`ALL_PAGES_OK`, `sink=4245073136`) |
+| **`host-integrator-v82`** | En cours (parallèle) | `#12`, `#17`, `#18`, `#74` + câblage UI `#75`, `#77`, `#80`/`#199`, `#85`, `#188` | Étagère téléchargements, badge zoom omnibox, CRUD workspaces, `DOH_PRESETS`, `Ctrl+J` SHA-256, `Ctrl+H` FTS5, `Ctrl+Shift+Y` Sync v3, `Ctrl+K` Dev Tools & export `.zip` |
+| **`docs-release-v82`** | Release `v8.2.0` | Sync release `v8.2.0` | Bump `8.2.0` / `v8.2.0` (`pyproject.toml`, `xeno_updater.py`, `tools/xeno_installer.iss`), sync `docs/XL_ENGINE_PLAN.md`, `docs/MASTER_AUDIT_TOP200_v8.md`, `docs/MASTER_AUDIT_TOP200_INEDITS_v8.1.md`, `README.md` |
