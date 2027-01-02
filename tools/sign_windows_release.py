@@ -32,11 +32,18 @@ def _validate_timestamp_url(url: str) -> str:
 
 
 def _find_powershell() -> Optional[str]:
-    for cand in ("powershell.exe", "pwsh.exe", "powershell", "pwsh"):
+    for cand in ("pwsh.exe", "powershell.exe", "pwsh", "powershell"):
         found = shutil.which(cand)
         if found:
             return found
     return None
+
+
+def _clean_ps_env(extra: Dict[str, str]) -> Dict[str, str]:
+    """Build a clean PowerShell subprocess env without cross-version PSModulePath pollution."""
+    env = {k: v for k, v in os.environ.items() if k.lower() != "psmodulepath"}
+    env.update(extra)
+    return env
 
 
 def _is_windows() -> bool:
@@ -124,8 +131,7 @@ def verify_authenticode_signature(
         "Timestamper = if ($null -ne $sig -and $sig.TimeStamperCertificate) { [string]$sig.TimeStamperCertificate.Subject } else { '' } "
         "} | ConvertTo-Json -Compress"
     )
-    env = dict(os.environ)
-    env["XENO_SIGN_TARGET"] = str(target_path.resolve())
+    env = _clean_ps_env({"XENO_SIGN_TARGET": str(target_path.resolve())})
     proc = subprocess.run(
         [ps, "-NoProfile", "-NonInteractive", "-Command", script],
         capture_output=True,
@@ -212,11 +218,14 @@ def sign_with_pfx(
         "[PSCustomObject]@{ Status = [string]$res.Status; StatusMessage = [string]$res.StatusMessage } "
         "| ConvertTo-Json -Compress"
     )
-    env = dict(os.environ)
-    env["XENO_SIGN_TARGET"] = str(target_path.resolve())
-    env["XENO_SIGN_PFX"] = str(pfx_path.resolve())
-    env["XENO_SIGN_TS"] = ts
-    env["XENO_SIGN_PASS"] = pfx_password
+    env = _clean_ps_env(
+        {
+            "XENO_SIGN_TARGET": str(target_path.resolve()),
+            "XENO_SIGN_PFX": str(pfx_path.resolve()),
+            "XENO_SIGN_TS": ts,
+            "XENO_SIGN_PASS": pfx_password,
+        }
+    )
     proc = subprocess.run(
         [ps, "-NoProfile", "-NonInteractive", "-Command", script],
         capture_output=True,
@@ -275,10 +284,13 @@ def sign_with_self_signed_dev(
         "Thumbprint = [string]$cert.Thumbprint "
         "} | ConvertTo-Json -Compress"
     )
-    env = dict(os.environ)
-    env["XENO_SIGN_TARGET"] = str(target_path.resolve())
-    env["XENO_SIGN_SUBJECT"] = str(subject)
-    env["XENO_SIGN_TS"] = ts
+    env = _clean_ps_env(
+        {
+            "XENO_SIGN_TARGET": str(target_path.resolve()),
+            "XENO_SIGN_SUBJECT": str(subject),
+            "XENO_SIGN_TS": ts,
+        }
+    )
     proc = subprocess.run(
         [ps, "-NoProfile", "-NonInteractive", "-Command", script],
         capture_output=True,

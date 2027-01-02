@@ -534,7 +534,7 @@ def test_sign_windows_release_cli_help_dry_run_and_verify(tmp_path: Path) -> Non
     )
     live_data = json.loads(live_verify.stdout)
     if os.name == "nt":
-        assert live_data["status"] in ("NotSigned", "UnknownError", "Valid", "NotSupportedFileFormat")
+        assert live_data["status"] in ("NotSigned", "UnknownError", "Valid", "NotSupportedFileFormat"), live_data
         real_dll = SIGN_CLI.parent.parent / "kernels" / "xl_browser.dll"
         if real_dll.is_file():
             real_verify = subprocess.run(
@@ -544,6 +544,6 @@ def test_sign_windows_release_cli_help_dry_run_and_verify(tmp_path: Path) -> Non
                 check=False,
             )
             real_data = json.loads(real_verify.stdout)
-            assert real_data["status"] in ("NotSigned", "Valid")
+            assert real_data["status"] in ("NotSigned", "Valid"), real_data
     else:
-        assert live_data["status"] == "UnsupportedPlatform"
+        assert live_data["status"] == "UnsupportedPlatform", live_data
