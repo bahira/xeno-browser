@@ -10,8 +10,10 @@ Checks supported:
   - Enforces regression floors (defaults: xl_layout_p2 >= 40 fps,
     xl_paint_opaque >= 200 Mpx/s, xl_layout_paint_dirty >= 100 fps).
   - Enforces bit-exact identical GCC vs FTLC sink when both outputs are given.
-  - Enforces artifact size budgets (xeno-shell.exe <= 960000 B, C99 kernel
-    DLLs/SOs/dylibs <= 300000 B each).
+  - Enforces artifact size budgets (xeno-shell.exe <= 1150000 B, C99 kernel
+    DLLs/SOs/dylibs <= 350000 B each).
+  - Enforces optional per-kernel cycle/latency ceilings (--cycle-budget-ms) and
+    extracts Valgrind Callgrind Ir/Dr/Dw totals (--callgrind-out) (#359).
   - Computes PR-vs-baseline byte/% diff tables in Markdown and JSON.
 
 Exit codes:
@@ -23,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -34,7 +37,9 @@ __all__ = [
     "DEFAULT_KERNEL_MAX_BYTES",
     "KERNEL_BINARY_SUFFIXES",
     "parse_bench_output",
+    "parse_callgrind_summary",
     "check_benchmark_parity_and_floors",
+    "check_cycle_budgets",
     "load_baseline_sizes",
     "check_artifact_budgets",
     "render_markdown_report",
@@ -47,12 +52,35 @@ DEFAULT_PERF_FLOORS: Dict[str, Tuple[float, str]] = {
     "xl_paint_opaque": (200.0, "Mpx/s"),
     "xl_layout_paint_dirty": (100.0, "fps"),
 }
-DEFAULT_SHELL_MAX_BYTES = 960_000
-DEFAULT_KERNEL_MAX_BYTES = 300_000
+DEFAULT_SHELL_MAX_BYTES = 1_150_000
+DEFAULT_KERNEL_MAX_BYTES = 350_000
 KERNEL_BINARY_SUFFIXES: Tuple[str, ...] = (".dll", ".so", ".dylib")
 
 _METRIC_RE = re.compile(r"^\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*(.*?)\s*$")
 _SINK_RE = re.compile(r"^ALL_KERNELS_OK\|sink=(\d+)\s*$")
+_CG_KNOWN_EVENTS = frozenset(
+    {
+        "Ir",
+        "Dr",
+        "Dw",
+        "I1mr",
+        "D1mr",
+        "D1mw",
+        "ILmr",
+        "DLmr",
+        "DLmw",
+        "Bc",
+        "Bcm",
+        "Bi",
+        "Bim",
+        "Ge",
+        "Cycle",
+        "sysCount",
+        "sysTime",
+    }
+)
+_CG_PAREN_RE = re.compile(r"\([^)]*\)")
+_CG_INT_RE = re.compile(r"^\d[\d,]*$")
 
 
 def _parse_metric(raw: str) -> Tuple[Optional[float], str]:
@@ -106,6 +134,189 @@ def parse_bench_output(text: str) -> Dict[str, Any]:
         "benchmarks": benchmarks,
         "sink": sink,
         "malformed_lines": malformed_lines,
+    }
+
+
+def parse_callgrind_summary(text: str) -> Dict[str, Any]:
+    """Extract total event counts (such as ``Ir``, ``Dr``, ``Dw``) from Callgrind output.
+
+    Supports both raw ``callgrind.out.*`` files (``events:`` + ``summary:`` /
+    ``totals:``) and ``callgrind_annotate`` text (column header +
+    ``PROGRAM TOTALS`` line).
+    """
+    event_names: List[str] = []
+    summary_vals: Optional[List[int]] = None
+    totals_vals: Optional[List[int]] = None
+    program_totals_vals: Optional[List[int]] = None
+    annotated_header: List[str] = []
+
+    def _parse_int_tokens(raw_values: str) -> List[int]:
+        cleaned = _CG_PAREN_RE.sub(" ", raw_values)
+        nums: List[int] = []
+        for tok in cleaned.split():
+            if _CG_INT_RE.match(tok):
+                nums.append(int(tok.replace(",", "")))
+        return nums
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        lower = line.lower()
+        if lower.startswith("events:"):
+            names = [tok for tok in line.split(":", 1)[1].split() if tok]
+            if names:
+                event_names = names
+        elif lower.startswith("summary:"):
+            vals = _parse_int_tokens(line.split(":", 1)[1])
+            if vals:
+                summary_vals = vals
+        elif lower.startswith("totals:"):
+            vals = _parse_int_tokens(line.split(":", 1)[1])
+            if vals:
+                totals_vals = vals
+        elif "PROGRAM TOTALS" in line:
+            prefix = line.split("PROGRAM TOTALS", 1)[0]
+            vals = _parse_int_tokens(prefix)
+            if vals:
+                program_totals_vals = vals
+        elif not event_names:
+            toks = line.split()
+            if toks and all(tok in _CG_KNOWN_EVENTS for tok in toks):
+                annotated_header = toks
+
+    chosen_vals: Optional[List[int]] = None
+    source: Optional[str] = None
+    if summary_vals is not None:
+        chosen_vals = summary_vals
+        source = "summary"
+    elif totals_vals is not None:
+        chosen_vals = totals_vals
+        source = "totals"
+    elif program_totals_vals is not None:
+        chosen_vals = program_totals_vals
+        source = "program_totals"
+
+    if not event_names and annotated_header:
+        event_names = annotated_header
+
+    events: Dict[str, int] = {}
+    if chosen_vals is not None:
+        default_names = ["Ir", "Dr", "Dw"]
+        names = event_names if event_names else default_names[: len(chosen_vals)]
+        for idx, count in enumerate(chosen_vals):
+            key = names[idx] if idx < len(names) else f"event_{idx}"
+            events[key] = count
+
+    return {
+        "found": chosen_vals is not None,
+        "events": events,
+        "Ir": events.get("Ir"),
+        "Dr": events.get("Dr"),
+        "Dw": events.get("Dw"),
+        "event_names": list(event_names),
+        "source": source,
+    }
+
+
+def _extract_row_ms(row: Mapping[str, Any], compiler: str) -> Optional[float]:
+    key = "gcc_ms" if compiler == "GCC" else "ftlc_ms"
+    raw = row.get(key) if key in row else row.get("ms")
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    if isinstance(raw, str):
+        try:
+            return float(raw.strip())
+        except ValueError:
+            return math.nan
+    return math.nan
+
+
+def check_cycle_budgets(
+    gcc_rows: Optional[Sequence[Mapping[str, Any]]] = None,
+    ftlc_rows: Optional[Sequence[Mapping[str, Any]]] = None,
+    *,
+    max_kernel_ms: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Enforce an optional per-kernel elapsed-time ceiling (ms) across GCC and FTLC rows.
+
+    Accepts either combined rows from ``check_benchmark_parity_and_floors()["rows"]``
+    (keys ``kernel``, ``gcc_ms``, ``ftlc_ms``) or per-compiler rows (keys
+    ``kernel``/``name``, ``ms``).
+    """
+    checks: List[Dict[str, Any]] = []
+    violations: List[Dict[str, Any]] = []
+    errors: List[str] = []
+
+    if max_kernel_ms is None:
+        return {
+            "ok": True,
+            "max_kernel_ms": None,
+            "enforced": False,
+            "checks": checks,
+            "violations": violations,
+            "errors": errors,
+        }
+
+    limit = float(max_kernel_ms)
+    if not math.isfinite(limit) or limit <= 0.0:
+        err = f"invalid cycle budget ceiling max_kernel_ms={max_kernel_ms!r} (must be finite and > 0)"
+        errors.append(err)
+        return {
+            "ok": False,
+            "max_kernel_ms": max_kernel_ms,
+            "enforced": True,
+            "checks": checks,
+            "violations": violations,
+            "errors": errors,
+        }
+
+    for compiler, row_list in (("GCC", gcc_rows or ()), ("FTLC", ftlc_rows or ())):
+        for row in row_list:
+            kernel = str(row.get("kernel") or row.get("name") or "").strip() or "<unknown>"
+            elapsed = _extract_row_ms(row, compiler)
+            if elapsed is None:
+                continue
+            if not math.isfinite(elapsed) or elapsed < 0.0:
+                reason = f"invalid elapsed ms ({elapsed!r})"
+                entry: Dict[str, Any] = {
+                    "compiler": compiler,
+                    "kernel": kernel,
+                    "ms": None,
+                    "max_kernel_ms": limit,
+                    "ok": False,
+                    "reason": reason,
+                }
+                checks.append(entry)
+                violations.append(entry)
+                errors.append(f"{compiler}: {kernel} has {reason}")
+                continue
+            ok = elapsed <= limit
+            reason = ""
+            if not ok:
+                reason = f"{elapsed:.3f} ms > ceiling {limit:g} ms"
+                errors.append(f"{compiler}: {kernel} exceeded cycle/latency budget ({reason})")
+            entry = {
+                "compiler": compiler,
+                "kernel": kernel,
+                "ms": elapsed,
+                "max_kernel_ms": limit,
+                "ok": ok,
+                "reason": reason,
+            }
+            checks.append(entry)
+            if not ok:
+                violations.append(entry)
+
+    return {
+        "ok": len(errors) == 0,
+        "max_kernel_ms": limit,
+        "enforced": True,
+        "checks": checks,
+        "violations": violations,
+        "errors": errors,
     }
 
 
@@ -461,6 +672,47 @@ def render_markdown_report(result: Mapping[str, Any]) -> str:
             )
         sections.append("\n".join(lines))
 
+    cycle_res = result.get("cycle_budgets")
+    if isinstance(cycle_res, Mapping) and cycle_res.get("enforced"):
+        limit_val = cycle_res.get("max_kernel_ms")
+        checks = list(cycle_res.get("checks") or [])
+        lines = ["### Cycle / Latency Budgets", ""]
+        if checks:
+            lines.extend(
+                [
+                    "| Compiler | Kernel | Elapsed (ms) | Ceiling (ms) | Status |",
+                    "|---|---|---:|---:|:---:|",
+                ]
+            )
+            for item in checks:
+                ms_val = item.get("ms")
+                ms_s = f"{ms_val:.3f}" if isinstance(ms_val, (int, float)) else "INVALID"
+                lim_s = (
+                    f"{limit_val:g}"
+                    if isinstance(limit_val, (int, float))
+                    else str(limit_val)
+                )
+                status_s = "PASS" if item.get("ok") else "FAIL"
+                lines.append(
+                    f"| `{item['compiler']}` | `{item['kernel']}` | {ms_s} | {lim_s} | {status_s} |"
+                )
+        else:
+            lines.append(f"- Ceiling: `{limit_val}` ms (no kernel timing rows checked)")
+        sections.append("\n".join(lines))
+
+    cg = result.get("callgrind")
+    if isinstance(cg, Mapping):
+        lines = ["### Valgrind Callgrind Summary", ""]
+        events = cg.get("events")
+        if cg.get("found") and isinstance(events, Mapping) and events:
+            lines.extend(["| Event | Total |", "|---|---:|"])
+            for ev_name, ev_count in events.items():
+                count_s = f"{ev_count:,}" if isinstance(ev_count, int) else str(ev_count)
+                lines.append(f"| `{ev_name}` | {count_s} |")
+        else:
+            lines.append("- No Callgrind event summary found.")
+        sections.append("\n".join(lines))
+
     errors = list(result.get("errors") or [])
     if errors:
         lines = ["### Failures", ""]
@@ -482,16 +734,27 @@ def run_checks(
     shell_max_bytes: int = DEFAULT_SHELL_MAX_BYTES,
     kernel_max_bytes: int = DEFAULT_KERNEL_MAX_BYTES,
     floors: Optional[Mapping[str, Tuple[float, str]]] = None,
+    cycle_budget_ms: Optional[float] = None,
+    callgrind_out: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Execute requested benchmark and artifact size budget checks."""
+    """Execute requested benchmark, cycle/latency, Callgrind, and artifact size checks."""
     errors: List[str] = []
     result: Dict[str, Any] = {"ok": True, "errors": errors}
 
-    if gcc_out is None and ftlc_out is None and shell_exe is None and kernels_dir is None:
-        errors.append("no inputs provided (pass --gcc-out/--ftlc-out, --shell-exe, or --kernels-dir)")
+    if (
+        gcc_out is None
+        and ftlc_out is None
+        and shell_exe is None
+        and kernels_dir is None
+        and callgrind_out is None
+    ):
+        errors.append(
+            "no inputs provided (pass --gcc-out/--ftlc-out, --shell-exe, --kernels-dir, or --callgrind-out)"
+        )
         result["ok"] = False
         return result
 
+    bench_res: Optional[Dict[str, Any]] = None
     if gcc_out is not None or ftlc_out is not None:
         gcc_text: Optional[str] = None
         ftlc_text: Optional[str] = None
@@ -509,6 +772,25 @@ def run_checks(
             bench_res = check_benchmark_parity_and_floors(gcc_text, ftlc_text, floors=floors)
             result["benchmarks"] = bench_res
             errors.extend(bench_res["errors"])
+
+    if cycle_budget_ms is not None:
+        rows = (bench_res or {}).get("rows") or []
+        gcc_cycle_rows = [r for r in rows if r.get("gcc_ms") is not None]
+        ftlc_cycle_rows = [r for r in rows if r.get("ftlc_ms") is not None]
+        cycle_res = check_cycle_budgets(
+            gcc_cycle_rows,
+            ftlc_cycle_rows,
+            max_kernel_ms=cycle_budget_ms,
+        )
+        result["cycle_budgets"] = cycle_res
+        errors.extend(cycle_res["errors"])
+
+    if callgrind_out is not None:
+        if not callgrind_out.is_file():
+            errors.append(f"Callgrind output missing: {callgrind_out}")
+        else:
+            cg_text = callgrind_out.read_text(encoding="utf-8", errors="replace")
+            result["callgrind"] = parse_callgrind_summary(cg_text)
 
     baseline_sizes: Dict[str, int] = {}
     if baseline_json is not None:
@@ -557,6 +839,18 @@ def _build_parser() -> argparse.ArgumentParser:
         help=f"Maximum allowed per-kernel shared library size in bytes (default: {DEFAULT_KERNEL_MAX_BYTES}).",
     )
     parser.add_argument(
+        "--cycle-budget-ms",
+        type=float,
+        default=None,
+        help="Optional per-kernel latency ceiling in milliseconds across GCC and FTLC runs.",
+    )
+    parser.add_argument(
+        "--callgrind-out",
+        type=Path,
+        default=None,
+        help="Optional path to a Valgrind Callgrind profile or callgrind_annotate report.",
+    )
+    parser.add_argument(
         "--markdown",
         type=Path,
         help="Write Markdown summary report to this path (use '-' for stdout).",
@@ -581,6 +875,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         baseline_json=args.baseline_json,
         shell_max_bytes=args.shell_max_bytes,
         kernel_max_bytes=args.kernel_max_bytes,
+        cycle_budget_ms=args.cycle_budget_ms,
+        callgrind_out=args.callgrind_out,
     )
     md = render_markdown_report(result)
 

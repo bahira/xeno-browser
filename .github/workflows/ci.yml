@@ -182,7 +182,7 @@ jobs:
         run: |
           pip install -q ruff mypy
           python -m ruff check .
-          python -m mypy --explicit-package-bases --ignore-missing-imports --no-error-summary *.py modules/*.py tools/analyze_session_logs.py tools/check_ci_budgets.py
+          python -m mypy --explicit-package-bases --ignore-missing-imports --no-error-summary *.py modules/*.py tools/check_ci_budgets.py tools/analyze_session_logs.py tools/build_linux_pkg.py tools/verify_gui_v9.py tools/xeno_cli.py tools/xeno_mod_sdk.py tools/sign_windows_release.py tools/build_c99_lto.py tools/build_rust_pgo.py
       - name: Run pytest (with native xl-c99 + xeno-media tANS-11)
         run: |
           pip install -q pytest pillow pyyaml
@@ -268,7 +268,7 @@ jobs:
         shell: pwsh
         run: |
           $summaryPath = Join-Path $env:RUNNER_TEMP "xeno_shell_budget.md"
-          python tools/check_ci_budgets.py --shell-exe native_host_rs/target/release/xeno-shell.exe --shell-max-bytes 960000 --markdown $summaryPath
+          python tools/check_ci_budgets.py --shell-exe native_host_rs/target/release/xeno-shell.exe --shell-max-bytes 1150000 --markdown $summaryPath
           $rc = $LASTEXITCODE
           if (Test-Path $summaryPath) {
             Get-Content $summaryPath

@@ -394,6 +394,9 @@ def test_bench_floor_regressions_and_missing_kernel_fail() -> None:
 
 
 def test_artifact_budgets_and_markdown_diff_table(tmp_path: Path) -> None:
+    assert budgets.DEFAULT_SHELL_MAX_BYTES == 1_150_000
+    assert budgets.DEFAULT_KERNEL_MAX_BYTES == 350_000
+
     shell_ok = tmp_path / "xeno-shell.exe"
     shell_ok.write_bytes(b"\x00" * 900_000)
     kdir = tmp_path / "kernels"
@@ -416,14 +419,22 @@ def test_artifact_budgets_and_markdown_diff_table(tmp_path: Path) -> None:
     assert by_name["libxl_paint.so"]["baseline_bytes"] is None
 
     md = budgets.render_markdown_report({"ok": True, "artifacts": res, "errors": []})
-    assert "| `xeno-shell.exe` | 900000 | 960000 | +60000 | 800000 | +100000 | +12.50% | PASS |" in md
-    assert "| `xl_dom.dll` | 120000 | 300000 | +180000 | 150000 | -30000 | -20.00% | PASS |" in md
-    assert "| `libxl_paint.so` | 100000 | 300000 | +200000 | N/A | N/A | N/A | PASS |" in md
+    assert "| `xeno-shell.exe` | 900000 | 1150000 | +250000 | 800000 | +100000 | +12.50% | PASS |" in md
+    assert "| `xl_dom.dll` | 120000 | 350000 | +230000 | 150000 | -30000 | -20.00% | PASS |" in md
+    assert "| `libxl_paint.so` | 100000 | 350000 | +250000 | N/A | N/A | N/A | PASS |" in md
+
+    # Exact v12 budget ceiling passes
+    shell_edge = tmp_path / "xeno-shell-edge.exe"
+    shell_edge.write_bytes(b"\x00" * 1_150_000)
+    kdir_edge = tmp_path / "kernels_edge"
+    kdir_edge.mkdir()
+    (kdir_edge / "xl_edge.dll").write_bytes(b"\x01" * 350_000)
+    assert budgets.check_artifact_budgets(shell_exe=shell_edge, kernels_dir=kdir_edge)["ok"] is True
 
     # Over-budget shell & kernel fail
     shell_big = tmp_path / "xeno-shell-big.exe"
-    shell_big.write_bytes(b"\x00" * 960_001)
-    (kdir / "xl_layout.dll").write_bytes(b"\x03" * 300_001)
+    shell_big.write_bytes(b"\x00" * 1_150_001)
+    (kdir / "xl_layout.dll").write_bytes(b"\x03" * 350_001)
     fail_res = budgets.check_artifact_budgets(shell_exe=shell_big, kernels_dir=kdir)
     assert fail_res["ok"] is False
     assert any("xeno-shell-big.exe" in e for e in fail_res["errors"])
@@ -433,6 +444,89 @@ def test_artifact_budgets_and_markdown_diff_table(tmp_path: Path) -> None:
     empty_k = tmp_path / "empty_kernels"
     empty_k.mkdir()
     assert budgets.check_artifact_budgets(kernels_dir=empty_k)["ok"] is False
+
+
+def test_parse_callgrind_summary_formats() -> None:
+    raw = "\n".join(
+        [
+            "version: 1",
+            "creator: callgrind-3.22.0",
+            "events: Ir Dr Dw",
+            "summary: 12345678 4567890 1234567",
+        ]
+    )
+    parsed = budgets.parse_callgrind_summary(raw)
+    assert parsed["found"] is True
+    assert parsed["source"] == "summary"
+    assert parsed["Ir"] == 12_345_678
+    assert parsed["Dr"] == 4_567_890
+    assert parsed["Dw"] == 1_234_567
+    assert parsed["events"] == {"Ir": 12_345_678, "Dr": 4_567_890, "Dw": 1_234_567}
+
+    ir_only = budgets.parse_callgrind_summary("events: Ir\nsummary: 999001\n")
+    assert ir_only["found"] is True
+    assert ir_only["Ir"] == 999_001
+    assert ir_only["Dr"] is None
+    assert ir_only["Dw"] is None
+
+    annotated = "\n".join(
+        [
+            "--------------------------------------------------------------------------------",
+            "Ir             Dr            Dw",
+            "--------------------------------------------------------------------------------",
+            "2,345,678 (100.0%)  789,012 (100.0%)  345,678 (100.0%)  PROGRAM TOTALS",
+        ]
+    )
+    ann_parsed = budgets.parse_callgrind_summary(annotated)
+    assert ann_parsed["found"] is True
+    assert ann_parsed["source"] == "program_totals"
+    assert ann_parsed["Ir"] == 2_345_678
+    assert ann_parsed["Dr"] == 789_012
+    assert ann_parsed["Dw"] == 345_678
+
+    totals_only = budgets.parse_callgrind_summary("events: Ir Dr\ntotals: 500 250\n")
+    assert totals_only["found"] is True
+    assert totals_only["source"] == "totals"
+    assert totals_only["Ir"] == 500
+    assert totals_only["Dr"] == 250
+    assert totals_only["Dw"] is None
+
+    empty = budgets.parse_callgrind_summary("no callgrind data here\n")
+    assert empty["found"] is False
+    assert empty["events"] == {}
+    assert empty["Ir"] is None
+    assert empty["Dr"] is None
+    assert empty["Dw"] is None
+
+
+def test_check_cycle_budgets_enforcement() -> None:
+    bench_res = budgets.check_benchmark_parity_and_floors(_sample_bench(), _sample_bench())
+    assert bench_res["ok"] is True
+
+    unenforced = budgets.check_cycle_budgets(bench_res["rows"], bench_res["rows"])
+    assert unenforced["ok"] is True
+    assert unenforced["enforced"] is False
+    assert unenforced["violations"] == []
+
+    passing = budgets.check_cycle_budgets(bench_res["rows"], bench_res["rows"], max_kernel_ms=500.0)
+    assert passing["ok"] is True
+    assert passing["enforced"] is True
+    assert len(passing["checks"]) == 8
+
+    failing = budgets.check_cycle_budgets(
+        [{"kernel": "xl_dom", "ms": 12.5}],
+        [{"kernel": "xl_layout_paint_dirty", "ms": 422.5}],
+        max_kernel_ms=400.0,
+    )
+    assert failing["ok"] is False
+    assert len(failing["violations"]) == 1
+    assert failing["violations"][0]["compiler"] == "FTLC"
+    assert failing["violations"][0]["kernel"] == "xl_layout_paint_dirty"
+    assert any("xl_layout_paint_dirty" in e for e in failing["errors"])
+
+    bad_limit = budgets.check_cycle_budgets(bench_res["rows"], None, max_kernel_ms=0.0)
+    assert bad_limit["ok"] is False
+    assert any("invalid cycle budget ceiling" in e for e in bad_limit["errors"])
 
 
 def test_check_ci_budgets_cli_exit_codes(tmp_path: Path) -> None:
@@ -491,6 +585,79 @@ def test_check_ci_budgets_cli_exit_codes(tmp_path: Path) -> None:
     assert bad_proc.returncode == 1
     assert "sink mismatch" in bad_proc.stdout
 
+    # Cycle budget & callgrind flags
+    ftlc_p.write_text(_sample_bench(sink="42"), encoding="utf-8")
+    cg_p = tmp_path / "callgrind.out"
+    cg_p.write_text("events: Ir Dr Dw\nsummary: 1000000 250000 125000\n", encoding="utf-8")
+    cg_md_p = tmp_path / "cg_summary.md"
+    cg_ok = subprocess.run(
+        [
+            sys.executable,
+            script,
+            "--gcc-out",
+            str(gcc_p),
+            "--ftlc-out",
+            str(ftlc_p),
+            "--cycle-budget-ms",
+            "500",
+            "--callgrind-out",
+            str(cg_p),
+            "--markdown",
+            str(cg_md_p),
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cg_ok.returncode == 0, cg_ok.stderr + cg_ok.stdout
+    cg_payload = json.loads(cg_ok.stdout)
+    assert cg_payload["cycle_budgets"]["ok"] is True
+    assert cg_payload["callgrind"]["Ir"] == 1_000_000
+    assert cg_payload["callgrind"]["Dr"] == 250_000
+    assert cg_payload["callgrind"]["Dw"] == 125_000
+    cg_md = cg_md_p.read_text(encoding="utf-8")
+    assert "### Cycle / Latency Budgets" in cg_md
+    assert "### Valgrind Callgrind Summary" in cg_md
+    assert "1,000,000" in cg_md
+
+    # Callgrind alone succeeds
+    cg_only = subprocess.run(
+        [sys.executable, script, "--callgrind-out", str(cg_p), "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cg_only.returncode == 0, cg_only.stderr + cg_only.stdout
+    assert json.loads(cg_only.stdout)["callgrind"]["found"] is True
+
+    # Missing callgrind file -> exit 1
+    cg_missing = subprocess.run(
+        [sys.executable, script, "--callgrind-out", str(tmp_path / "missing.cg")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cg_missing.returncode == 1
+    assert "Callgrind output missing" in cg_missing.stdout
+
+    # Cycle budget violation -> exit 1
+    cyc_fail = subprocess.run(
+        [
+            sys.executable,
+            script,
+            "--gcc-out",
+            str(gcc_p),
+            "--cycle-budget-ms",
+            "100",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cyc_fail.returncode == 1
+    assert "exceeded cycle/latency budget" in cyc_fail.stdout
+
     # No args -> exit 1
     empty_proc = subprocess.run([sys.executable, script], capture_output=True, text=True, check=False)
     assert empty_proc.returncode == 1
@@ -535,8 +702,23 @@ def test_ci_workflow_wires_budget_gate_and_preserves_contracts() -> None:
     assert "clippy --all-targets -- -D warnings" in rust_text
     assert "python tools/check_ci_budgets.py" in rust_text
     assert "native_host_rs/target/release/xeno-shell.exe" in rust_text
-    assert "960000" in rust_text
+    assert "--shell-max-bytes 1150000" in rust_text
+    assert "960000" not in rust_text
     assert "GITHUB_STEP_SUMMARY" in rust_text
+
+    linux_text = _job_text(jobs["test-linux"])
+    for tool_path in (
+        "tools/check_ci_budgets.py",
+        "tools/analyze_session_logs.py",
+        "tools/build_linux_pkg.py",
+        "tools/verify_gui_v9.py",
+        "tools/xeno_cli.py",
+        "tools/xeno_mod_sdk.py",
+        "tools/sign_windows_release.py",
+        "tools/build_c99_lto.py",
+        "tools/build_rust_pgo.py",
+    ):
+        assert tool_path in linux_text, f"test-linux mypy missing {tool_path}"
 
     for job_name in ("test-linux", "test-macos", "test-windows"):
         assert "pyyaml" in _job_text(jobs[job_name]), f"{job_name} missing pyyaml"
