@@ -1,5 +1,5 @@
 //! Native Win32 Obsidian Dark Multi-Workspace, Multi-Tab WebView2 Browser Shell.
-//! Full v8.1.0 daily-driver mastery in pure Rust + C99 COM + 7 static C99 kernels (zero Python, zero GIL).
+//! Full v8.2.0 daily-driver mastery in pure Rust + C99 COM + 7 static C99 kernels (zero Python, zero GIL).
 
 use std::collections::HashMap;
 use std::env;
@@ -7,10 +7,15 @@ use std::ffi::c_void;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
+use crate::ipc::{self, PipeMessage, PipeRequest, WM_IPC_CMD};
 use crate::kernels;
-use crate::store::{extract_host, now_unix_secs, Bookmark, HistoryEntry, SessionTab, ShellStore};
+use crate::store::{
+    extract_host, now_unix_secs, origin_key, permission_kind_label, Bookmark, HistoryEntry,
+    SessionTab, ShellStore,
+};
 use crate::tabs::{TabHit, TabStrip};
 #[cfg(feature_webview2)]
 use crate::webview2::{self, TabCreateCallbacks, WebViewEnv, WebViewTab};
@@ -41,6 +46,7 @@ const WM_PAINT: u32 = 0x000F;
 const WM_CLOSE: u32 = 0x0010;
 const WM_QUIT: u32 = 0x0012;
 const WM_ERASEBKGND: u32 = 0x0014;
+const WM_SETFONT: u32 = 0x0030;
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_CHAR: u32 = 0x0102;
 const WM_SYSKEYDOWN: u32 = 0x0104;
@@ -59,6 +65,7 @@ const WM_MBUTTONUP: u32 = 0x0208;
 const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_XBUTTONDOWN: u32 = 0x020B;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_DPICHANGED: u32 = 0x02E0;
 const WM_APPCOMMAND: u32 = 0x0319;
 const XBUTTON1: usize = 0x0001;
 const XBUTTON2: usize = 0x0002;
@@ -88,6 +95,7 @@ const VK_LEFT: usize = 0x25;
 const VK_UP: usize = 0x26;
 const VK_RIGHT: usize = 0x27;
 const VK_DOWN: usize = 0x28;
+const VK_DELETE: usize = 0x2E;
 const VK_0: usize = 0x30;
 const VK_1: usize = 0x31;
 const VK_9: usize = 0x39;
@@ -107,6 +115,7 @@ const VK_S: usize = 0x53;
 const VK_T: usize = 0x54;
 const VK_W: usize = 0x57;
 const VK_F5: usize = 0x74;
+const VK_F6: usize = 0x75;
 const VK_F11: usize = 0x7A;
 const VK_F12: usize = 0x7B;
 const VK_NUMPAD0: usize = 0x60;
@@ -117,6 +126,18 @@ const VK_OEM_COMMA: usize = 0xBC;
 const VK_OEM_MINUS: usize = 0xBD;
 const VK_OEM_2: usize = 0xBF;
 const VK_OEM_5: usize = 0xDC;
+
+const BM_GETCHECK: u32 = 0x00F0;
+const BM_SETCHECK: u32 = 0x00F1;
+const BST_CHECKED: usize = 1;
+const BS_AUTOCHECKBOX: u32 = 0x0003;
+const MB_YESNOCANCEL: u32 = 0x0003;
+const MB_ICONQUESTION: u32 = 0x0020;
+const MB_DEFBUTTON2: u32 = 0x0100;
+const IDYES: i32 = 6;
+const IDNO: i32 = 7;
+const FW_NORMAL: i32 = 400;
+const DEFAULT_CHARSET: u32 = 1;
 
 const EM_SETSEL: u32 = 0x00B1;
 const SRCCOPY: u32 = 0x00CC_0020;
@@ -189,12 +210,15 @@ const WORKSPACES: [(&str, &str, u32); 3] = [
     ("dev", "D", rgb(52, 211, 153)),
 ];
 
-const SHORTCUT_LINES: [&str; 22] = [
+const SHORTCUT_LINES: [&str; 25] = [
     "Ctrl+T              New tab",
     "Ctrl+Shift+N        New InPrivate tab [P]",
     "Ctrl+W              Close current tab",
     "Ctrl+Shift+T        Reopen closed tab",
     "Ctrl+Shift+H        Recently closed tabs picker (25)",
+    "Ctrl+Shift+Delete   Clear browsing data modal",
+    "Ctrl+Shift+P        Capture PNG screenshot",
+    "F6 / Alt+D          Cycle chrome focus / Select omnibox",
     "Shift+Esc           Native Tab Task Manager",
     "Ctrl+L              Focus address bar (calc + frecency)",
     "Ctrl+K              Command palette & actions",
@@ -431,6 +455,31 @@ extern "system" {
     ) -> i32;
     fn MonitorFromRect(lprc: *const Rect, dw_flags: u32) -> *mut c_void;
     fn GetMonitorInfoW(h_monitor: *mut c_void, lpmi: *mut MonitorInfo) -> i32;
+    fn GetDpiForWindow(hwnd: *mut c_void) -> u32;
+    fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+    #[cfg(feature_webview2)]
+    fn MessageBoxW(
+        hwnd: *mut c_void,
+        text: *const u16,
+        caption: *const u16,
+        utype: u32,
+    ) -> i32;
+    fn CreateFontW(
+        height: i32,
+        width: i32,
+        escapement: i32,
+        orientation: i32,
+        weight: i32,
+        italic: u32,
+        underline: u32,
+        strikeout: u32,
+        charset: u32,
+        out_precision: u32,
+        clip_precision: u32,
+        quality: u32,
+        pitch_and_family: u32,
+        face_name: *const u16,
+    ) -> *mut c_void;
     #[cfg(feature_webview2)]
     fn Sleep(ms: u32);
 }
@@ -1285,6 +1334,53 @@ enum PaletteTarget {
 enum PaletteAction {
     ToggleAdblockPause,
     OpenReader,
+    CaptureScreenshot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FocusZone {
+    Omnibox,
+    WebView,
+    TabStrip,
+}
+
+pub fn compute_dpi_scale(dpi_y: u16) -> f32 {
+    if dpi_y == 0 {
+        return 1.0;
+    }
+    ((dpi_y as f32) / 96.0).clamp(0.75, 4.0)
+}
+
+fn scale_px(px: i32, scale: f32) -> i32 {
+    ((px as f32) * scale).round().max(1.0) as i32
+}
+
+fn window_dpi_scale(hwnd: *mut c_void) -> f32 {
+    if hwnd.is_null() {
+        return 1.0;
+    }
+    compute_dpi_scale(unsafe { GetDpiForWindow(hwnd) } as u16)
+}
+
+fn next_focus_zone(cur: FocusZone, reverse: bool) -> FocusZone {
+    match (cur, reverse) {
+        (FocusZone::Omnibox, false) => FocusZone::WebView,
+        (FocusZone::WebView, false) => FocusZone::TabStrip,
+        (FocusZone::TabStrip, false) => FocusZone::Omnibox,
+        (FocusZone::Omnibox, true) => FocusZone::TabStrip,
+        (FocusZone::TabStrip, true) => FocusZone::WebView,
+        (FocusZone::WebView, true) => FocusZone::Omnibox,
+    }
+}
+
+pub fn screenshot_path(profile_dir: &Path, ts: u64) -> PathBuf {
+    profile_dir
+        .join("screenshots")
+        .join(format!("xeno_shot_{ts}.png"))
+}
+
+pub fn build_proxy_browser_args(proxy: &str) -> String {
+    format!("--proxy-server={proxy} --force-webrtc-ip-handling-policy=disable_non_proxied_udp")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1298,6 +1394,7 @@ enum ModalKind {
     ReadingList,
     Snapshots,
     DomainNotes,
+    ClearData,
 }
 
 struct ShellState {
@@ -1324,6 +1421,8 @@ struct ShellState {
     modal_s1: *mut c_void,
     modal_s2: *mut c_void,
     modal_s3: *mut c_void,
+    modal_checks: [*mut c_void; 6],
+    modal_status: *mut c_void,
     modal_refs: Vec<(usize, usize)>,
     reader_hwnd: *mut c_void,
     reader_scroll_y: f32,
@@ -1331,6 +1430,10 @@ struct ShellState {
     reader_html: String,
     edit_bg_brush: *mut c_void,
     modal_bg_brush: *mut c_void,
+    ui_font: *mut c_void,
+    dpi_scale: f32,
+    focus_zone: FocusZone,
+    ipc_rx: Option<Receiver<PipeMessage>>,
     strips: [TabStrip; 3],
     ws_idx: usize,
     split_tab_id: Option<u64>,
@@ -1414,6 +1517,8 @@ impl ShellState {
             modal_s1: ptr::null_mut(),
             modal_s2: ptr::null_mut(),
             modal_s3: ptr::null_mut(),
+            modal_checks: [ptr::null_mut(); 6],
+            modal_status: ptr::null_mut(),
             modal_refs: Vec::new(),
             reader_hwnd: ptr::null_mut(),
             reader_scroll_y: 0.0,
@@ -1421,6 +1526,10 @@ impl ShellState {
             reader_html: String::new(),
             edit_bg_brush: unsafe { CreateSolidBrush(rgb(10, 12, 18)) },
             modal_bg_brush: unsafe { CreateSolidBrush(rgb(13, 16, 23)) },
+            ui_font: ptr::null_mut(),
+            dpi_scale: 1.0,
+            focus_zone: FocusZone::WebView,
+            ipc_rx: None,
             strips: [s0, s1, s2],
             ws_idx: 0,
             split_tab_id: None,
@@ -1502,15 +1611,245 @@ impl ShellState {
         invalidate_bottom_bar(self.hwnd, self.width, self.height);
     }
 
+    fn tab_bar_h(&self) -> i32 {
+        scale_px(TAB_BAR_H, self.dpi_scale)
+    }
+
+    fn nav_bar_h(&self) -> i32 {
+        scale_px(NAV_BAR_H, self.dpi_scale)
+    }
+
+    fn bm_bar_h(&self) -> i32 {
+        scale_px(BM_BAR_H, self.dpi_scale)
+    }
+
+    fn find_bar_h(&self) -> i32 {
+        scale_px(FIND_BAR_H, self.dpi_scale)
+    }
+
+    fn status_bar_h(&self) -> i32 {
+        scale_px(STATUS_BAR_H, self.dpi_scale)
+    }
+
+    fn recreate_ui_font(&mut self) {
+        unsafe {
+            let h_px = -scale_px(13, self.dpi_scale);
+            let face = to_wide_nul("Segoe UI");
+            let new_font = CreateFontW(
+                h_px,
+                0,
+                0,
+                0,
+                FW_NORMAL,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                0,
+                0,
+                0,
+                0,
+                face.as_ptr(),
+            );
+            if new_font.is_null() {
+                return;
+            }
+            if !self.ui_font.is_null() {
+                DeleteObject(self.ui_font);
+            }
+            self.ui_font = new_font;
+            for h in [
+                self.url_edit,
+                self.find_edit,
+                self.pal_edit,
+                self.pal_list,
+                self.omni_list,
+            ] {
+                if !h.is_null() {
+                    SendMessageW(h, WM_SETFONT, new_font as usize, 1);
+                }
+            }
+        }
+    }
+
+    fn focus_omnibox(&mut self) {
+        self.focus_zone = FocusZone::Omnibox;
+        if !self.url_edit.is_null() {
+            unsafe {
+                SetFocus(self.url_edit);
+                SendMessageW(self.url_edit, EM_SETSEL, 0, -1);
+            }
+        }
+        invalidate_chrome(self.hwnd, self.width, self.chrome_h());
+    }
+
+    fn cycle_chrome_focus(&mut self, reverse: bool) {
+        self.focus_zone = next_focus_zone(self.focus_zone, reverse);
+        match self.focus_zone {
+            FocusZone::Omnibox => self.focus_omnibox(),
+            FocusZone::WebView => {
+                self.hide_omni();
+                unsafe { SetFocus(self.hwnd) };
+                #[cfg(feature_webview2)]
+                if let Some(aid) = self.strip().active_tab().map(|t| t.id) {
+                    if let Some(wvt) = self.wv_tabs.get(&aid) {
+                        wvt.focus();
+                    }
+                }
+                invalidate_chrome(self.hwnd, self.width, self.chrome_h());
+            }
+            FocusZone::TabStrip => {
+                self.hide_omni();
+                unsafe { SetFocus(self.hwnd) };
+                invalidate_chrome(self.hwnd, self.width, self.chrome_h());
+            }
+        }
+    }
+
+    fn capture_active_screenshot(&mut self) {
+        let dir = self.store.root_dir().join("screenshots");
+        if fs::create_dir_all(&dir).is_err() {
+            self.set_status_notice("Screenshot failed: could not create folder");
+            return;
+        }
+        let path = screenshot_path(self.store.root_dir(), now_unix_secs());
+        #[cfg(feature_webview2)]
+        {
+            let Some(aid) = self.strip().active_tab().map(|t| t.id) else {
+                self.set_status_notice("Screenshot failed: no active tab");
+                return;
+            };
+            let Some(wvt) = self.wv_tabs.get(&aid) else {
+                self.set_status_notice("Screenshot unavailable: WebView2 not ready");
+                return;
+            };
+            match wvt.capture_png(&path.to_string_lossy()) {
+                Ok(()) => {
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("xeno_shot.png");
+                    self.set_status_notice(&format!("Screenshot saved: {name}"));
+                }
+                Err(rc) => {
+                    self.set_status_notice(&format!("Screenshot failed (hr=0x{rc:08x})"));
+                }
+            }
+        }
+        #[cfg(not(feature_webview2))]
+        {
+            let _ = path;
+            self.set_status_notice("Screenshot unavailable without WebView2");
+        }
+    }
+
+    fn handle_ipc_requests(&mut self) {
+        let msgs: Vec<PipeMessage> = match self.ipc_rx.as_ref() {
+            Some(rx) => rx.try_iter().collect(),
+            None => return,
+        };
+        for msg in msgs {
+            let reply = match msg.req {
+                PipeRequest::LegacyOpenUrl(url) => {
+                    if !url.trim().is_empty() {
+                        self.open_new_tab(&url, false, true);
+                    }
+                    unsafe { SetForegroundWindow(self.hwnd) };
+                    "OK".to_owned()
+                }
+                PipeRequest::Cmd { op, arg } => self.exec_ipc_cmd(&op, &arg),
+                PipeRequest::Invalid => r#"{"ok":false,"error":"invalid"}"#.to_owned(),
+            };
+            let _ = msg.reply.send(reply);
+        }
+    }
+
+    fn exec_ipc_cmd(&mut self, op: &str, arg: &str) -> String {
+        match op {
+            "status" => {
+                let total_tabs: usize = self.strips.iter().map(|s| s.tabs().len()).sum();
+                format!(
+                    r#"{{"ok":true,"version":"8.2.0","ws":"{}","tabs":{total_tabs},"blocked":{}}}"#,
+                    ipc::json_escape(self.ws_id()),
+                    self.blocked_count
+                )
+            }
+            "list-tabs" => {
+                let mut entries = Vec::new();
+                for (wi, (wid, _, _)) in WORKSPACES.iter().enumerate() {
+                    let aidx = self.strips[wi].active_idx();
+                    for (ti, t) in self.strips[wi].tabs().iter().enumerate() {
+                        entries.push(format!(
+                            r#"{{"ws":"{}","id":{},"active":{},"title":"{}","url":"{}"}}"#,
+                            ipc::json_escape(wid),
+                            t.id,
+                            wi == self.ws_idx && ti == aidx,
+                            ipc::json_escape(&t.title),
+                            ipc::json_escape(&t.url)
+                        ));
+                    }
+                }
+                format!(r#"{{"ok":true,"tabs":[{}]}}"#, entries.join(","))
+            }
+            "open" => {
+                self.open_new_tab(arg, false, true);
+                unsafe { SetForegroundWindow(self.hwnd) };
+                r#"{"ok":true,"op":"open"}"#.to_owned()
+            }
+            "new-private" => {
+                let hp = self.store.settings.homepage.clone();
+                self.open_new_tab(&hp, true, true);
+                unsafe { SetForegroundWindow(self.hwnd) };
+                r#"{"ok":true,"op":"new-private"}"#.to_owned()
+            }
+            "reload" => {
+                #[cfg(feature_webview2)]
+                if let Some(aid) = self.strip().active_tab().map(|t| t.id) {
+                    if let Some(wvt) = self.wv_tabs.get(&aid) {
+                        wvt.reload();
+                    }
+                }
+                r#"{"ok":true,"op":"reload"}"#.to_owned()
+            }
+            "switch-ws" => {
+                let target = match arg.trim().to_ascii_lowercase().as_str() {
+                    "perso" | "0" => Some(0),
+                    "travail" | "1" => Some(1),
+                    "dev" | "2" => Some(2),
+                    _ => None,
+                };
+                if let Some(idx) = target {
+                    self.switch_workspace(idx);
+                    format!(r#"{{"ok":true,"ws":"{}"}}"#, ipc::json_escape(self.ws_id()))
+                } else {
+                    r#"{"ok":false,"error":"unknown_workspace"}"#.to_owned()
+                }
+            }
+            _ => r#"{"ok":false,"error":"unknown_op"}"#.to_owned(),
+        }
+    }
+
     fn chrome_h(&self) -> i32 {
-        TAB_BAR_H
-            + NAV_BAR_H
-            + if self.show_bookmarks { BM_BAR_H } else { 0 }
-            + if self.show_find { FIND_BAR_H } else { 0 }
+        self.tab_bar_h()
+            + self.nav_bar_h()
+            + if self.show_bookmarks {
+                self.bm_bar_h()
+            } else {
+                0
+            }
+            + if self.show_find {
+                self.find_bar_h()
+            } else {
+                0
+            }
     }
 
     fn status_h(&self) -> i32 {
-        if self.status_visible() { STATUS_BAR_H } else { 0 }
+        if self.status_visible() {
+            self.status_bar_h()
+        } else {
+            0
+        }
     }
 
     fn tab_bar_avail_w(&self) -> i32 {
@@ -1518,16 +1857,24 @@ impl ShellState {
     }
 
     fn url_bar_rect(&self) -> (i32, i32, i32, i32) {
+        let th = self.tab_bar_h();
+        let nh = self.nav_bar_h();
         let right_reserve = 148;
         let x = 114;
-        let y = TAB_BAR_H + 6;
+        let y = th + 6;
         let w = (self.width - x - right_reserve - 10).max(80);
-        let h = NAV_BAR_H - 12;
+        let h = (nh - 12).max(18);
         (x, y, w, h)
     }
 
     fn find_bar_y(&self) -> i32 {
-        TAB_BAR_H + NAV_BAR_H + if self.show_bookmarks { BM_BAR_H } else { 0 }
+        self.tab_bar_h()
+            + self.nav_bar_h()
+            + if self.show_bookmarks {
+                self.bm_bar_h()
+            } else {
+                0
+            }
     }
 
     fn active_split_pair(&self) -> Option<(u64, u64)> {
@@ -1581,7 +1928,7 @@ impl ShellState {
                         64,
                         fy,
                         (self.width - 180).max(120),
-                        FIND_BAR_H - 8,
+                        (self.find_bar_h() - 8).max(16),
                         1,
                     );
                     ShowWindow(self.find_edit, SW_SHOW);
@@ -1594,7 +1941,7 @@ impl ShellState {
             if self.show_palette {
                 let pw = (self.width - 120).clamp(320, 680);
                 let px = (self.width - pw) / 2;
-                let py = TAB_BAR_H + NAV_BAR_H + 10;
+                let py = self.tab_bar_h() + self.nav_bar_h() + 10;
                 unsafe {
                     MoveWindow(self.pal_edit, px, py, pw, 28, 1);
                     MoveWindow(self.pal_list, px, py + 30, pw, 220, 1);
@@ -1952,6 +2299,7 @@ impl ShellState {
                     on_download: cb_download,
                     on_audio: cb_audio,
                     on_status: cb_status,
+                    on_permission: cb_permission,
                 },
                 ctx,
             )
@@ -2250,10 +2598,18 @@ impl ShellState {
                 PaletteTarget::Url(h.url.clone()),
             );
         }
-        let actions: [(&str, PaletteTarget); 7] = [
+        let actions: [(&str, PaletteTarget); 9] = [
             (
                 "[CMD] Recently Closed Tabs (Ctrl+Shift+H)",
                 PaletteTarget::Modal(ModalKind::ClosedTabs),
+            ),
+            (
+                "[CMD] Clear Browsing Data (Ctrl+Shift+Delete)",
+                PaletteTarget::Modal(ModalKind::ClearData),
+            ),
+            (
+                "[CMD] Capture Screenshot PNG (Ctrl+Shift+P)",
+                PaletteTarget::Action(PaletteAction::CaptureScreenshot),
             ),
             (
                 "[CMD] Tab Task Manager & Deduplicate (Shift+Esc)",
@@ -2318,6 +2674,9 @@ impl ShellState {
             Some(PaletteTarget::Action(PaletteAction::OpenReader)) => {
                 self.open_reader_window();
             }
+            Some(PaletteTarget::Action(PaletteAction::CaptureScreenshot)) => {
+                self.capture_active_screenshot();
+            }
             None if !typed.trim().is_empty() => self.navigate_active(&typed),
             None => {}
         }
@@ -2366,6 +2725,8 @@ impl ShellState {
             self.modal_s1 = ptr::null_mut();
             self.modal_s2 = ptr::null_mut();
             self.modal_s3 = ptr::null_mut();
+            self.modal_checks = [ptr::null_mut(); 6];
+            self.modal_status = ptr::null_mut();
             self.modal_refs.clear();
             unsafe {
                 SetWindowLongPtrW(mh, GWLP_USERDATA, 0);
@@ -2659,6 +3020,7 @@ impl ShellState {
             ModalKind::ReadingList => ("XENO — Reading List (Ctrl+Shift+R)", 660, 420),
             ModalKind::Snapshots => ("XENO — Named Session Snapshots (Ctrl+Shift+S)", 600, 380),
             ModalKind::DomainNotes => ("XENO — Per-Domain Scratchpad Notes (Ctrl+Shift+E)", 560, 360),
+            ModalKind::ClearData => ("XENO — Clear Browsing Data (Ctrl+Shift+Delete)", 460, 340),
         };
         let mut prc = Rect::default();
         unsafe { GetWindowRect(self.hwnd, &mut prc) };
@@ -3028,6 +3390,68 @@ impl ShellState {
                     make_btn("Close", MID_CLOSE, mw - 118, mh - 74, 88);
                     SetFocus(ed);
                 }
+                ModalKind::ClearData => {
+                    let hdr = to_wide_nul("Select browsing data to purge permanently:");
+                    CreateWindowExW(
+                        0,
+                        st_cls.as_ptr(),
+                        hdr.as_ptr(),
+                        WS_CHILD | WS_VISIBLE,
+                        18,
+                        16,
+                        mw - 48,
+                        22,
+                        dlg,
+                        ptr::null_mut(),
+                        h_inst,
+                        ptr::null_mut(),
+                    );
+                    let items: [(&str, bool); 6] = [
+                        ("History (visited URLs)", true),
+                        ("Downloads list", true),
+                        ("Per-origin Zoom levels", false),
+                        ("Force Dark origins", false),
+                        ("Site Permissions", true),
+                        ("Per-Domain Notes", false),
+                    ];
+                    for (i, (label, checked)) in items.iter().enumerate() {
+                        let lw = to_wide_nul(label);
+                        let cb = CreateWindowExW(
+                            0,
+                            btn_cls.as_ptr(),
+                            lw.as_ptr(),
+                            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                            24,
+                            46 + (i as i32) * 30,
+                            mw - 60,
+                            24,
+                            dlg,
+                            ptr::null_mut(),
+                            h_inst,
+                            ptr::null_mut(),
+                        );
+                        if *checked && !cb.is_null() {
+                            SendMessageW(cb, BM_SETCHECK, BST_CHECKED, 0);
+                        }
+                        self.modal_checks[i] = cb;
+                    }
+                    self.modal_status = CreateWindowExW(
+                        0,
+                        st_cls.as_ptr(),
+                        empty.as_ptr(),
+                        WS_CHILD | WS_VISIBLE,
+                        18,
+                        232,
+                        mw - 48,
+                        22,
+                        dlg,
+                        ptr::null_mut(),
+                        h_inst,
+                        ptr::null_mut(),
+                    );
+                    make_btn("Purge", MID_SAVE, 18, mh - 74, 96);
+                    make_btn("Close", MID_CLOSE, mw - 118, mh - 74, 88);
+                }
             }
         }
     }
@@ -3287,6 +3711,10 @@ impl Drop for ShellState {
         if !self.modal_bg_brush.is_null() {
             unsafe { DeleteObject(self.modal_bg_brush) };
             self.modal_bg_brush = ptr::null_mut();
+        }
+        if !self.ui_font.is_null() {
+            unsafe { DeleteObject(self.ui_font) };
+            self.ui_font = ptr::null_mut();
         }
     }
 }
@@ -3587,15 +4015,79 @@ extern "C" fn cb_status(ctx: *mut c_void, _tab_id: u64, utf8: *const u8, len: us
     invalidate_bottom_bar(state.hwnd, state.width, state.height);
 }
 
+#[cfg(feature_webview2)]
+extern "C" fn cb_permission(
+    ctx: *mut c_void,
+    tab_id: u64,
+    origin_utf8: *const u8,
+    origin_len: usize,
+    kind: i32,
+    is_user_initiated: i32,
+) -> i32 {
+    let _ = is_user_initiated;
+    if ctx.is_null() || origin_utf8.is_null() || origin_len == 0 || kind <= 0 {
+        return 2; // Safe default: deny
+    }
+    let state = unsafe { &mut *(ctx.cast::<ShellState>()) };
+    let uri = String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(origin_utf8, origin_len) })
+        .into_owned();
+    let Some(orig) = origin_key(&uri) else {
+        return 2;
+    };
+    if let Some(saved) = state.store.get_permission(&uri, kind) {
+        if saved == 1 || saved == 2 {
+            return saved;
+        }
+    }
+    let in_private = state
+        .find_tab_mut(tab_id)
+        .is_some_and(|(wi, ti)| state.strips[wi].tabs()[ti].in_private);
+    let label = permission_kind_label(kind);
+    let text = format!(
+        "{orig} requests permission for: {label}\n\nYes = Allow & Remember\nNo = Deny & Remember\nCancel = Deny once"
+    );
+    let caption = to_wide_nul("XENO — Site Permission Request");
+    let body = to_wide_nul(&text);
+    let ans = unsafe {
+        MessageBoxW(
+            state.hwnd,
+            body.as_ptr(),
+            caption.as_ptr(),
+            MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2,
+        )
+    };
+    match ans {
+        IDYES => {
+            if !in_private {
+                state.store.set_permission(&uri, kind, 1);
+            }
+            state.set_status_notice(&format!("Allowed {label} for {orig}"));
+            1
+        }
+        IDNO => {
+            if !in_private {
+                state.store.set_permission(&uri, kind, 2);
+            }
+            state.set_status_notice(&format!("Denied {label} for {orig}"));
+            2
+        }
+        _ => {
+            state.set_status_notice(&format!("Denied {label} once for {orig}"));
+            2
+        }
+    }
+}
+
 fn invalidate_tab_bar(hwnd: *mut c_void, w: i32) {
     if hwnd.is_null() {
         return;
     }
+    let th = scale_px(TAB_BAR_H, window_dpi_scale(hwnd));
     let rc = Rect {
         left: 0,
         top: 0,
         right: w.max(1),
-        bottom: TAB_BAR_H,
+        bottom: th,
     };
     unsafe { InvalidateRect(hwnd, &rc, 0) };
 }
@@ -3604,11 +4096,12 @@ fn invalidate_chrome(hwnd: *mut c_void, w: i32, ch: i32) {
     if hwnd.is_null() {
         return;
     }
+    let th = scale_px(TAB_BAR_H, window_dpi_scale(hwnd));
     let rc = Rect {
         left: 0,
         top: 0,
         right: w.max(1),
-        bottom: ch.max(TAB_BAR_H),
+        bottom: ch.max(th),
     };
     unsafe { InvalidateRect(hwnd, &rc, 0) };
 }
@@ -3617,9 +4110,10 @@ fn invalidate_bottom_bar(hwnd: *mut c_void, w: i32, h: i32) {
     if hwnd.is_null() {
         return;
     }
+    let sh = scale_px(STATUS_BAR_H, window_dpi_scale(hwnd));
     let rc = Rect {
         left: 0,
-        top: (h - STATUS_BAR_H - 2).max(0),
+        top: (h - sh - 2).max(0),
         right: w.max(1),
         bottom: h.max(1),
     };
@@ -3669,7 +4163,19 @@ unsafe extern "system" fn edit_proc(
     };
     if !ptr_state.is_null() {
         let state = &mut *ptr_state;
+        if msg == WM_SYSKEYDOWN {
+            let alt = (GetKeyState(VK_MENU) as u16 & 0x8000) != 0;
+            if alt && w_param == VK_D {
+                state.focus_omnibox();
+                return 0;
+            }
+        }
         if msg == WM_KEYDOWN {
+            if w_param == VK_F6 {
+                let shift = (GetKeyState(VK_SHIFT) as u16 & 0x8000) != 0;
+                state.cycle_chrome_focus(shift);
+                return 0;
+            }
             if w_param == VK_RETURN {
                 let raw = get_window_text(hwnd);
                 state.accept_omni_or_url(&raw);
@@ -3948,6 +4454,9 @@ unsafe extern "system" fn modal_proc(
                 return state.edit_bg_brush as isize;
             }
             WM_CTLCOLORBTN => {
+                let hdc = w_param as *mut c_void;
+                SetTextColor(hdc, rgb(243, 239, 230));
+                SetBkColor(hdc, rgb(13, 16, 23));
                 return state.modal_bg_brush as isize;
             }
             WM_COMMAND => {
@@ -4171,6 +4680,50 @@ unsafe extern "system" fn modal_proc(
                             }
                             state.close_modal();
                         }
+                        Some(ModalKind::ClearData) => {
+                            let mut cleared = Vec::new();
+                            let is_chk = |idx: usize| -> bool {
+                                let h = state.modal_checks[idx];
+                                !h.is_null()
+                                    && SendMessageW(h, BM_GETCHECK, 0, 0) == BST_CHECKED as isize
+                            };
+                            if is_chk(0) {
+                                state.store.clear_history();
+                                cleared.push("History");
+                            }
+                            if is_chk(1) {
+                                state.store.clear_downloads();
+                                cleared.push("Downloads");
+                            }
+                            if is_chk(2) {
+                                state.store.clear_zooms();
+                                cleared.push("Zooms");
+                            }
+                            if is_chk(3) {
+                                state.store.clear_force_dark();
+                                cleared.push("Force Dark");
+                            }
+                            if is_chk(4) {
+                                state.store.clear_permissions();
+                                cleared.push("Permissions");
+                            }
+                            if is_chk(5) {
+                                state.store.clear_domain_notes();
+                                cleared.push("Notes");
+                            }
+                            let msg = if cleared.is_empty() {
+                                "Select at least one item to purge.".to_owned()
+                            } else {
+                                format!("Purged: {}", cleared.join(", "))
+                            };
+                            if !state.modal_status.is_null() {
+                                let wm = to_wide_nul(&msg);
+                                SetWindowTextW(state.modal_status, wm.as_ptr());
+                            }
+                            if !cleared.is_empty() {
+                                state.set_status_notice(&msg);
+                            }
+                        }
                         _ => {}
                     }
                     return 0;
@@ -4200,10 +4753,18 @@ unsafe fn paint_shell(hwnd: *mut c_void, state: &mut ShellState) {
     state.width = cw;
     state.height = ch;
     let chrome_h = state.chrome_h();
+    let tab_h = state.tab_bar_h();
+    let nav_h = state.nav_bar_h();
+    let bm_h = state.bm_bar_h();
+    let find_h = state.find_bar_h();
+    let status_bar_h = state.status_bar_h();
 
     let mem_dc = CreateCompatibleDC(hdc);
     let bmp = CreateCompatibleBitmap(hdc, cw, chrome_h);
     let old_obj = SelectObject(mem_dc, bmp);
+    if !state.ui_font.is_null() {
+        SelectObject(mem_dc, state.ui_font);
+    }
 
     let br_bg = CreateSolidBrush(rgb(6, 7, 10));
     let br_nav = CreateSolidBrush(rgb(13, 16, 23));
@@ -4219,7 +4780,7 @@ unsafe fn paint_shell(hwnd: *mut c_void, state: &mut ShellState) {
         left: 0,
         top: 0,
         right: cw,
-        bottom: TAB_BAR_H,
+        bottom: tab_h,
     };
     FillRect(mem_dc, &bar_rc, br_bg);
     SetBkMode(mem_dc, TRANSPARENT);
@@ -4230,16 +4791,16 @@ unsafe fn paint_shell(hwnd: *mut c_void, state: &mut ShellState) {
             left: px0,
             top: 6,
             right: px0 + 27,
-            bottom: TAB_BAR_H - 4,
+            bottom: tab_h - 4,
         };
         FillRect(mem_dc, &prc, if wi == state.ws_idx { br_active } else { br_tab });
         if wi == state.ws_idx {
             let line_br = CreateSolidBrush(*col);
             let lrc = Rect {
                 left: px0,
-                top: TAB_BAR_H - 6,
+                top: tab_h - 6,
                 right: px0 + 27,
-                bottom: TAB_BAR_H - 4,
+                bottom: tab_h - 4,
             };
             FillRect(mem_dc, &lrc, line_br);
             DeleteObject(line_br);
@@ -4273,7 +4834,7 @@ unsafe fn paint_shell(hwnd: *mut c_void, state: &mut ShellState) {
             left: x,
             top: 6,
             right: x + *w,
-            bottom: TAB_BAR_H - 2,
+            bottom: tab_h - 2,
         };
         FillRect(
             mem_dc,
@@ -4354,7 +4915,7 @@ unsafe fn paint_shell(hwnd: *mut c_void, state: &mut ShellState) {
                 left: x + 10,
                 top: 6,
                 right: (x + *w - if can_close { 24 } else { 8 }).max(x + 12),
-                bottom: TAB_BAR_H - 2,
+                bottom: tab_h - 2,
             };
             draw_wide_text(
                 mem_dc,
@@ -4368,7 +4929,7 @@ unsafe fn paint_shell(hwnd: *mut c_void, state: &mut ShellState) {
                     left: x + *w - 22,
                     top: 6,
                     right: x + *w - 2,
-                    bottom: TAB_BAR_H - 2,
+                    bottom: tab_h - 2,
                 };
                 draw_wide_text(
                     mem_dc,
@@ -4387,7 +4948,7 @@ unsafe fn paint_shell(hwnd: *mut c_void, state: &mut ShellState) {
             left: dx,
             top: 4,
             right: dx + 3,
-            bottom: TAB_BAR_H - 2,
+            bottom: tab_h - 2,
         };
         FillRect(mem_dc, &ind, br_accent);
     }
@@ -4397,7 +4958,7 @@ unsafe fn paint_shell(hwnd: *mut c_void, state: &mut ShellState) {
         left: plus_x,
         top: 6,
         right: plus_x + state.strip().new_tab_w,
-        bottom: TAB_BAR_H - 2,
+        bottom: tab_h - 2,
     };
     FillRect(mem_dc, &plus_rc, br_tab);
     draw_wide_text(
@@ -4408,12 +4969,26 @@ unsafe fn paint_shell(hwnd: *mut c_void, state: &mut ShellState) {
         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
     );
 
+    // Warm Brass focus ring on TabStrip (#236)
+    if state.focus_zone == FocusZone::TabStrip {
+        let br_brass = CreateSolidBrush(rgb(242, 201, 125));
+        let top_l = Rect { left: WS_PILLS_W + 2, top: 2, right: cw - 2, bottom: 4 };
+        let bot_l = Rect { left: WS_PILLS_W + 2, top: tab_h - 2, right: cw - 2, bottom: tab_h };
+        let lft_l = Rect { left: WS_PILLS_W + 2, top: 2, right: WS_PILLS_W + 4, bottom: tab_h };
+        let rgt_l = Rect { left: cw - 4, top: 2, right: cw - 2, bottom: tab_h };
+        FillRect(mem_dc, &top_l, br_brass);
+        FillRect(mem_dc, &bot_l, br_brass);
+        FillRect(mem_dc, &lft_l, br_brass);
+        FillRect(mem_dc, &rgt_l, br_brass);
+        DeleteObject(br_brass);
+    }
+
     // 2. Nav bar
     let nav_rc = Rect {
         left: 0,
-        top: TAB_BAR_H,
+        top: tab_h,
         right: cw,
-        bottom: TAB_BAR_H + NAV_BAR_H,
+        bottom: tab_h + nav_h,
     };
     FillRect(mem_dc, &nav_rc, br_nav);
     let (can_back, can_fwd) = state
@@ -4429,9 +5004,9 @@ unsafe fn paint_shell(hwnd: *mut c_void, state: &mut ShellState) {
     for (lx, rx, glyph, enabled) in nav_btns {
         let rc = Rect {
             left: lx,
-            top: TAB_BAR_H + 5,
+            top: tab_h + 5,
             right: rx,
-            bottom: TAB_BAR_H + NAV_BAR_H - 5,
+            bottom: tab_h + nav_h - 5,
         };
         FillRect(mem_dc, &rc, br_tab);
         draw_wide_text(
@@ -4447,15 +5022,29 @@ unsafe fn paint_shell(hwnd: *mut c_void, state: &mut ShellState) {
         );
     }
 
+    // Warm Brass focus border around Omnibox (#236)
+    if state.focus_zone == FocusZone::Omnibox || GetFocus() == state.url_edit {
+        let (ox, oy, ow, oh) = state.url_bar_rect();
+        let br_brass = CreateSolidBrush(rgb(242, 201, 125));
+        let ring = Rect {
+            left: ox - 2,
+            top: oy - 2,
+            right: ox + ow + 2,
+            bottom: oy + oh + 2,
+        };
+        FillRect(mem_dc, &ring, br_brass);
+        DeleteObject(br_brass);
+    }
+
     let is_bm = state
         .strip()
         .active_tab()
         .is_some_and(|t| state.store.is_bookmarked(state.ws_id(), &t.url));
     let star_rc = Rect {
         left: cw - 148,
-        top: TAB_BAR_H + 5,
+        top: tab_h + 5,
         right: cw - 116,
-        bottom: TAB_BAR_H + NAV_BAR_H - 5,
+        bottom: tab_h + nav_h - 5,
     };
     FillRect(mem_dc, &star_rc, br_tab);
     draw_wide_text(
@@ -4476,9 +5065,9 @@ unsafe fn paint_shell(hwnd: *mut c_void, state: &mut ShellState) {
         .is_some_and(|t| state.store.is_adblock_paused(&t.url));
     let shield_rc = Rect {
         left: cw - 110,
-        top: TAB_BAR_H + 5,
+        top: tab_h + 5,
         right: cw - 8,
-        bottom: TAB_BAR_H + NAV_BAR_H - 5,
+        bottom: tab_h + nav_h - 5,
     };
     FillRect(mem_dc, &shield_rc, br_tab);
     draw_wide_text(
@@ -4498,13 +5087,13 @@ unsafe fn paint_shell(hwnd: *mut c_void, state: &mut ShellState) {
     );
 
     // 3. Bookmarks bar
-    let mut y_cur = TAB_BAR_H + NAV_BAR_H;
+    let mut y_cur = tab_h + nav_h;
     if state.show_bookmarks {
         let bm_rc = Rect {
             left: 0,
             top: y_cur,
             right: cw,
-            bottom: y_cur + BM_BAR_H,
+            bottom: y_cur + bm_h,
         };
         FillRect(mem_dc, &bm_rc, br_bg);
         let mut bx = 8;
@@ -4518,7 +5107,7 @@ unsafe fn paint_shell(hwnd: *mut c_void, state: &mut ShellState) {
                     left: bx,
                     top: y_cur + 3,
                     right: bx + bw,
-                    bottom: y_cur + BM_BAR_H - 3,
+                    bottom: y_cur + bm_h - 3,
                 };
                 FillRect(mem_dc, &rc, br_tab);
                 draw_wide_text(
@@ -4531,7 +5120,7 @@ unsafe fn paint_shell(hwnd: *mut c_void, state: &mut ShellState) {
                 bx += bw + 6;
             }
         }
-        y_cur += BM_BAR_H;
+        y_cur += bm_h;
     }
 
     // 4. Find bar
@@ -4540,14 +5129,14 @@ unsafe fn paint_shell(hwnd: *mut c_void, state: &mut ShellState) {
             left: 0,
             top: y_cur,
             right: cw,
-            bottom: y_cur + FIND_BAR_H,
+            bottom: y_cur + find_h,
         };
         FillRect(mem_dc, &f_rc, br_nav);
         let lbl_rc = Rect {
             left: 8,
             top: y_cur,
             right: 60,
-            bottom: y_cur + FIND_BAR_H,
+            bottom: y_cur + find_h,
         };
         draw_wide_text(
             mem_dc,
@@ -4560,19 +5149,19 @@ unsafe fn paint_shell(hwnd: *mut c_void, state: &mut ShellState) {
             left: cw - 110,
             top: y_cur + 4,
             right: cw - 78,
-            bottom: y_cur + FIND_BAR_H - 4,
+            bottom: y_cur + find_h - 4,
         };
         let next_rc = Rect {
             left: cw - 74,
             top: y_cur + 4,
             right: cw - 42,
-            bottom: y_cur + FIND_BAR_H - 4,
+            bottom: y_cur + find_h - 4,
         };
         let cls_rc = Rect {
             left: cw - 38,
             top: y_cur + 4,
             right: cw - 8,
-            bottom: y_cur + FIND_BAR_H - 4,
+            bottom: y_cur + find_h - 4,
         };
         FillRect(mem_dc, &prev_rc, br_tab);
         FillRect(mem_dc, &next_rc, br_tab);
@@ -4676,7 +5265,7 @@ unsafe fn paint_shell(hwnd: *mut c_void, state: &mut ShellState) {
 
     // 7. Compact Obsidian hover URL / notice status bar at bottom-left
     if let Some(stxt) = state.current_status_text() {
-        let s_top = (ch - STATUS_BAR_H).max(chrome_h);
+        let s_top = (ch - status_bar_h).max(chrome_h);
         let bg_rc = Rect {
             left: 0,
             top: s_top,
@@ -4741,6 +5330,34 @@ unsafe extern "system" fn wnd_proc(
     let state = &mut *ptr_state;
     match msg {
         WM_ERASEBKGND => 1,
+        WM_IPC_CMD => {
+            state.handle_ipc_requests();
+            0
+        }
+        WM_DPICHANGED => {
+            let dpi_y = ((w_param >> 16) & 0xFFFF) as u16;
+            state.dpi_scale = compute_dpi_scale(dpi_y);
+            if l_param != 0 {
+                let sug = &*(l_param as *const Rect);
+                SetWindowPos(
+                    hwnd,
+                    ptr::null_mut(),
+                    sug.left,
+                    sug.top,
+                    (sug.right - sug.left).max(1),
+                    (sug.bottom - sug.top).max(1),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let mut rc = Rect::default();
+            GetClientRect(hwnd, &mut rc);
+            state.width = (rc.right - rc.left).max(1);
+            state.height = (rc.bottom - rc.top).max(1);
+            state.recreate_ui_font();
+            state.layout_children();
+            invalidate_all(hwnd, state.width, state.height);
+            0
+        }
         WM_TIMER if w_param == TIMER_IDLE_ID => {
             state.run_idle_sleep_tick();
             0
@@ -4798,8 +5415,9 @@ unsafe extern "system" fn wnd_proc(
             }
             let (x, y) = lparam_xy(l_param);
             let avail = state.tab_bar_avail_w();
+            let th = state.tab_bar_h();
             let new_hov = if x >= WS_PILLS_W {
-                match state.strip_mut().hit_test(tab_strip_x(x), y, avail, TAB_BAR_H) {
+                match state.strip_mut().hit_test(tab_strip_x(x), y, avail, th) {
                     TabHit::Select(i) | TabHit::Close(i) => Some(i),
                     _ => None,
                 }
@@ -4828,10 +5446,11 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_LBUTTONDOWN => {
             let (x, y) = lparam_xy(l_param);
-            if y < TAB_BAR_H && x >= WS_PILLS_W {
+            let th = state.tab_bar_h();
+            if y < th && x >= WS_PILLS_W {
                 let avail = state.tab_bar_avail_w();
                 if let TabHit::Select(i) =
-                    state.strip_mut().hit_test(tab_strip_x(x), y, avail, TAB_BAR_H)
+                    state.strip_mut().hit_test(tab_strip_x(x), y, avail, th)
                 {
                     state.drag_src = Some(i);
                     state.drag_dst = Some(i);
@@ -4843,6 +5462,10 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_LBUTTONUP => {
             let (x, y) = lparam_xy(l_param);
+            let th = state.tab_bar_h();
+            let nh = state.nav_bar_h();
+            let bh = state.bm_bar_h();
+            let fh = state.find_bar_h();
             if state.dragging {
                 if let (Some(src), Some(dst)) = (state.drag_src, state.drag_dst) {
                     state.strip_mut().reorder(src, dst);
@@ -4856,12 +5479,12 @@ unsafe extern "system" fn wnd_proc(
             state.drag_src = None;
             state.drag_dst = None;
 
-            if y < TAB_BAR_H && x < WS_PILLS_W {
+            if y < th && x < WS_PILLS_W {
                 let wi = ((x - 6) / 30).clamp(0, (WORKSPACES.len() - 1) as i32) as usize;
                 state.switch_workspace(wi);
                 return 0;
             }
-            if (TAB_BAR_H..TAB_BAR_H + NAV_BAR_H).contains(&y) {
+            if (th..th + nh).contains(&y) {
                 if x >= state.width - 110 && x < state.width - 8 {
                     state.toggle_adblock_active();
                     return 0;
@@ -4892,8 +5515,8 @@ unsafe extern "system" fn wnd_proc(
                 }
                 return 0;
             }
-            let bm_top = TAB_BAR_H + NAV_BAR_H;
-            if state.show_bookmarks && (bm_top..bm_top + BM_BAR_H).contains(&y) {
+            let bm_top = th + nh;
+            if state.show_bookmarks && (bm_top..bm_top + bh).contains(&y) {
                 let mut bx = 8;
                 let clicked_url = state.store.bookmarks.get(state.ws_id()).and_then(|list| {
                     for bm in list.iter().take(12) {
@@ -4911,7 +5534,7 @@ unsafe extern "system" fn wnd_proc(
                 return 0;
             }
             let fy = state.find_bar_y();
-            if state.show_find && (fy..fy + FIND_BAR_H).contains(&y) {
+            if state.show_find && (fy..fy + fh).contains(&y) {
                 if x >= state.width - 110 && x < state.width - 78 {
                     state.run_find_direction(-1);
                 } else if x >= state.width - 74 && x < state.width - 42 {
@@ -4922,7 +5545,7 @@ unsafe extern "system" fn wnd_proc(
                 return 0;
             }
             let avail = state.tab_bar_avail_w();
-            match state.strip_mut().hit_test(tab_strip_x(x), y, avail, TAB_BAR_H) {
+            match state.strip_mut().hit_test(tab_strip_x(x), y, avail, th) {
                 TabHit::Select(i) => state.select_tab_in_current_ws(i),
                 TabHit::Close(i) => state.close_tab_and_webview(i, true),
                 TabHit::NewTab => {
@@ -4935,9 +5558,10 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_RBUTTONUP => {
             let (x, y) = lparam_xy(l_param);
-            if y < TAB_BAR_H && x >= WS_PILLS_W {
+            let th = state.tab_bar_h();
+            if y < th && x >= WS_PILLS_W {
                 let avail = state.tab_bar_avail_w();
-                let hit = match state.strip_mut().hit_test(tab_strip_x(x), y, avail, TAB_BAR_H) {
+                let hit = match state.strip_mut().hit_test(tab_strip_x(x), y, avail, th) {
                     TabHit::Select(i) | TabHit::Close(i) => Some(i),
                     _ => None,
                 };
@@ -4950,8 +5574,9 @@ unsafe extern "system" fn wnd_proc(
         WM_MBUTTONDOWN => {
             let (x, y) = lparam_xy(l_param);
             let avail = state.tab_bar_avail_w();
+            let th = state.tab_bar_h();
             let idx = if x >= WS_PILLS_W {
-                match state.strip_mut().hit_test(tab_strip_x(x), y, avail, TAB_BAR_H) {
+                match state.strip_mut().hit_test(tab_strip_x(x), y, avail, th) {
                     TabHit::Select(i) | TabHit::Close(i) => Some(i),
                     _ => None,
                 }
@@ -4964,8 +5589,9 @@ unsafe extern "system" fn wnd_proc(
         WM_MBUTTONUP => {
             let (x, y) = lparam_xy(l_param);
             let avail = state.tab_bar_avail_w();
+            let th = state.tab_bar_h();
             let idx = if x >= WS_PILLS_W {
-                match state.strip_mut().hit_test(tab_strip_x(x), y, avail, TAB_BAR_H) {
+                match state.strip_mut().hit_test(tab_strip_x(x), y, avail, th) {
                     TabHit::Select(i) | TabHit::Close(i) => Some(i),
                     _ => None,
                 }
@@ -5029,6 +5655,10 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_SYSKEYDOWN => {
             let alt = (GetKeyState(VK_MENU) as u16 & 0x8000) != 0;
+            if alt && w_param == VK_D {
+                state.focus_omnibox();
+                return 0;
+            }
             if alt && (w_param == VK_LEFT || w_param == VK_RIGHT) {
                 #[cfg(feature_webview2)]
                 if let Some(aid) = state.strip().active_tab().map(|t| t.id) {
@@ -5050,6 +5680,21 @@ unsafe extern "system" fn wnd_proc(
             let alt = (GetKeyState(VK_MENU) as u16 & 0x8000) != 0;
             if w_param == VK_F11 {
                 state.toggle_fullscreen();
+            } else if w_param == VK_F6 {
+                state.cycle_chrome_focus(shift);
+            } else if state.focus_zone == FocusZone::TabStrip
+                && !ctrl
+                && !alt
+                && (w_param == VK_LEFT || w_param == VK_RIGHT)
+                && !state.strip().tabs().is_empty()
+            {
+                let len = state.strip().tabs().len();
+                let next = if w_param == VK_LEFT {
+                    (state.strip().active_idx() + len - 1) % len
+                } else {
+                    (state.strip().active_idx() + 1) % len
+                };
+                state.select_tab_in_current_ws(next);
             } else if w_param == VK_F12 {
                 #[cfg(feature_webview2)]
                 if let Some(aid) = state.strip().active_tab().map(|t| t.id) {
@@ -5057,6 +5702,10 @@ unsafe extern "system" fn wnd_proc(
                         wvt.open_devtools();
                     }
                 }
+            } else if ctrl && shift && w_param == VK_DELETE {
+                state.open_modal(ModalKind::ClearData);
+            } else if ctrl && shift && w_param == VK_P {
+                state.capture_active_screenshot();
             } else if ctrl && alt && w_param == VK_R {
                 state.open_reader_window();
             } else if ctrl && shift && w_param == VK_H {
@@ -5118,8 +5767,7 @@ unsafe extern "system" fn wnd_proc(
             } else if ctrl && w_param == VK_W {
                 state.close_tab_and_webview(state.strip().active_idx(), false);
             } else if ctrl && w_param == VK_L && !state.url_edit.is_null() {
-                SetFocus(state.url_edit);
-                SendMessageW(state.url_edit, EM_SETSEL, 0, -1);
+                state.focus_omnibox();
             } else if ctrl && w_param == VK_K {
                 state.toggle_palette(!state.show_palette);
             } else if ctrl && w_param == VK_F {
@@ -5263,7 +5911,7 @@ unsafe fn create_host_window(
     };
     let _ = RegisterClassW(&rwc);
 
-    let title = to_wide_nul("XENO-Browser Native Rust + WebView2 (v8.1.0)");
+    let title = to_wide_nul("XENO-Browser Native Rust + WebView2 (v8.2.0)");
     let (x, y, w, h) = if smoke_mode {
         (-32000, -32000, 1080, 680)
     } else {
@@ -5289,6 +5937,7 @@ unsafe fn create_host_window(
 
     let mut state = Box::new(ShellState::new(w, h, profile_dir, initial_tabs));
     state.hwnd = hwnd;
+    state.dpi_scale = window_dpi_scale(hwnd);
 
     let edit_cls = to_wide_nul("EDIT");
     let lb_cls = to_wide_nul("LISTBOX");
@@ -5417,6 +6066,7 @@ unsafe fn create_host_window(
     state.pal_list = pal_list;
 
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *state as *mut ShellState) as isize);
+    state.recreate_ui_font();
     SetTimer(hwnd, TIMER_IDLE_ID, TIMER_IDLE_MS, None);
     state.sync_url_bar();
     apply_dwm_dark(hwnd);
@@ -5429,6 +6079,7 @@ pub fn run_shell(
     smoke_mode: bool,
     portable: bool,
     open_url: Option<&str>,
+    proxy_server: Option<&str>,
 ) -> Result<(), &'static str> {
     let profile_dir = if smoke_mode {
         env::temp_dir().join(format!("xeno_rs_gui_smoke_{}", std::process::id()))
@@ -5542,13 +6193,23 @@ pub fn run_shell(
             }
         }
 
+        state.ipc_rx = Some(ipc::start_pipe_server("default", hwnd));
+
         #[cfg(feature_webview2)]
         {
             let _ = fs::create_dir_all(&profile_dir);
             let _ = webview2::init_runtime();
+            let browser_args = proxy_server.map(build_proxy_browser_args);
             let ctx = (&mut *state as *mut ShellState).cast::<c_void>();
-            let _ = webview2::create_env(&profile_dir.to_string_lossy(), cb_env_ready, ctx);
+            let _ = webview2::create_env_with_args(
+                &profile_dir.to_string_lossy(),
+                browser_args.as_deref(),
+                cb_env_ready,
+                ctx,
+            );
         }
+        #[cfg(not(feature_webview2))]
+        let _ = proxy_server;
 
         let mut msg = std::mem::zeroed::<Msg>();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
@@ -5579,7 +6240,7 @@ pub fn run_webview2_smoke() -> Result<(String, f64), &'static str> {
 
         webview2::init_runtime().map_err(|_| "WebView2Loader init failed")?;
         let ctx = (&mut *state as *mut ShellState).cast::<c_void>();
-        webview2::create_env(&temp_prof.to_string_lossy(), cb_env_ready, ctx)
+        webview2::create_env_with_args(&temp_prof.to_string_lossy(), None, cb_env_ready, ctx)
             .map_err(|_| "CreateCoreWebView2Environment failed")?;
 
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -5905,5 +6566,43 @@ mod tests {
         let mut px = [0xF2_u8, 0xC9, 0x7D, 0xFF];
         rgba_to_bgra_inplace(&mut px);
         assert_eq!(px, [0x7D, 0xC9, 0xF2, 0xFF]);
+    }
+
+    #[test]
+    fn dpi_scale_computes_and_clamps() {
+        assert!((compute_dpi_scale(0) - 1.0).abs() < 0.001);
+        assert!((compute_dpi_scale(96) - 1.0).abs() < 0.001);
+        assert!((compute_dpi_scale(144) - 1.5).abs() < 0.001);
+        assert!((compute_dpi_scale(192) - 2.0).abs() < 0.001);
+        assert!((compute_dpi_scale(48) - 0.75).abs() < 0.001);
+        assert!((compute_dpi_scale(960) - 4.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn focus_zone_cycles_forward_and_reverse() {
+        assert_eq!(next_focus_zone(FocusZone::Omnibox, false), FocusZone::WebView);
+        assert_eq!(next_focus_zone(FocusZone::WebView, false), FocusZone::TabStrip);
+        assert_eq!(next_focus_zone(FocusZone::TabStrip, false), FocusZone::Omnibox);
+        assert_eq!(next_focus_zone(FocusZone::Omnibox, true), FocusZone::TabStrip);
+        assert_eq!(next_focus_zone(FocusZone::TabStrip, true), FocusZone::WebView);
+        assert_eq!(next_focus_zone(FocusZone::WebView, true), FocusZone::Omnibox);
+    }
+
+    #[test]
+    fn screenshot_path_formats_cleanly() {
+        let p = screenshot_path(Path::new("C:\\profile"), 1_700_000_000);
+        assert_eq!(
+            p,
+            Path::new("C:\\profile")
+                .join("screenshots")
+                .join("xeno_shot_1700000000.png")
+        );
+    }
+
+    #[test]
+    fn build_proxy_browser_args_disables_non_proxied_udp() {
+        let args = build_proxy_browser_args("socks5h://127.0.0.1:9050");
+        assert!(args.contains("--proxy-server=socks5h://127.0.0.1:9050"));
+        assert!(args.contains("--force-webrtc-ip-handling-policy=disable_non_proxied_udp"));
     }
 }

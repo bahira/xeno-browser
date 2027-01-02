@@ -250,6 +250,71 @@ fn run_bench() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+pub fn validate_proxy_server(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("--proxy-server value must not be empty".to_owned());
+    }
+    if trimmed.chars().any(|c| {
+        matches!(c, '"' | '\'' | '`' | '\r' | '\n' | '\0' | ';' | ' ' | '\t')
+    }) {
+        return Err("--proxy-server contains forbidden quote, whitespace, or control chars".to_owned());
+    }
+    let low = trimmed.to_ascii_lowercase();
+    let scheme_len = if low.starts_with("https://") {
+        8
+    } else if low.starts_with("http://") {
+        7
+    } else if low.starts_with("socks5h://") {
+        10
+    } else if low.starts_with("socks5://") {
+        9
+    } else {
+        return Err(
+            "--proxy-server must start with http://, https://, socks5://, or socks5h://".to_owned(),
+        );
+    };
+    if trimmed[scheme_len..].trim().is_empty() {
+        return Err("--proxy-server host must not be empty".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn parse_proxy_arg(args: &[String]) -> Result<Option<String>, String> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--proxy-server" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| "--proxy-server requires a URL argument".to_owned())?;
+            return validate_proxy_server(val).map(Some);
+        }
+        if let Some(val) = args[i].strip_prefix("--proxy-server=") {
+            return validate_proxy_server(val).map(Some);
+        }
+        i += 1;
+    }
+    Ok(None)
+}
+
+fn find_open_url(args: &[String]) -> Option<&str> {
+    let mut skip_next = false;
+    for a in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if a == "--proxy-server" || a == "--forward" || a == "--cmd" {
+            skip_next = true;
+            continue;
+        }
+        if a.starts_with("http://") || a.starts_with("https://") {
+            return Some(a.as_str());
+        }
+    }
+    None
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -257,7 +322,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("--doctor") => run_doctor(),
         Some("--bench") => run_bench(),
         Some("--smoke-gui") => {
-            win32_shell::run_shell(true, false, None)?;
+            win32_shell::run_shell(true, false, None, None)?;
             println!("RUST_GUI_SMOKE=PASS");
             Ok(())
         }
@@ -283,21 +348,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Err("no running XENO instance accepted IPC forward".into())
             }
         }
+        Some("--cmd") => {
+            let op = args
+                .get(1)
+                .map(String::as_str)
+                .ok_or("missing --cmd operation")?;
+            let arg = args.get(2).map(String::as_str).unwrap_or("");
+            let reply = ipc::send_cmd_to_running_xeno("default", op, arg)?;
+            println!("{reply}");
+            Ok(())
+        }
         _ => {
             let portable = args.iter().any(|a| a == "--portable");
             let new_window = args.iter().any(|a| a == "--new-window");
-            let open_url = args
-                .iter()
-                .find(|a| a.starts_with("http://") || a.starts_with("https://"))
-                .map(String::as_str);
-            if !new_window {
+            let proxy_server = parse_proxy_arg(&args)?;
+            let open_url = find_open_url(&args);
+            if !new_window && proxy_server.is_none() {
                 if let Some(u) = open_url {
                     if ipc::forward_to_running_xeno("default", u) {
                         return Ok(());
                     }
                 }
             }
-            win32_shell::run_shell(false, portable, open_url)?;
+            win32_shell::run_shell(false, portable, open_url, proxy_server.as_deref())?;
             Ok(())
         }
     }
@@ -333,5 +406,58 @@ mod tests {
         let entries: Vec<_> = fs::read_dir(&dir).unwrap().collect();
         assert!(entries.is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_proxy_server_accepts_valid_schemes() {
+        assert_eq!(
+            validate_proxy_server("http://127.0.0.1:8080"),
+            Ok("http://127.0.0.1:8080".to_owned())
+        );
+        assert_eq!(
+            validate_proxy_server("https://proxy.example:8443"),
+            Ok("https://proxy.example:8443".to_owned())
+        );
+        assert_eq!(
+            validate_proxy_server("socks5://127.0.0.1:9050"),
+            Ok("socks5://127.0.0.1:9050".to_owned())
+        );
+        assert_eq!(
+            validate_proxy_server("socks5h://127.0.0.1:9050"),
+            Ok("socks5h://127.0.0.1:9050".to_owned())
+        );
+    }
+
+    #[test]
+    fn validate_proxy_server_rejects_bad_or_injection_inputs() {
+        assert!(validate_proxy_server("").is_err());
+        assert!(validate_proxy_server("ftp://127.0.0.1:21").is_err());
+        assert!(validate_proxy_server("socks5://").is_err());
+        assert!(validate_proxy_server("http://127.0.0.1:8080\" --bad").is_err());
+        assert!(validate_proxy_server("http://127.0.0.1:8080\n--evil").is_err());
+        assert!(validate_proxy_server("http://127.0.0.1:8080 --evil").is_err());
+    }
+
+    #[test]
+    fn parse_cli_proxy_supports_space_and_equals_forms() {
+        let a = vec!["--proxy-server".to_owned(), "socks5h://127.0.0.1:9050".to_owned()];
+        assert_eq!(
+            parse_proxy_arg(&a),
+            Ok(Some("socks5h://127.0.0.1:9050".to_owned()))
+        );
+        assert_eq!(find_open_url(&a), None);
+
+        let b = vec![
+            "--proxy-server=http://127.0.0.1:8888".to_owned(),
+            "https://example.com/".to_owned(),
+        ];
+        assert_eq!(
+            parse_proxy_arg(&b),
+            Ok(Some("http://127.0.0.1:8888".to_owned()))
+        );
+        assert_eq!(find_open_url(&b), Some("https://example.com/"));
+
+        let missing = vec!["--proxy-server".to_owned()];
+        assert!(parse_proxy_arg(&missing).is_err());
     }
 }

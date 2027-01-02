@@ -268,6 +268,27 @@ pub fn default_bookmarks(ws_id: &str) -> Vec<Bookmark> {
     }
 }
 
+pub fn permission_kind_label(kind: i32) -> &'static str {
+    match kind {
+        1 => "Microphone",
+        2 => "Camera",
+        3 => "Geolocation",
+        4 => "Notifications",
+        5 => "Other Sensors",
+        6 => "Clipboard Read",
+        7 => "Multiple Downloads",
+        8 => "File Read/Write",
+        9 => "Autoplay",
+        10 => "Local Fonts",
+        11 => "MIDI SysEx",
+        12 => "Window Management",
+        13 => "Persistent Storage",
+        14 => "Local Network",
+        15 => "Loopback Network",
+        _ => "Unknown Permission",
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ShellStore {
     root: PathBuf,
@@ -281,6 +302,7 @@ pub struct ShellStore {
     pub reading_list: Vec<ReadingItem>,
     pub snapshots: Vec<SessionSnapshot>,
     pub domain_notes: HashMap<String, String>,
+    pub permissions: HashMap<(String, i32), i32>,
     pub settings: ShellSettings,
     pub recovered_files: usize,
 }
@@ -312,8 +334,9 @@ impl ShellStore {
         let (reading_list, r_rl) = Self::load_reading_list_file(&root.join("reading_list.tsv"));
         let (snapshots, r_sn) = Self::load_snapshots_file(&root.join("snapshots.tsv"));
         let (domain_notes, r_dn) = Self::load_domain_notes_file(&root.join("domain_notes.tsv"));
+        let (permissions, r_pm) = Self::load_permissions_file(&root.join("permissions.tsv"));
         let (settings, r_st) = Self::load_settings_file(&root.join("settings.tsv"));
-        for flag in [r_h, r_d, r_z, r_fd, r_ns, r_ab, r_rl, r_sn, r_dn, r_st] {
+        for flag in [r_h, r_d, r_z, r_fd, r_ns, r_ab, r_rl, r_sn, r_dn, r_pm, r_st] {
             if flag {
                 recovered += 1;
             }
@@ -330,6 +353,7 @@ impl ShellStore {
             reading_list,
             snapshots,
             domain_notes,
+            permissions,
             settings,
             recovered_files: recovered,
         }
@@ -350,6 +374,7 @@ impl ShellStore {
             "reading_list.tsv",
             "snapshots.tsv",
             "domain_notes.tsv",
+            "permissions.tsv",
             "settings.tsv",
             "session.tsv",
         ];
@@ -910,6 +935,92 @@ impl ShellStore {
         enabled
     }
 
+    pub fn clear_domain_notes(&mut self) {
+        self.domain_notes.clear();
+        let _ = atomic_write(&self.root.join("domain_notes.tsv"), "");
+    }
+
+    fn load_permissions_file(path: &Path) -> (HashMap<(String, i32), i32>, bool) {
+        let (Some(txt), rec) = read_text_with_recovery(path) else {
+            return (HashMap::new(), false);
+        };
+        let mut map = HashMap::new();
+        for line in txt.lines() {
+            let parts: Vec<&str> = line.splitn(3, '\t').collect();
+            if parts.len() == 3 {
+                let raw_orig = unesc_field(parts[0]);
+                if let (Some(orig), Ok(kind), Ok(dec)) = (
+                    origin_key(&raw_orig),
+                    parts[1].trim().parse::<i32>(),
+                    parts[2].trim().parse::<i32>(),
+                ) {
+                    if kind > 0 && (dec == 1 || dec == 2) {
+                        map.insert((orig, kind), dec);
+                    }
+                }
+            }
+        }
+        (map, rec)
+    }
+
+    fn save_permissions(&self) {
+        let mut entries: Vec<(&(String, i32), &i32)> = self.permissions.iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        let mut buf = String::new();
+        for ((orig, kind), dec) in entries {
+            buf.push_str(&esc_field(orig));
+            buf.push('\t');
+            buf.push_str(&kind.to_string());
+            buf.push('\t');
+            buf.push_str(&dec.to_string());
+            buf.push('\n');
+        }
+        let _ = atomic_write(&self.root.join("permissions.tsv"), &buf);
+    }
+
+    pub fn get_permission(&self, url: &str, kind: i32) -> Option<i32> {
+        if kind <= 0 {
+            return None;
+        }
+        let orig = origin_key(url)?;
+        self.permissions.get(&(orig, kind)).copied()
+    }
+
+    pub fn set_permission(&mut self, url: &str, kind: i32, decision: i32) -> bool {
+        if kind <= 0 {
+            return false;
+        }
+        let Some(orig) = origin_key(url) else {
+            return false;
+        };
+        match decision {
+            1 | 2 => {
+                self.permissions.insert((orig, kind), decision);
+            }
+            0 => {
+                self.permissions.remove(&(orig, kind));
+            }
+            _ => return false,
+        }
+        self.save_permissions();
+        true
+    }
+
+    pub fn clear_permissions(&mut self) {
+        self.permissions.clear();
+        let _ = atomic_write(&self.root.join("permissions.tsv"), "");
+    }
+
+    pub fn clear_force_dark(&mut self) {
+        self.force_dark_origins.clear();
+        self.save_force_dark();
+    }
+
+    pub fn clear_zooms(&mut self) {
+        self.zoom_by_origin.clear();
+        let _ = atomic_write(&self.root.join("zoom.tsv"), "");
+    }
+
     fn save_force_dark(&self) {
         self.save_host_set("force_dark.tsv", &self.force_dark_origins);
     }
@@ -1300,5 +1411,62 @@ mod tests {
         let s2 = ShellStore::load(dir.clone());
         assert_eq!(s2.history[0].visits, 3);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn permissions_persist_and_clear_with_bak() {
+        let dir = std::env::temp_dir().join(format!("xeno_rs_store_v82_perm_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut s = ShellStore::load(dir.clone());
+        assert_eq!(s.get_permission("https://example.com/a", 1), None);
+        assert!(!s.set_permission("javascript:alert(1)", 1, 1));
+        assert!(!s.set_permission("https://example.com/", 0, 1));
+        assert!(s.set_permission("https://Example.COM/page", 1, 1));
+        assert!(s.set_permission("https://example.com/page", 2, 2));
+
+        // Second save creates .bak
+        let s_reload = ShellStore::load(dir.clone());
+        assert_eq!(s_reload.get_permission("https://example.com/other", 1), Some(1));
+        assert_eq!(s_reload.get_permission("https://example.com/other", 2), Some(2));
+        assert!(dir.join("permissions.tsv.bak").is_file());
+
+        // Corrupt primary and verify recovery from .bak
+        let _ = fs::write(dir.join("permissions.tsv"), b"\x00\xffBROKEN");
+        let mut s_rec = ShellStore::load(dir.clone());
+        assert!(s_rec.recovered_files >= 1);
+        assert_eq!(s_rec.get_permission("https://example.com/", 1), Some(1));
+
+        s_rec.clear_permissions();
+        assert_eq!(ShellStore::load(dir.clone()).get_permission("https://example.com/", 1), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_zooms_force_dark_and_notes() {
+        let dir = std::env::temp_dir().join(format!("xeno_rs_store_v82_clr_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut s = ShellStore::load(dir.clone());
+        s.set_zoom("https://example.com/", 1.5);
+        s.toggle_force_dark("https://example.com/", true);
+        s.set_domain_note("https://example.com/", "hello");
+        s.clear_zooms();
+        s.clear_force_dark();
+        s.clear_domain_notes();
+
+        let s2 = ShellStore::load(dir.clone());
+        assert!((s2.get_zoom("https://example.com/") - 1.0).abs() < 0.001);
+        assert!(!s2.is_force_dark("https://example.com/"));
+        assert_eq!(s2.get_domain_note("https://example.com/"), "");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn permission_kind_labels_cover_known_and_unknown() {
+        assert_eq!(permission_kind_label(1), "Microphone");
+        assert_eq!(permission_kind_label(2), "Camera");
+        assert_eq!(permission_kind_label(3), "Geolocation");
+        assert_eq!(permission_kind_label(4), "Notifications");
+        assert_eq!(permission_kind_label(15), "Loopback Network");
+        assert_eq!(permission_kind_label(999), "Unknown Permission");
     }
 }

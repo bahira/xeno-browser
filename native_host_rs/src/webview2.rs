@@ -20,10 +20,23 @@ pub type DownloadCb = extern "C" fn(
     path_len: usize,
 );
 pub type AudioCb = extern "C" fn(ctx: *mut c_void, tab_id: u64, is_playing: i32);
+pub type PermCb = extern "C" fn(
+    ctx: *mut c_void,
+    tab_id: u64,
+    origin_utf8: *const u8,
+    origin_len: usize,
+    kind: i32,
+    is_user_initiated: i32,
+) -> i32;
 
 extern "C" {
     fn xw2_init() -> i32;
-    fn xw2_create_env(user_data_dir: *const u16, cb: EnvCb, ctx: *mut c_void) -> i32;
+    fn xw2_create_env_with_args(
+        user_data_dir: *const u16,
+        browser_args: *const u16,
+        cb: EnvCb,
+        ctx: *mut c_void,
+    ) -> i32;
     fn xw2_create_tab_ex(
         env_ptr: *mut c_void,
         hwnd_ptr: *mut c_void,
@@ -45,10 +58,12 @@ extern "C" {
         on_download: DownloadCb,
         on_audio: AudioCb,
         on_status: StrCb,
+        on_permission: PermCb,
         ctx: *mut c_void,
     ) -> i32;
     fn xw2_tab_set_bounds(ctrl_ptr: *mut c_void, x: i32, y: i32, w: i32, h: i32);
     fn xw2_tab_set_visible(ctrl_ptr: *mut c_void, visible: i32);
+    fn xw2_tab_focus(ctrl_ptr: *mut c_void);
     fn xw2_tab_set_zoom(ctrl_ptr: *mut c_void, zoom: f64);
     fn xw2_tab_navigate(wv_ptr: *mut c_void, url: *const u16);
     fn xw2_tab_navigate_html(wv_ptr: *mut c_void, html: *const u16);
@@ -58,6 +73,7 @@ extern "C" {
     fn xw2_tab_reload(wv_ptr: *mut c_void);
     fn xw2_tab_stop(wv_ptr: *mut c_void);
     fn xw2_tab_print(wv_ptr: *mut c_void);
+    fn xw2_tab_capture_png(wv_ptr: *mut c_void, path: *const u16) -> i32;
     fn xw2_tab_set_muted(wv_ptr: *mut c_void, muted: i32);
     fn xw2_tab_is_playing_audio(wv_ptr: *mut c_void, is_playing: *mut i32);
     fn xw2_tab_exec_script(wv_ptr: *mut c_void, js: *const u16);
@@ -84,9 +100,18 @@ pub fn init_runtime() -> Result<(), i32> {
     }
 }
 
-pub fn create_env(user_data_dir: &str, cb: EnvCb, ctx: *mut c_void) -> Result<(), i32> {
-    let wide = to_wide_nul(user_data_dir);
-    let rc = unsafe { xw2_create_env(wide.as_ptr(), cb, ctx) };
+pub fn create_env_with_args(
+    user_data_dir: &str,
+    browser_args: Option<&str>,
+    cb: EnvCb,
+    ctx: *mut c_void,
+) -> Result<(), i32> {
+    let wide_dir = to_wide_nul(user_data_dir);
+    let wide_args = browser_args.filter(|s| !s.is_empty()).map(to_wide_nul);
+    let args_ptr = wide_args
+        .as_ref()
+        .map_or(std::ptr::null(), Vec::as_ptr);
+    let rc = unsafe { xw2_create_env_with_args(wide_dir.as_ptr(), args_ptr, cb, ctx) };
     if rc == 0 {
         Ok(())
     } else {
@@ -105,6 +130,7 @@ pub struct TabCreateCallbacks {
     pub on_download: DownloadCb,
     pub on_audio: AudioCb,
     pub on_status: StrCb,
+    pub on_permission: PermCb,
 }
 
 pub struct WebViewEnv {
@@ -156,6 +182,7 @@ impl WebViewEnv {
                 cbs.on_download,
                 cbs.on_audio,
                 cbs.on_status,
+                cbs.on_permission,
                 ctx,
             )
         };
@@ -196,6 +223,10 @@ impl WebViewTab {
         unsafe { xw2_tab_set_visible(self.ctrl, i32::from(visible)) };
     }
 
+    pub fn focus(&self) {
+        unsafe { xw2_tab_focus(self.ctrl) };
+    }
+
     pub fn navigate(&self, url: &str) {
         let wide = to_wide_nul(url);
         unsafe { xw2_tab_navigate(self.wv, wide.as_ptr()) };
@@ -231,6 +262,16 @@ impl WebViewTab {
 
     pub fn print(&self) {
         unsafe { xw2_tab_print(self.wv) };
+    }
+
+    pub fn capture_png(&self, path: &str) -> Result<(), i32> {
+        let wide = to_wide_nul(path);
+        let rc = unsafe { xw2_tab_capture_png(self.wv, wide.as_ptr()) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(rc)
+        }
     }
 
     pub fn set_zoom(&self, zoom: f64) {

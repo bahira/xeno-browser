@@ -34,9 +34,38 @@ typedef HRESULT (STDAPICALLTYPE *create_env_fn)(
     ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *env_handler
 );
 
+typedef HRESULT (STDAPICALLTYPE *sh_create_stream_fn)(
+    LPCWSTR psz_file,
+    DWORD grf_mode,
+    DWORD dw_attributes,
+    BOOL f_create,
+    IStream *pstm_template,
+    IStream **ppstm
+);
+
 static HMODULE g_loader = NULL;
 static create_env_fn g_create_env = NULL;
+static HMODULE g_shlwapi = NULL;
+static sh_create_stream_fn g_create_stream = NULL;
 static volatile LONG g_shield_paused = 0;
+
+static wchar_t *xw2_wcsdup(const wchar_t *src) {
+    if (!src) return NULL;
+    size_t len = wcslen(src);
+    wchar_t *out = (wchar_t *)malloc((len + 1u) * sizeof(wchar_t));
+    if (!out) return NULL;
+    memcpy(out, src, (len + 1u) * sizeof(wchar_t));
+    return out;
+}
+
+static wchar_t *xw2_cotask_dup(const wchar_t *src) {
+    if (!src) return NULL;
+    size_t len = wcslen(src);
+    wchar_t *out = (wchar_t *)CoTaskMemAlloc((len + 1u) * sizeof(wchar_t));
+    if (!out) return NULL;
+    memcpy(out, src, (len + 1u) * sizeof(wchar_t));
+    return out;
+}
 
 void xw2_set_shield_paused(int paused) {
     InterlockedExchange(&g_shield_paused, paused ? 1 : 0);
@@ -167,6 +196,194 @@ static ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandlerVtbl g_env_vtbl
     env_invoke,
 };
 
+/* ---------------- ICoreWebView2EnvironmentOptions minimal COM ---------------- */
+
+typedef struct {
+    ICoreWebView2EnvironmentOptions iface;
+    LONG ref;
+    wchar_t *additional_args;
+    wchar_t *language;
+    wchar_t *target_version;
+    BOOL allow_sso;
+} xw2_env_opts;
+
+static HRESULT STDMETHODCALLTYPE eopts_qi(
+    ICoreWebView2EnvironmentOptions *self,
+    REFIID riid,
+    void **ppv
+) {
+    if (!ppv) return E_POINTER;
+    *ppv = NULL;
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_ICoreWebView2EnvironmentOptions)) {
+        *ppv = self;
+        self->lpVtbl->AddRef(self);
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE eopts_addref(ICoreWebView2EnvironmentOptions *self) {
+    return (ULONG)InterlockedIncrement(&((xw2_env_opts *)self)->ref);
+}
+
+static ULONG STDMETHODCALLTYPE eopts_release(ICoreWebView2EnvironmentOptions *self) {
+    xw2_env_opts *o = (xw2_env_opts *)self;
+    LONG r = InterlockedDecrement(&o->ref);
+    if (r == 0) {
+        free(o->additional_args);
+        free(o->language);
+        free(o->target_version);
+        free(o);
+    }
+    return (ULONG)r;
+}
+
+static HRESULT STDMETHODCALLTYPE eopts_get_args(
+    ICoreWebView2EnvironmentOptions *self,
+    LPWSTR *value
+) {
+    if (!value) return E_POINTER;
+    xw2_env_opts *o = (xw2_env_opts *)self;
+    *value = o->additional_args ? xw2_cotask_dup(o->additional_args) : NULL;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE eopts_put_args(
+    ICoreWebView2EnvironmentOptions *self,
+    LPCWSTR value
+) {
+    xw2_env_opts *o = (xw2_env_opts *)self;
+    free(o->additional_args);
+    o->additional_args = (value && value[0] != L'\0') ? xw2_wcsdup(value) : NULL;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE eopts_get_lang(
+    ICoreWebView2EnvironmentOptions *self,
+    LPWSTR *value
+) {
+    if (!value) return E_POINTER;
+    xw2_env_opts *o = (xw2_env_opts *)self;
+    *value = o->language ? xw2_cotask_dup(o->language) : NULL;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE eopts_put_lang(
+    ICoreWebView2EnvironmentOptions *self,
+    LPCWSTR value
+) {
+    xw2_env_opts *o = (xw2_env_opts *)self;
+    free(o->language);
+    o->language = (value && value[0] != L'\0') ? xw2_wcsdup(value) : NULL;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE eopts_get_ver(
+    ICoreWebView2EnvironmentOptions *self,
+    LPWSTR *value
+) {
+    if (!value) return E_POINTER;
+    xw2_env_opts *o = (xw2_env_opts *)self;
+    *value = o->target_version ? xw2_cotask_dup(o->target_version) : NULL;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE eopts_put_ver(
+    ICoreWebView2EnvironmentOptions *self,
+    LPCWSTR value
+) {
+    xw2_env_opts *o = (xw2_env_opts *)self;
+    free(o->target_version);
+    o->target_version = (value && value[0] != L'\0') ? xw2_wcsdup(value) : NULL;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE eopts_get_sso(
+    ICoreWebView2EnvironmentOptions *self,
+    BOOL *allow
+) {
+    if (!allow) return E_POINTER;
+    *allow = ((xw2_env_opts *)self)->allow_sso;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE eopts_put_sso(
+    ICoreWebView2EnvironmentOptions *self,
+    BOOL allow
+) {
+    ((xw2_env_opts *)self)->allow_sso = allow ? TRUE : FALSE;
+    return S_OK;
+}
+
+static ICoreWebView2EnvironmentOptionsVtbl g_env_opts_vtbl = {
+    eopts_qi,
+    eopts_addref,
+    eopts_release,
+    eopts_get_args,
+    eopts_put_args,
+    eopts_get_lang,
+    eopts_put_lang,
+    eopts_get_ver,
+    eopts_put_ver,
+    eopts_get_sso,
+    eopts_put_sso,
+};
+
+/* ---------------- CapturePreview completed handler ---------------- */
+
+typedef struct {
+    ICoreWebView2CapturePreviewCompletedHandler iface;
+    LONG ref;
+    IStream *stream;
+} xw2_cap_handler;
+
+static HRESULT STDMETHODCALLTYPE cap_qi(
+    ICoreWebView2CapturePreviewCompletedHandler *self,
+    REFIID riid,
+    void **ppv
+) {
+    if (!ppv) return E_POINTER;
+    *ppv = NULL;
+    if (IsEqualIID(riid, &IID_IUnknown)) {
+        *ppv = self;
+        self->lpVtbl->AddRef(self);
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE cap_addref(ICoreWebView2CapturePreviewCompletedHandler *self) {
+    return (ULONG)InterlockedIncrement(&((xw2_cap_handler *)self)->ref);
+}
+
+static ULONG STDMETHODCALLTYPE cap_release(ICoreWebView2CapturePreviewCompletedHandler *self) {
+    xw2_cap_handler *h = (xw2_cap_handler *)self;
+    LONG r = InterlockedDecrement(&h->ref);
+    if (r == 0) {
+        if (h->stream) h->stream->lpVtbl->Release(h->stream);
+        free(h);
+    }
+    return (ULONG)r;
+}
+
+static HRESULT STDMETHODCALLTYPE cap_invoke(
+    ICoreWebView2CapturePreviewCompletedHandler *self,
+    HRESULT error_code
+) {
+    (void)error_code;
+    xw2_cap_handler *h = (xw2_cap_handler *)self;
+    if (h->stream) {
+        h->stream->lpVtbl->Commit(h->stream, STGC_DEFAULT);
+        h->stream->lpVtbl->Release(h->stream);
+        h->stream = NULL;
+    }
+    return S_OK;
+}
+
+static ICoreWebView2CapturePreviewCompletedHandlerVtbl g_cap_vtbl = {
+    cap_qi, cap_addref, cap_release, cap_invoke,
+};
+
 /* ---------------- Shared tab event handlers ---------------- */
 
 typedef struct {
@@ -182,6 +399,7 @@ typedef struct {
     xw2_download_cb on_download;
     xw2_audio_cb on_audio;
     xw2_str_cb on_status;
+    xw2_perm_cb on_permission;
 } xw2_tab_sink;
 
 typedef struct {
@@ -792,6 +1010,93 @@ static ICoreWebView2StatusBarTextChangedEventHandlerVtbl g_status_vtbl = {
     st_qi, st_addref, st_release, st_invoke,
 };
 
+/* ---------------- PermissionRequested handler ---------------- */
+
+typedef struct {
+    ICoreWebView2PermissionRequestedEventHandler iface;
+    LONG ref;
+    xw2_tab_sink sink;
+} xw2_perm_handler;
+
+static HRESULT STDMETHODCALLTYPE perm_qi(
+    ICoreWebView2PermissionRequestedEventHandler *self,
+    REFIID riid,
+    void **ppv
+) {
+    if (!ppv) return E_POINTER;
+    *ppv = NULL;
+    if (IsEqualIID(riid, &IID_IUnknown)) {
+        *ppv = self;
+        self->lpVtbl->AddRef(self);
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE perm_addref(ICoreWebView2PermissionRequestedEventHandler *self) {
+    return (ULONG)InterlockedIncrement(&((xw2_perm_handler *)self)->ref);
+}
+
+static ULONG STDMETHODCALLTYPE perm_release(ICoreWebView2PermissionRequestedEventHandler *self) {
+    xw2_perm_handler *h = (xw2_perm_handler *)self;
+    LONG r = InterlockedDecrement(&h->ref);
+    if (r == 0) free(h);
+    return (ULONG)r;
+}
+
+static HRESULT STDMETHODCALLTYPE perm_invoke(
+    ICoreWebView2PermissionRequestedEventHandler *self,
+    ICoreWebView2 *sender,
+    ICoreWebView2PermissionRequestedEventArgs *args
+) {
+    (void)sender;
+    xw2_perm_handler *h = (xw2_perm_handler *)self;
+    if (!args || !h->sink.on_permission) {
+        if (args) {
+            ICoreWebView2PermissionRequestedEventArgs_put_State(
+                args, COREWEBVIEW2_PERMISSION_STATE_DENY);
+        }
+        return S_OK;
+    }
+
+    COREWEBVIEW2_PERMISSION_KIND kind = COREWEBVIEW2_PERMISSION_KIND_UNKNOWN_PERMISSION;
+    BOOL user_init = FALSE;
+    LPWSTR wuri = NULL;
+    (void)ICoreWebView2PermissionRequestedEventArgs_get_PermissionKind(args, &kind);
+    (void)ICoreWebView2PermissionRequestedEventArgs_get_IsUserInitiated(args, &user_init);
+
+    int decision = 2; /* Safe default: deny on error/unknown */
+    if (SUCCEEDED(ICoreWebView2PermissionRequestedEventArgs_get_Uri(args, &wuri)) && wuri) {
+        char *u8 = NULL;
+        size_t len = 0u;
+        if (xw2_utf16_to_utf8(wuri, &u8, &len) && u8) {
+            decision = h->sink.on_permission(
+                h->sink.ctx,
+                h->sink.tab_id,
+                (const uint8_t *)u8,
+                len,
+                (int)kind,
+                user_init ? 1 : 0
+            );
+            free(u8);
+        }
+        CoTaskMemFree(wuri);
+    }
+
+    COREWEBVIEW2_PERMISSION_STATE state = COREWEBVIEW2_PERMISSION_STATE_DENY;
+    if (decision == 1) {
+        state = COREWEBVIEW2_PERMISSION_STATE_ALLOW;
+    } else if (decision == 0) {
+        state = COREWEBVIEW2_PERMISSION_STATE_DEFAULT;
+    }
+    (void)ICoreWebView2PermissionRequestedEventArgs_put_State(args, state);
+    return S_OK;
+}
+
+static ICoreWebView2PermissionRequestedEventHandlerVtbl g_perm_vtbl = {
+    perm_qi, perm_addref, perm_release, perm_invoke,
+};
+
 /* ---------------- Controller completed handler ---------------- */
 
 typedef struct {
@@ -957,6 +1262,17 @@ static HRESULT STDMETHODCALLTYPE ctrl_invoke(
             }
         }
 
+        if (h->sink.on_permission) {
+            xw2_perm_handler *pmh = (xw2_perm_handler *)calloc(1, sizeof(*pmh));
+            if (pmh) {
+                pmh->iface.lpVtbl = &g_perm_vtbl;
+                pmh->ref = 1;
+                pmh->sink = h->sink;
+                ICoreWebView2_add_PermissionRequested(wv, &pmh->iface, &tok);
+                pmh->iface.lpVtbl->Release(&pmh->iface);
+            }
+        }
+
         for (size_t i = 0u; i < sizeof(XW2_AD_PATTERNS) / sizeof(XW2_AD_PATTERNS[0]); i++) {
             ICoreWebView2_AddWebResourceRequestedFilter(
                 wv, XW2_AD_PATTERNS[i], COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
@@ -1002,7 +1318,12 @@ int xw2_init(void) {
     return 0;
 }
 
-int xw2_create_env(const wchar_t *user_data_dir, xw2_env_cb cb, void *ctx) {
+int xw2_create_env_with_args(
+    const wchar_t *user_data_dir,
+    const wchar_t *browser_args,
+    xw2_env_cb cb,
+    void *ctx
+) {
     if (!g_create_env) {
         int rc = xw2_init();
         if (rc != 0) return rc;
@@ -1013,9 +1334,37 @@ int xw2_create_env(const wchar_t *user_data_dir, xw2_env_cb cb, void *ctx) {
     h->ref = 1;
     h->cb = cb;
     h->ctx = ctx;
-    HRESULT hr = g_create_env(NULL, user_data_dir, NULL, &h->iface);
+
+    xw2_env_opts *opts = NULL;
+    if (browser_args && browser_args[0] != L'\0') {
+        opts = (xw2_env_opts *)calloc(1, sizeof(*opts));
+        if (!opts) {
+            h->iface.lpVtbl->Release(&h->iface);
+            return -4;
+        }
+        opts->iface.lpVtbl = &g_env_opts_vtbl;
+        opts->ref = 1;
+        opts->additional_args = xw2_wcsdup(browser_args);
+        opts->language = NULL;
+        opts->target_version = NULL;
+        opts->allow_sso = FALSE;
+    }
+
+    HRESULT hr = g_create_env(
+        NULL,
+        user_data_dir,
+        opts ? &opts->iface : NULL,
+        &h->iface
+    );
+    if (opts) {
+        opts->iface.lpVtbl->Release(&opts->iface);
+    }
     h->iface.lpVtbl->Release(&h->iface);
     return SUCCEEDED(hr) ? 0 : (int)hr;
+}
+
+int xw2_create_env(const wchar_t *user_data_dir, xw2_env_cb cb, void *ctx) {
+    return xw2_create_env_with_args(user_data_dir, NULL, cb, ctx);
 }
 
 int xw2_create_tab_ex(
@@ -1039,6 +1388,7 @@ int xw2_create_tab_ex(
     xw2_download_cb on_download,
     xw2_audio_cb on_audio,
     xw2_str_cb on_status,
+    xw2_perm_cb on_permission,
     void *ctx
 ) {
     if (!env_ptr || !hwnd_ptr) return -1;
@@ -1060,6 +1410,7 @@ int xw2_create_tab_ex(
     ch->sink.on_download = on_download;
     ch->sink.on_audio = on_audio;
     ch->sink.on_status = on_status;
+    ch->sink.on_permission = on_permission;
     ch->bounds.left = x;
     ch->bounds.top = y;
     ch->bounds.right = x + (w > 1 ? w : 1);
@@ -1119,7 +1470,7 @@ int xw2_create_tab(
     return xw2_create_tab_ex(
         env_ptr, hwnd_ptr, tab_id, initial_url, x, y, w, h, visible, 0,
         on_ready, on_title, on_source, on_new_win, on_blocked, on_loading,
-        NULL, NULL, NULL, NULL, ctx
+        NULL, NULL, NULL, NULL, NULL, ctx
     );
 }
 
@@ -1136,6 +1487,14 @@ void xw2_tab_set_bounds(void *ctrl_ptr, int x, int y, int w, int h) {
 void xw2_tab_set_visible(void *ctrl_ptr, int visible) {
     if (!ctrl_ptr) return;
     ICoreWebView2Controller_put_IsVisible((ICoreWebView2Controller *)ctrl_ptr, visible ? TRUE : FALSE);
+}
+
+void xw2_tab_focus(void *ctrl_ptr) {
+    if (!ctrl_ptr) return;
+    (void)ICoreWebView2Controller_MoveFocus(
+        (ICoreWebView2Controller *)ctrl_ptr,
+        COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC
+    );
 }
 
 void xw2_tab_set_zoom(void *ctrl_ptr, double zoom) {
@@ -1199,6 +1558,47 @@ void xw2_tab_print(void *wv_ptr) {
         if (SUCCEEDED(hr)) return;
     }
     ICoreWebView2_ExecuteScript((ICoreWebView2 *)wv_ptr, L"window.print()", NULL);
+}
+
+int xw2_tab_capture_png(void *wv_ptr, const wchar_t *path) {
+    if (!wv_ptr || !path || path[0] == L'\0') return -1;
+    if (!g_shlwapi) {
+        g_shlwapi = LoadLibraryW(L"shlwapi.dll");
+        if (!g_shlwapi) return -2;
+    }
+    if (!g_create_stream) {
+        FARPROC p = GetProcAddress(g_shlwapi, "SHCreateStreamOnFileEx");
+        if (!p) return -3;
+        memcpy(&g_create_stream, &p, sizeof(g_create_stream));
+    }
+    IStream *stream = NULL;
+    HRESULT hr = g_create_stream(
+        path,
+        STGM_CREATE | STGM_WRITE | STGM_SHARE_DENY_NONE,
+        FILE_ATTRIBUTE_NORMAL,
+        TRUE,
+        NULL,
+        &stream
+    );
+    if (FAILED(hr) || !stream) return (int)hr;
+
+    xw2_cap_handler *ch = (xw2_cap_handler *)calloc(1, sizeof(*ch));
+    if (!ch) {
+        stream->lpVtbl->Release(stream);
+        return -4;
+    }
+    ch->iface.lpVtbl = &g_cap_vtbl;
+    ch->ref = 1;
+    ch->stream = stream;
+
+    hr = ICoreWebView2_CapturePreview(
+        (ICoreWebView2 *)wv_ptr,
+        COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+        stream,
+        &ch->iface
+    );
+    ch->iface.lpVtbl->Release(&ch->iface);
+    return SUCCEEDED(hr) ? 0 : (int)hr;
 }
 
 void xw2_tab_set_muted(void *wv_ptr, int muted) {

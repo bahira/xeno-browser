@@ -23,9 +23,23 @@ typedef void (*xw2_download_cb)(
     size_t path_len
 );
 typedef void (*xw2_audio_cb)(void *ctx, uint64_t tab_id, int is_playing);
+typedef int (*xw2_perm_cb)(
+    void *ctx,
+    uint64_t tab_id,
+    const uint8_t *origin_utf8,
+    size_t origin_len,
+    int kind,
+    int is_user_initiated
+);
 
 int xw2_init(void);
 int xw2_create_env(const wchar_t *user_data_dir, xw2_env_cb cb, void *ctx);
+int xw2_create_env_with_args(
+    const wchar_t *user_data_dir,
+    const wchar_t *browser_args,
+    xw2_env_cb cb,
+    void *ctx
+);
 int xw2_create_tab(
     void *env_ptr,
     void *hwnd_ptr,
@@ -65,10 +79,12 @@ int xw2_create_tab_ex(
     xw2_download_cb on_download,
     xw2_audio_cb on_audio,
     xw2_str_cb on_status,
+    xw2_perm_cb on_permission,
     void *ctx
 );
 void xw2_tab_set_bounds(void *ctrl_ptr, int x, int y, int w, int h);
 void xw2_tab_set_visible(void *ctrl_ptr, int visible);
+void xw2_tab_focus(void *ctrl_ptr);
 void xw2_tab_set_zoom(void *ctrl_ptr, double zoom);
 void xw2_tab_navigate(void *wv_ptr, const wchar_t *url);
 void xw2_tab_navigate_html(void *wv_ptr, const wchar_t *html);
@@ -78,6 +94,7 @@ void xw2_tab_nav_state(void *wv_ptr, int *can_back, int *can_fwd);
 void xw2_tab_reload(void *wv_ptr);
 void xw2_tab_stop(void *wv_ptr);
 void xw2_tab_print(void *wv_ptr);
+int xw2_tab_capture_png(void *wv_ptr, const wchar_t *path);
 void xw2_tab_set_muted(void *wv_ptr, int muted);
 void xw2_tab_is_playing_audio(void *wv_ptr, int *is_playing);
 void xw2_tab_exec_script(void *wv_ptr, const wchar_t *js);
