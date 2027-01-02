@@ -19,11 +19,14 @@ Provides:
 
 from __future__ import annotations
 
+import base64
 import collections
 import copy
+import csv
 import fnmatch
 import html
 import html.parser
+import io
 import json
 import math
 import os
@@ -34,6 +37,8 @@ import threading
 import time
 import urllib.parse
 import uuid
+import xml.dom.minidom
+import xml.etree.ElementTree as ET
 from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence, Tuple
 
 MAX_CALC_LEN = 256
@@ -1215,3 +1220,164 @@ def build_diagnostics_html(info: Mapping[str, Any]) -> str:
 </body>
 </html>
 """
+
+
+# ---------------------------------------------------------------------------
+# v8.2 (#149, #159, #188) Code Snippets, Tables->CSV & Offline Dev Tools
+# ---------------------------------------------------------------------------
+
+_CODE_LANG_RE = re.compile(r"\b(?:language|lang)-([A-Za-z0-9_+-]+)\b", re.IGNORECASE)
+_XXE_FORBIDDEN_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+MAX_DEV_TOOL_BYTES = 1024 * 1024
+
+
+class _CodeSnippetParser(html.parser.HTMLParser):
+    def __init__(self, max_snippets: int) -> None:
+        super().__init__(convert_charrefs=True)
+        self.max_snippets = max(0, int(max_snippets))
+        self.snippets: List[Dict[str, str]] = []
+        self._pre_depth = 0
+        self._pre_lang = ""
+        self._in_code = False
+        self._code_lang = ""
+        self._buf: List[str] = []
+
+    @staticmethod
+    def _lang_from_attrs(attrs: List[Tuple[str, Optional[str]]]) -> str:
+        for k, v in attrs:
+            if k and k.lower() == "class" and v:
+                m = _CODE_LANG_RE.search(v)
+                if m:
+                    return m.group(1).lower()
+            if k and k.lower() in ("data-lang", "data-language") and v:
+                return v.strip().lower()[:32]
+        return ""
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        t = tag.lower()
+        if t == "pre":
+            self._pre_depth += 1
+            if self._pre_depth == 1:
+                self._pre_lang = self._lang_from_attrs(attrs)
+        elif t == "code" and self._pre_depth > 0 and not self._in_code:
+            if len(self.snippets) < self.max_snippets:
+                self._in_code = True
+                self._code_lang = self._lang_from_attrs(attrs) or self._pre_lang
+                self._buf = []
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t == "code" and self._in_code:
+            self._in_code = False
+            text = "".join(self._buf)
+            self.snippets.append({"language": self._code_lang, "code": text})
+            self._buf = []
+            self._code_lang = ""
+        elif t == "pre" and self._pre_depth > 0:
+            self._pre_depth -= 1
+            if self._pre_depth == 0:
+                self._pre_lang = ""
+
+    def handle_data(self, data: str) -> None:
+        if self._in_code:
+            self._buf.append(data)
+
+
+def extract_code_snippets(html_text: str, max_snippets: int = 50) -> List[Dict[str, str]]:
+    """Extract ``<pre><code>`` blocks with detected language class and unescaped code text."""
+    raw = str(html_text or "")
+    if len(raw) > MAX_HTML_BYTES:
+        raw = raw[:MAX_HTML_BYTES]
+    cap = max(0, int(max_snippets))
+    if cap == 0:
+        return []
+    parser = _CodeSnippetParser(max_snippets=cap)
+    try:
+        parser.feed(raw)
+        parser.close()
+    except Exception:
+        pass
+    return parser.snippets[:cap]
+
+
+def tables_to_csv(tables: Sequence[Sequence[Sequence[str]]]) -> List[str]:
+    """Convert extracted 2D HTML tables into RFC 4180 CSV strings."""
+    out: List[str] = []
+    for table in tables:
+        buf = io.StringIO()
+        writer = csv.writer(buf, quoting=csv.QUOTE_MINIMAL, lineterminator="\r\n")
+        for row in table:
+            writer.writerow([str(cell) for cell in row])
+        out.append(buf.getvalue())
+    return out
+
+
+def _b64url_decode_bytes(segment: str) -> bytes:
+    cleaned = segment.strip()
+    if not cleaned:
+        raise ValueError("Empty base64url segment")
+    pad = "=" * ((-len(cleaned)) % 4)
+    return base64.urlsafe_b64decode((cleaned + pad).encode("ascii"))
+
+
+def dev_tool_transform(mode: str, text: str) -> Dict[str, Any]:
+    """Run offline developer utility transforms (no network, XXE-safe, NO JWT verification)."""
+    m = str(mode or "").strip().lower()
+    raw = str(text if text is not None else "")
+    if len(raw.encode("utf-8", errors="ignore")) > MAX_DEV_TOOL_BYTES:
+        raise ValueError("Input exceeds maximum allowed size (1 MiB)")
+
+    if m == "jwt_decode":
+        parts = raw.strip().split(".")
+        if len(parts) != 3:
+            raise ValueError("Invalid JWT format: expected 3 dot-separated segments")
+        header_obj = json.loads(_b64url_decode_bytes(parts[0]).decode("utf-8"))
+        payload_obj = json.loads(_b64url_decode_bytes(parts[1]).decode("utf-8"))
+        exp_status = "missing"
+        if isinstance(payload_obj, Mapping) and "exp" in payload_obj:
+            exp_raw = payload_obj["exp"]
+            if isinstance(exp_raw, (int, float)) and not isinstance(exp_raw, bool) and math.isfinite(float(exp_raw)):
+                exp_status = "expired" if time.time() >= float(exp_raw) else "valid"
+            else:
+                exp_status = "invalid"
+        header_pretty = json.dumps(header_obj, indent=2, sort_keys=True, ensure_ascii=False)
+        payload_pretty = json.dumps(payload_obj, indent=2, sort_keys=True, ensure_ascii=False)
+        return {
+            "mode": "jwt_decode",
+            "ok": True,
+            "header": header_pretty,
+            "payload": payload_pretty,
+            "exp_status": exp_status,
+            "signature_verified": False,
+            "warning": "Signature is NOT verified (offline decode only).",
+            "output": f"HEADER:\n{header_pretty}\n\nPAYLOAD:\n{payload_pretty}\n\nEXP: {exp_status} (signature NOT verified)",
+        }
+
+    if m == "base64_encode":
+        encoded = base64.b64encode(raw.encode("utf-8")).decode("ascii")
+        return {"mode": "base64_encode", "ok": True, "output": encoded}
+
+    if m == "base64_decode":
+        compact = re.sub(r"\s+", "", raw)
+        decoded_bytes = base64.b64decode(compact.encode("ascii"), validate=True)
+        return {"mode": "base64_decode", "ok": True, "output": decoded_bytes.decode("utf-8")}
+
+    if m == "xml_pretty":
+        if _XXE_FORBIDDEN_RE.search(raw):
+            raise ValueError("Rejected XML containing DOCTYPE or ENTITY declaration")
+        root = ET.fromstring(raw)
+        xml_bytes = ET.tostring(root, encoding="utf-8")
+        dom = xml.dom.minidom.parseString(xml_bytes)
+        pretty = dom.toprettyxml(indent="  ")
+        lines = [line for line in pretty.splitlines() if line.strip()]
+        return {"mode": "xml_pretty", "ok": True, "output": "\n".join(lines)}
+
+    if m == "json_pretty":
+        parsed = json.loads(raw)
+        pretty_json = json.dumps(parsed, indent=2, sort_keys=True, ensure_ascii=False)
+        return {"mode": "json_pretty", "ok": True, "output": pretty_json}
+
+    raise ValueError(
+        f"Unsupported dev tool mode: {mode!r} "
+        "(expected jwt_decode, base64_encode, base64_decode, xml_pretty, or json_pretty)"
+    )

@@ -1723,3 +1723,80 @@ SHORTCUTS_CATALOG: Tuple[Dict[str, Any], ...] = (
         ],
     },
 )
+
+
+# ---------------------------------------------------------------------------
+# 14. v8.2 Bookmark Deduplication & Repair (#216)
+# ---------------------------------------------------------------------------
+
+
+def _normalize_bookmark_dedup_key(url: str) -> str:
+    canonical = _canonical_url_no_fragment(url)
+    if not canonical:
+        return ""
+    try:
+        split = urllib.parse.urlsplit(canonical)
+    except ValueError:
+        return canonical
+    path = split.path or "/"
+    if len(path) > 1 and path.endswith("/"):
+        path = path.rstrip("/")
+    return urllib.parse.urlunsplit((split.scheme, split.netloc, path, split.query, ""))
+
+
+def deduplicate_and_repair_bookmarks(tree: BookmarkFolderTree) -> Dict[str, int]:
+    """Remove invalid/dangerous-scheme & duplicate bookmarks and repair empty titles."""
+    seen_keys: set[str] = set()
+    kept: Dict[str, Dict[str, Any]] = {}
+    duplicates_removed = 0
+    invalid_removed = 0
+    titles_repaired = 0
+
+    # Sort deterministically by creation time so the oldest bookmark is kept on collision.
+    ordered = sorted(
+        tree._bookmarks.items(),
+        key=lambda pair: (float(pair[1].get("created_at") or 0.0), pair[0]),
+    )
+
+    for bid, bm in ordered:
+        raw_url = str(bm.get("url") or "").strip()
+        try:
+            clean_url = _normalize_http_url(raw_url, allow_xeno=True)
+        except ValueError:
+            invalid_removed += 1
+            continue
+
+        dedup_key = _normalize_bookmark_dedup_key(clean_url)
+        if not dedup_key:
+            invalid_removed += 1
+            continue
+        if dedup_key in seen_keys:
+            duplicates_removed += 1
+            continue
+        seen_keys.add(dedup_key)
+
+        new_bm = dict(bm)
+        new_bm["url"] = clean_url
+        if new_bm.get("folder_id") not in tree._folders:
+            new_bm["folder_id"] = tree.ROOT_ID
+
+        title = str(new_bm.get("title") or "").strip()
+        if not title:
+            parsed = urllib.parse.urlparse(clean_url)
+            repaired = (parsed.hostname or "").strip() or clean_url
+            new_bm["title"] = repaired
+            titles_repaired += 1
+
+        kept[bid] = new_bm
+
+    changed = bool(duplicates_removed or invalid_removed or titles_repaired or len(kept) != len(tree._bookmarks))
+    tree._bookmarks = kept
+    if changed and tree._storage_path:
+        tree.save()
+
+    return {
+        "duplicates_removed": duplicates_removed,
+        "invalid_removed": invalid_removed,
+        "titles_repaired": titles_repaired,
+        "remaining": len(kept),
+    }

@@ -19,7 +19,68 @@ from typing import Any, Dict, List
 
 USERSCRIPTS_FILENAME = "userscripts.json"
 MAX_USERSCRIPT_BYTES = 131_072
+ALLOWED_GRANTS: frozenset[str] = frozenset({"none", "XENO_notify", "XENO_clipboard"})
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_META_BLOCK_RE = re.compile(
+    r"//\s*==UserScript==(.*?)//\s*==/UserScript==",
+    re.DOTALL | re.IGNORECASE,
+)
+_GRANT_LINE_RE = re.compile(r"^\s*//\s*@grant\s+(\S+)\s*$", re.MULTILINE)
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _normalize_origin(url_or_origin: str) -> str:
+    raw = str(url_or_origin or "").strip()
+    if not raw or _CTRL_RE.search(raw):
+        return ""
+    try:
+        parsed = urllib.parse.urlparse(raw)
+    except ValueError:
+        return ""
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return ""
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host:
+        return ""
+    try:
+        port = parsed.port
+    except ValueError:
+        return ""
+    fmt_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    if port is not None and port != _DEFAULT_PORTS[scheme]:
+        return f"{scheme}://{fmt_host}:{port}"
+    return f"{scheme}://{fmt_host}"
+
+
+def parse_grants(source: str) -> List[str]:
+    """Parse ``// @grant`` directives from a userscript metadata header block."""
+    raw = str(source or "")
+    m = _META_BLOCK_RE.search(raw)
+    if not m:
+        return []
+    header = m.group(1)
+    seen: set[str] = set()
+    grants: List[str] = []
+    for gm in _GRANT_LINE_RE.finditer(header):
+        grant = gm.group(1).strip()
+        if grant and grant not in seen:
+            seen.add(grant)
+            grants.append(grant)
+    return grants
+
+
+def validate_script_grants(source: str) -> Dict[str, Any]:
+    """Validate ``@grant`` directives against ``ALLOWED_GRANTS``."""
+    grants = parse_grants(source)
+    allowed = [g for g in grants if g in ALLOWED_GRANTS]
+    disallowed = [g for g in grants if g not in ALLOWED_GRANTS]
+    return {
+        "valid": len(disallowed) == 0,
+        "grants": grants,
+        "allowed": allowed,
+        "disallowed": disallowed,
+    }
 
 
 def match_url_pattern(pattern: str, url: str) -> bool:
@@ -192,9 +253,16 @@ class UserScriptStore:
         self._save(cleaned)
 
     def matching_scripts_for_url(self, url: str) -> List[Dict[str, str]]:
+        norm_origin = _normalize_origin(url)
         out: List[Dict[str, str]] = []
         for s in self._load():
             if not bool(s.get("enabled", True)):
+                continue
+            revoked = {str(o) for o in (s.get("revoked_origins") or []) if o}
+            if norm_origin and norm_origin in revoked:
+                continue
+            allowed = {str(o) for o in (s.get("allowed_origins") or []) if o}
+            if allowed and norm_origin not in allowed:
                 continue
             if match_url_pattern(str(s.get("match") or ""), url):
                 out.append(
@@ -204,3 +272,57 @@ class UserScriptStore:
                     }
                 )
         return out
+
+    def allow_script_origin(self, script_id: str, origin: str) -> bool:
+        tid = str(script_id or "").strip()
+        norm_origin = _normalize_origin(origin)
+        if not tid or not norm_origin:
+            return False
+        items = self._load()
+        for x in items:
+            if str(x.get("id") or "") == tid:
+                allowed = [str(o) for o in (x.get("allowed_origins") or []) if o]
+                if norm_origin not in allowed:
+                    allowed.append(norm_origin)
+                revoked = [str(o) for o in (x.get("revoked_origins") or []) if o and str(o) != norm_origin]
+                x["allowed_origins"] = allowed
+                x["revoked_origins"] = revoked
+                x["updated_ts"] = time.time()
+                self._save(items)
+                return True
+        return False
+
+    def revoke_script_origin(self, script_id: str, origin: str) -> bool:
+        tid = str(script_id or "").strip()
+        norm_origin = _normalize_origin(origin)
+        if not tid or not norm_origin:
+            return False
+        items = self._load()
+        for x in items:
+            if str(x.get("id") or "") == tid:
+                revoked = [str(o) for o in (x.get("revoked_origins") or []) if o]
+                if norm_origin not in revoked:
+                    revoked.append(norm_origin)
+                allowed = [str(o) for o in (x.get("allowed_origins") or []) if o and str(o) != norm_origin]
+                x["revoked_origins"] = revoked
+                x["allowed_origins"] = allowed
+                x["updated_ts"] = time.time()
+                self._save(items)
+                return True
+        return False
+
+    def is_origin_allowed_for_script(self, script_id: str, origin: str) -> bool:
+        tid = str(script_id or "").strip()
+        norm_origin = _normalize_origin(origin)
+        if not tid or not norm_origin:
+            return False
+        for x in self._load():
+            if str(x.get("id") or "") == tid:
+                revoked = {str(o) for o in (x.get("revoked_origins") or []) if o}
+                if norm_origin in revoked:
+                    return False
+                allowed = {str(o) for o in (x.get("allowed_origins") or []) if o}
+                if allowed:
+                    return norm_origin in allowed
+                return match_url_pattern(str(x.get("match") or ""), norm_origin + "/")
+        return False

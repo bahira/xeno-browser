@@ -15,6 +15,8 @@ Provides:
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import ipaddress
 import os
 import re
@@ -22,7 +24,8 @@ import struct
 import tempfile
 import unicodedata
 import urllib.parse
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Tuple
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Tuple, Union
 
 MAX_URL_LEN = 8192
 MAX_HOST_LEN = 512
@@ -791,3 +794,60 @@ def redact_secrets(text: str) -> Tuple[str, int]:
         out, n = pattern.subn(repl, out)
         total += n
     return out, total
+
+
+# ---------------------------------------------------------------------------
+# v8.2 (#75 & #271) Streaming File Hashes & Constant-Time Checksum Verifier
+# ---------------------------------------------------------------------------
+
+_HASH_CHUNK_SIZE = 65536
+_HEX_RE = re.compile(r"^[0-9a-f]+$")
+
+
+def compute_file_hashes(path: Union[str, Path]) -> Dict[str, str]:
+    """Compute streaming SHA-256, SHA-512, and size_bytes for a file (64 KiB chunks)."""
+    target = Path(os.path.abspath(str(path)))
+    sha256_h = hashlib.sha256()
+    sha512_h = hashlib.sha512()
+    total = 0
+    with target.open("rb") as fh:
+        while True:
+            chunk = fh.read(_HASH_CHUNK_SIZE)
+            if not chunk:
+                break
+            sha256_h.update(chunk)
+            sha512_h.update(chunk)
+            total += len(chunk)
+    return {
+        "sha256": sha256_h.hexdigest(),
+        "sha512": sha512_h.hexdigest(),
+        "size_bytes": str(total),
+    }
+
+
+def verify_file_checksum(path: Union[str, Path], expected: str) -> Dict[str, Any]:
+    """Verify a file checksum (auto-detects SHA-256/SHA-512) using constant-time comparison."""
+    raw = str(expected or "").strip().lower()
+    for prefix in ("sha256:", "sha512:"):
+        if raw.startswith(prefix):
+            raw = raw[len(prefix):].strip()
+            break
+    if not _HEX_RE.match(raw):
+        raise ValueError("Expected checksum must be hexadecimal SHA-256 (64) or SHA-512 (128) chars")
+    if len(raw) == 64:
+        algo = "sha256"
+    elif len(raw) == 128:
+        algo = "sha512"
+    else:
+        raise ValueError(f"Unsupported checksum length {len(raw)} (expected 64 for SHA-256 or 128 for SHA-512)")
+
+    hashes = compute_file_hashes(path)
+    actual = hashes[algo]
+    valid = hmac.compare_digest(actual.encode("ascii"), raw.encode("ascii"))
+    return {
+        "valid": valid,
+        "algorithm": algo,
+        "expected": raw,
+        "actual": actual,
+        "size_bytes": int(hashes["size_bytes"]),
+    }

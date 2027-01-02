@@ -27,9 +27,12 @@ import tempfile
 import time
 import urllib.parse
 import uuid
+from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 VAULT_FILENAME = "passwords.vault.json"
+SECURE_NOTES_FILENAME = "secure_notes.vault.json"
+RECOVERY_CODES_FILENAME = "recovery_codes.vault.json"
 KEY_FILENAME = "vault.key"
 _DPAPI_ENTROPY = b"XENO-Browser-Vault-v1"
 _CRYPTPROTECT_UI_FORBIDDEN = 0x1
@@ -398,6 +401,188 @@ class PasswordVault:
 
     def clear(self) -> None:
         self._save_raw([])
+
+    # -- Vault v3: Encrypted Secure Notes & Recovery Code Sets (#270) --
+
+    def _notes_path(self) -> str:
+        return os.path.join(self.profile_dir, SECURE_NOTES_FILENAME)
+
+    def _recovery_path(self) -> str:
+        return os.path.join(self.profile_dir, RECOVERY_CODES_FILENAME)
+
+    def _load_encrypted_collection(self, path: str) -> List[Dict[str, Any]]:
+        if not os.path.isfile(path):
+            return []
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                doc = json.load(fh)
+            items = doc.get("items", []) if isinstance(doc, dict) else []
+            return [x for x in items if isinstance(x, dict)]
+        except Exception:
+            return []
+
+    def _save_encrypted_collection(self, path: str, items: List[Dict[str, Any]]) -> None:
+        _atomic_write_json(path, {"version": 1, "items": items})
+
+    def save_secure_note(
+        self,
+        title: str,
+        body: str,
+        tags: Sequence[str] = (),
+        *,
+        note_id: Optional[str] = None,
+    ) -> "SecureNote":
+        clean_title = str(title or "").strip()[:200]
+        if not clean_title:
+            raise ValueError("Secure note title must be non-empty")
+        clean_body = str(body or "")
+        if len(clean_body.encode("utf-8")) > 256 * 1024:
+            raise ValueError("Secure note body exceeds 256 KiB limit")
+        clean_tags = tuple(sorted({str(t).strip().lower()[:40] for t in tags if str(t).strip()}))
+        now_ts = time.time()
+        nid = str(note_id or "").strip() or uuid.uuid4().hex
+        note = SecureNote(id=nid, title=clean_title, body=clean_body, tags=clean_tags, updated_at=now_ts)
+        enc = self._encrypt(json.dumps(note.to_dict(), ensure_ascii=False))
+        rec = {"id": nid, "scheme": enc["scheme"], "blob": enc["blob"], "updated_at": now_ts}
+
+        items = self._load_encrypted_collection(self._notes_path())
+        updated = False
+        for i, existing in enumerate(items):
+            if str(existing.get("id") or "") == nid:
+                items[i] = rec
+                updated = True
+                break
+        if not updated:
+            items.append(rec)
+        self._save_encrypted_collection(self._notes_path(), items)
+        return note
+
+    def get_secure_note(self, note_id: str) -> Optional["SecureNote"]:
+        tid = str(note_id or "").strip()
+        if not tid:
+            return None
+        for rec in self._load_encrypted_collection(self._notes_path()):
+            if str(rec.get("id") or "") == tid:
+                raw = self._decrypt(str(rec.get("scheme") or ""), str(rec.get("blob") or ""))
+                return SecureNote.from_dict(json.loads(raw))
+        return None
+
+    def list_secure_notes(self, query: str = "") -> List["SecureNote"]:
+        q = str(query or "").strip().lower()
+        notes: List[SecureNote] = []
+        for rec in self._load_encrypted_collection(self._notes_path()):
+            raw = self._decrypt(str(rec.get("scheme") or ""), str(rec.get("blob") or ""))
+            note = SecureNote.from_dict(json.loads(raw))
+            if q:
+                hay = f"{note.title} {note.body} {' '.join(note.tags)}".lower()
+                if q not in hay:
+                    continue
+            notes.append(note)
+        notes.sort(key=lambda n: n.updated_at, reverse=True)
+        return notes
+
+    def delete_secure_note(self, note_id: str) -> bool:
+        tid = str(note_id or "").strip()
+        if not tid:
+            return False
+        items = self._load_encrypted_collection(self._notes_path())
+        kept = [x for x in items if str(x.get("id") or "") != tid]
+        if len(kept) == len(items):
+            return False
+        self._save_encrypted_collection(self._notes_path(), kept)
+        return True
+
+    def save_recovery_codes(
+        self,
+        service: str,
+        codes_remaining: Sequence[str],
+        *,
+        codes_used: Sequence[str] = (),
+        set_id: Optional[str] = None,
+    ) -> "RecoveryCodeSet":
+        clean_service = str(service or "").strip()[:128]
+        if not clean_service or _CTRL_RE.search(clean_service):
+            raise ValueError("Recovery code service must be non-empty and free of control chars")
+        rem = tuple(str(c).strip() for c in codes_remaining if str(c).strip())
+        used = tuple(str(c).strip() for c in codes_used if str(c).strip())
+        now_ts = time.time()
+        sid = str(set_id or "").strip() or uuid.uuid4().hex
+        code_set = RecoveryCodeSet(
+            id=sid,
+            service=clean_service,
+            codes_used=used,
+            codes_remaining=rem,
+            updated_at=now_ts,
+        )
+        enc = self._encrypt(json.dumps(code_set.to_dict(), ensure_ascii=False))
+        rec = {"id": sid, "scheme": enc["scheme"], "blob": enc["blob"], "updated_at": now_ts}
+
+        items = self._load_encrypted_collection(self._recovery_path())
+        updated = False
+        for i, existing in enumerate(items):
+            if str(existing.get("id") or "") == sid:
+                items[i] = rec
+                updated = True
+                break
+        if not updated:
+            items.append(rec)
+        self._save_encrypted_collection(self._recovery_path(), items)
+        return code_set
+
+    def get_recovery_codes(self, set_id: str) -> Optional["RecoveryCodeSet"]:
+        tid = str(set_id or "").strip()
+        if not tid:
+            return None
+        for rec in self._load_encrypted_collection(self._recovery_path()):
+            if str(rec.get("id") or "") == tid:
+                raw = self._decrypt(str(rec.get("scheme") or ""), str(rec.get("blob") or ""))
+                return RecoveryCodeSet.from_dict(json.loads(raw))
+        return None
+
+    def list_recovery_codes(self, service: str = "") -> List["RecoveryCodeSet"]:
+        q = str(service or "").strip().lower()
+        out: List[RecoveryCodeSet] = []
+        for rec in self._load_encrypted_collection(self._recovery_path()):
+            raw = self._decrypt(str(rec.get("scheme") or ""), str(rec.get("blob") or ""))
+            cs = RecoveryCodeSet.from_dict(json.loads(raw))
+            if q and q not in cs.service.lower():
+                continue
+            out.append(cs)
+        out.sort(key=lambda c: c.updated_at, reverse=True)
+        return out
+
+    def mark_recovery_code_used(self, set_id: str, code: str) -> Optional["RecoveryCodeSet"]:
+        current = self.get_recovery_codes(set_id)
+        if current is None:
+            return None
+        target = str(code or "").strip()
+        remaining: List[str] = []
+        matched = False
+        for cand in current.codes_remaining:
+            if not matched and hmac.compare_digest(cand.encode("utf-8"), target.encode("utf-8")):
+                matched = True
+                continue
+            remaining.append(cand)
+        if not matched:
+            return current
+        used = list(current.codes_used) + [target]
+        return self.save_recovery_codes(
+            current.service,
+            remaining,
+            codes_used=used,
+            set_id=current.id,
+        )
+
+    def delete_recovery_codes(self, set_id: str) -> bool:
+        tid = str(set_id or "").strip()
+        if not tid:
+            return False
+        items = self._load_encrypted_collection(self._recovery_path())
+        kept = [x for x in items if str(x.get("id") or "") != tid]
+        if len(kept) == len(items):
+            return False
+        self._save_encrypted_collection(self._recovery_path(), kept)
+        return True
 
 
 # ---------------------------------------------------------------------------
@@ -866,3 +1051,118 @@ def export_csv(
                 _cell(note),
             ])
     return buf.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# Vault v3 — Idle Session Lock (#269), Secure Notes & Recovery Codes (#270)
+# ---------------------------------------------------------------------------
+
+
+class VaultSessionLock:
+    """In-memory idle timeout lock guard for PasswordVault sessions."""
+
+    def __init__(self, idle_seconds: float = 300.0) -> None:
+        self.idle_seconds = max(0.0, float(idle_seconds))
+        self._unlocked = False
+        self._last_activity: Optional[float] = None
+
+    def _now(self, now: Optional[float]) -> float:
+        return time.monotonic() if now is None else float(now)
+
+    def unlock(self, now: Optional[float] = None) -> None:
+        self._unlocked = True
+        self._last_activity = self._now(now)
+
+    def lock(self) -> None:
+        self._unlocked = False
+        self._last_activity = None
+
+    def is_locked(self, now: Optional[float] = None) -> bool:
+        if not self._unlocked or self._last_activity is None:
+            return True
+        cur = self._now(now)
+        if cur - self._last_activity >= self.idle_seconds:
+            self._unlocked = False
+            self._last_activity = None
+            return True
+        return False
+
+    def touch(self, now: Optional[float] = None) -> bool:
+        cur = self._now(now)
+        if self.is_locked(now=cur):
+            return False
+        self._last_activity = cur
+        return True
+
+    def seconds_remaining(self, now: Optional[float] = None) -> float:
+        cur = self._now(now)
+        if self.is_locked(now=cur) or self._last_activity is None:
+            return 0.0
+        return max(0.0, self.idle_seconds - (cur - self._last_activity))
+
+
+@dataclass(frozen=True)
+class SecureNote:
+    """Encrypted secure note stored inside the local vault."""
+
+    id: str
+    title: str
+    body: str
+    tags: tuple[str, ...] = ()
+    updated_at: float = 0.0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "title": self.title,
+            "body": self.body,
+            "tags": list(self.tags),
+            "updated_at": self.updated_at,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "SecureNote":
+        raw_tags = data.get("tags", ())
+        tags = tuple(str(t) for t in raw_tags) if isinstance(raw_tags, (list, tuple)) else ()
+        return cls(
+            id=str(data.get("id") or ""),
+            title=str(data.get("title") or ""),
+            body=str(data.get("body") or ""),
+            tags=tags,
+            updated_at=float(data.get("updated_at", 0.0)),
+        )
+
+
+@dataclass(frozen=True)
+class RecoveryCodeSet:
+    """Encrypted 2FA recovery code set stored inside the local vault."""
+
+    id: str
+    service: str
+    codes_used: tuple[str, ...] = ()
+    codes_remaining: tuple[str, ...] = ()
+    updated_at: float = 0.0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "service": self.service,
+            "codes_used": list(self.codes_used),
+            "codes_remaining": list(self.codes_remaining),
+            "updated_at": self.updated_at,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "RecoveryCodeSet":
+        raw_used = data.get("codes_used", ())
+        raw_rem = data.get("codes_remaining", ())
+        used = tuple(str(c) for c in raw_used) if isinstance(raw_used, (list, tuple)) else ()
+        rem = tuple(str(c) for c in raw_rem) if isinstance(raw_rem, (list, tuple)) else ()
+        return cls(
+            id=str(data.get("id") or ""),
+            service=str(data.get("service") or ""),
+            codes_used=used,
+            codes_remaining=rem,
+            updated_at=float(data.get("updated_at", 0.0)),
+        )
+
