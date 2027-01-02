@@ -111,13 +111,17 @@ def verify_authenticode_signature(
             "error": "PowerShell executable not found on PATH",
         }
     script = (
-        "$sig = Get-AuthenticodeSignature -FilePath $env:XENO_SIGN_TARGET; "
+        "$sigErr = $null; "
+        "$sig = Get-AuthenticodeSignature -LiteralPath $env:XENO_SIGN_TARGET -ErrorVariable sigErr -ErrorAction SilentlyContinue; "
+        "$st = if ($null -ne $sig -and $null -ne $sig.Status -and [string]$sig.Status -ne '') { [string]$sig.Status } else { 'UnknownError' }; "
+        "$msg = if ($null -ne $sig -and $sig.StatusMessage) { [string]$sig.StatusMessage } "
+        "elseif ($sigErr) { [string]$sigErr[0] } else { 'No signature object returned' }; "
         "[PSCustomObject]@{ "
-        "Status = [string]$sig.Status; "
-        "StatusMessage = [string]$sig.StatusMessage; "
-        "Subject = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Subject } else { '' }; "
-        "Thumbprint = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Thumbprint } else { '' }; "
-        "Timestamper = if ($sig.TimeStamperCertificate) { [string]$sig.TimeStamperCertificate.Subject } else { '' } "
+        "Status = $st; "
+        "StatusMessage = $msg; "
+        "Subject = if ($null -ne $sig -and $sig.SignerCertificate) { [string]$sig.SignerCertificate.Subject } else { '' }; "
+        "Thumbprint = if ($null -ne $sig -and $sig.SignerCertificate) { [string]$sig.SignerCertificate.Thumbprint } else { '' }; "
+        "Timestamper = if ($null -ne $sig -and $sig.TimeStamperCertificate) { [string]$sig.TimeStamperCertificate.Subject } else { '' } "
         "} | ConvertTo-Json -Compress"
     )
     env = dict(os.environ)
@@ -149,7 +153,7 @@ def verify_authenticode_signature(
             "status": "ParseError",
             "error": str(exc),
         }
-    status = str(info.get("Status", "Unknown"))
+    status = str(info.get("Status") or "").strip() or "UnknownError"
     return {
         "ok": status == "Valid",
         "mode": "verify",

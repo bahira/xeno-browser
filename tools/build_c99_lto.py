@@ -44,7 +44,8 @@ def _detect_cc(explicit: str) -> str:
         if os.path.isfile(explicit):
             return explicit
         raise RuntimeError(f"Compiler not found: {explicit}")
-    for cand in ("clang", "gcc", "cc"):
+    candidates = ("gcc", "clang", "cc") if sys.platform == "win32" else ("clang", "gcc", "cc")
+    for cand in candidates:
         found = shutil.which(cand)
         if found:
             return found
@@ -77,7 +78,12 @@ def _build_cmd(
     if sys.platform != "win32":
         cmd.append("-fPIC")
     if use_lto:
-        cmd.append("-flto=thin" if _cc_is_clang(cc) else "-flto")
+        if _cc_is_clang(cc):
+            cmd.append("-flto=thin")
+            if sys.platform == "win32":
+                cmd.append("-fuse-ld=lld")
+        else:
+            cmd.append("-flto")
     if emit_relocs and sys.platform != "win32":
         cmd.append("-Wl,--emit-relocs")
     cmd.extend(os.path.join(ROOT, s) for s in sources)
