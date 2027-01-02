@@ -553,6 +553,155 @@ int main(void) {
     g_sink += (size_t)drt_sum + drt_vis + (size_t)fb_dirty[(40u * fb_w + 40u) * 4u];
     printf("BENCH|xl_layout_paint_dirty|%.3f|%.1f fps\n", t_drt, 60.0 / ((t_drt > 0.0 ? t_drt : 0.001) / 1000.0));
 
+    /* 25. xl_layout_grid (v11.0 #106 CSS display: grid repeat/px/fr/gap) */
+    const char *grid_html =
+        "<style>body{margin:0;padding:0;width:620px;}"
+        ".g{display:grid;grid-template-columns:100px repeat(2, 1fr);gap:10px;width:620px;}"
+        ".it{height:40px;background:#1f2937;}</style>"
+        "<body><div class='g'>"
+        "<div class='it'>A</div><div class='it'>B</div><div class='it'>C</div>"
+        "<div class='it'>D</div><div class='it'>E</div><div class='it'>F</div>"
+        "</div></body>";
+    float gx[16], gy[16], gw[16], gh[16];
+    uint32_t gc[16];
+    uint8_t gv[16];
+    t0 = now_ms();
+    size_t grid_sum = 0u;
+    for (int i = 0; i < 200; i++) {
+        size_t nb_g = xl_layout_doc_boxes(
+            (const uint8_t *)grid_html, strlen(grid_html), NULL, 0u,
+            620.0f, 0.0f, 400.0f, gx, gy, gw, gh, gc, gv, 16u
+        );
+        assert(nb_g >= 8u);
+        grid_sum += (size_t)(int)(gw[2] + 0.5f) + (size_t)(int)(gx[3] + 0.5f) + (size_t)(int)(gy[5] + 0.5f);
+    }
+    double t_grid = now_ms() - t0;
+    assert(grid_sum > 0u);
+    g_sink += grid_sum;
+    printf("BENCH|xl_layout_grid|%.3f|%.0f ops/ms\n", t_grid, 200.0 / (t_grid > 0.0 ? t_grid : 0.001));
+
+    /* 26. xl_paint_svg_path (v11.0 #109 M/m/L/l/H/V/Q/C/Z AA fill + stroke) */
+    const char *svg_d = "M 20 20 L 180 20 V 60 Q 190 120 120 140 C 60 155 20 110 20 60 Z";
+    size_t svg_len = strlen(svg_d);
+    t0 = now_ms();
+    int svg_sum = 0;
+    for (int i = 0; i < 20; i++) {
+        svg_sum += xl_paint_svg_path(
+            fb, fb_w, fb_h, (const uint8_t *)svg_d, svg_len,
+            0xCC38BDF8u, 0xFFF2C97Du, 3.0f,
+            0.0f, 0.0f, (float)fb_w, (float)fb_h
+        );
+    }
+    double t_svg = now_ms() - t0;
+    assert(svg_sum == 20);
+    g_sink += (size_t)svg_sum + (size_t)fb[(80u * fb_w + 100u) * 4u];
+    printf("BENCH|xl_paint_svg_path|%.3f|%.0f ops/ms\n", t_svg, 20.0 / (t_svg > 0.0 ? t_svg : 0.001));
+
+    /* 27. xl_layout_transform (v11.0 #112 CSS 2D translate + scale) */
+    const char *tf_html =
+        "<style>body{margin:0;padding:0;}"
+        ".t{width:100px;height:50px;transform:translate(25px, 15px) scale(2, 1.5);}</style>"
+        "<body><div class='t'>T</div></body>";
+    t0 = now_ms();
+    size_t tf_sum = 0u;
+    for (int i = 0; i < 200; i++) {
+        size_t nb_t = xl_layout_doc_boxes(
+            (const uint8_t *)tf_html, strlen(tf_html), NULL, 0u,
+            400.0f, 0.0f, 300.0f, gx, gy, gw, gh, gc, gv, 16u
+        );
+        assert(nb_t >= 2u);
+        tf_sum += (size_t)(int)(gx[1] + 0.5f) + (size_t)(int)(gy[1] + 0.5f) +
+                  (size_t)(int)(gw[1] + 0.5f) + (size_t)(int)(gh[1] + 0.5f);
+    }
+    double t_tf = now_ms() - t0;
+    assert(tf_sum > 0u);
+    g_sink += tf_sum;
+    printf("BENCH|xl_layout_transform|%.3f|%.0f ops/ms\n", t_tf, 200.0 / (t_tf > 0.0 ? t_tf : 0.001));
+
+    /* 28. xl_glyph_cache_draw_text (v11.0 #343 LRU AA glyph cache) */
+    xl_glyph_cache_t *gcache = (xl_glyph_cache_t *)malloc(sizeof(xl_glyph_cache_t));
+    assert(gcache != NULL);
+    xl_glyph_cache_init(gcache);
+    const char *gc_txt = "XENO-Browser v11 Glyph Cache AA 0123456789!";
+    size_t gc_len = strlen(gc_txt);
+    t0 = now_ms();
+    size_t gc_sum = 0u;
+    for (int i = 0; i < 200; i++) {
+        gc_sum += xl_glyph_cache_draw_text(
+            gcache, fb, fb_w, fb_h,
+            (float)((i * 7) % 300) + 0.25f, (float)((i * 13) % 700) + 0.5f,
+            (const uint8_t *)gc_txt, gc_len,
+            0xFFE8ECF4u, 2u,
+            0.0f, 0.0f, (float)fb_w, (float)fb_h
+        );
+    }
+    double t_gc = now_ms() - t0;
+    assert(gc_sum > 0u && gcache->hits > 0u && gcache->misses > 0u);
+    g_sink += gc_sum + (size_t)gcache->hits + (size_t)gcache->misses;
+    printf("BENCH|xl_glyph_cache_draw_text|%.3f|%.1f kglyph/s\n", t_gc, ((double)gc_sum / 1000.0) / ((t_gc > 0.0 ? t_gc : 0.001) / 1000.0));
+    free(gcache);
+
+    /* 29. xeno_media_xmd1 (v11.0 #344 inter-frame 64x64 tile delta codec) */
+    uint8_t *m_cur = (uint8_t *)malloc(msz);
+    size_t d_cap = xeno_media_tile_delta_bound(mw, mh, mbpp);
+    uint8_t *d_dst = (uint8_t *)malloc(d_cap);
+    assert(m_cur != NULL && d_dst != NULL && d_cap > 0u);
+    memcpy(m_cur, m_in, msz);
+    for (uint32_t y = 64u; y < 128u; y++) {
+        for (uint32_t x = 64u; x < 128u; x++) {
+            size_t idx = (size_t)(y * mw + x) * 4u;
+            m_cur[idx + 0u] = (uint8_t)(m_cur[idx + 0u] + 17u);
+        }
+    }
+    t0 = now_ms();
+    size_t xmd_sum = 0u;
+    for (int i = 0; i < 15; i++) {
+        size_t enc_d = xeno_media_pack_tile_delta(m_in, m_cur, mw, mh, mbpp, d_dst, d_cap);
+        assert(enc_d > 36u && memcmp(d_dst, "XMD1", 4u) == 0);
+        uint32_t ow = 0u, oh = 0u, ob = 0u;
+        assert(xeno_media_unpack_tile_delta(m_in, d_dst, enc_d, m_out, msz, &ow, &oh, &ob) == 0);
+        assert(ow == mw && oh == mh && ob == mbpp && memcmp(m_cur, m_out, msz) == 0);
+        xmd_sum += enc_d;
+    }
+    double t_xmd = now_ms() - t0;
+    g_sink += xmd_sum;
+    printf("BENCH|xeno_media_xmd1|%.3f|%.1f MB/s\n", t_xmd, ((double)msz * 15.0 / (1024.0 * 1024.0)) / ((t_xmd > 0.0 ? t_xmd : 0.001) / 1000.0));
+    free(m_cur); free(d_dst);
+
+    /* 30. xl_paint_gradient_v_dithered (v11.0 #353 Bayer 4x4 ordered dithering) */
+    t0 = now_ms();
+    int gd_sum = 0;
+    for (int i = 0; i < 100; i++) {
+        gd_sum += xl_paint_gradient_v_dithered(
+            fb, fb_w, fb_h,
+            (float)((i * 7) % 400), (float)((i * 5) % 200),
+            640.0f, 400.0f,
+            0xFF101828u, 0xFF283448u
+        );
+    }
+    double t_gd = now_ms() - t0;
+    assert(gd_sum == 100);
+    g_sink += (size_t)gd_sum + (size_t)fb[(150u * fb_w + 150u) * 4u];
+    printf("BENCH|xl_paint_gradient_v_dithered|%.3f|%.1f Mpx/s\n", t_gd, (100.0 * 640.0 * 400.0 / 1e6) / ((t_gd > 0.0 ? t_gd : 0.001) / 1000.0));
+
+    /* 31. xl_paint_resample_lanczos2 (v11.0 #354 zero-libm bilinear + Lanczos-2) */
+    const uint32_t rs_sw = 128u, rs_sh = 128u, rs_dw = 192u, rs_dh = 192u;
+    uint8_t *rs_bil = (uint8_t *)malloc((size_t)rs_dw * rs_dh * 4u);
+    uint8_t *rs_l2 = (uint8_t *)malloc((size_t)rs_dw * rs_dh * 4u);
+    assert(rs_bil != NULL && rs_l2 != NULL);
+    assert(xl_paint_resample_bilinear(m_in, rs_sw, rs_sh, rs_bil, rs_dw, rs_dh) == 1);
+    t0 = now_ms();
+    int rs_sum = 0;
+    for (int i = 0; i < 15; i++) {
+        rs_sum += xl_paint_resample_lanczos2(m_in, rs_sw, rs_sh, rs_l2, rs_dw, rs_dh);
+    }
+    double t_rs = now_ms() - t0;
+    assert(rs_sum == 15);
+    size_t rs_mid = ((size_t)(rs_dh / 2u) * rs_dw + (size_t)(rs_dw / 2u)) * 4u;
+    g_sink += (size_t)rs_sum + (size_t)rs_bil[rs_mid] + (size_t)rs_l2[rs_mid];
+    printf("BENCH|xl_paint_resample_lanczos2|%.3f|%.1f Mpx/s\n", t_rs, (15.0 * (double)rs_dw * (double)rs_dh / 1e6) / ((t_rs > 0.0 ? t_rs : 0.001) / 1000.0));
+    free(rs_bil); free(rs_l2);
+
     free(t_dst); free(t_tile); free(fb_ref); free(fb_dirty);
     free(html); free(dom_out); free(css); free(css_out); free(fb);
     free(sh_out); free(m_in); free(m_out); free(m_dst);

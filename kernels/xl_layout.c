@@ -39,6 +39,9 @@
 #define XLL_DISP_BLOCK  1u
 #define XLL_DISP_INLINE 2u
 #define XLL_DISP_FLEX   3u
+#define XLL_DISP_GRID   4u
+
+#define XLL_MAX_GRID_COLS 32u
 
 #define XLL_FLEX_ROW    0u
 #define XLL_FLEX_COL    1u
@@ -103,6 +106,8 @@ typedef struct {
     uint8_t overflow_hidden;
     uint8_t is_table_row;
     uint8_t is_img;
+    uint8_t has_transform;
+    float tx, ty, sx, sy;
     size_t parent_idx;
     size_t first_child;
     size_t last_child;
@@ -148,6 +153,13 @@ typedef struct {
     float height_px;     /* <0 means auto */
     float flex_grow;
     float gap;
+    float col_gap;
+    float row_gap;
+    float grid_vals[XLL_MAX_GRID_COLS];
+    uint8_t grid_is_fr[XLL_MAX_GRID_COLS];
+    uint8_t grid_ncols;
+    uint8_t has_transform;
+    float tx, ty, sx, sy;
     float mt, mr, mb, ml;
     float pt, pr, pb, pl;
     float border_w;
@@ -436,6 +448,11 @@ static void xll_apply_defaults(xll_frame *f) {
     f->height_px = -1.0f;
     f->flex_grow = 0.0f;
     f->gap = 0.0f;
+    f->col_gap = 0.0f;
+    f->row_gap = 0.0f;
+    f->grid_ncols = 0u;
+    f->has_transform = 0u;
+    f->tx = 0.0f; f->ty = 0.0f; f->sx = 1.0f; f->sy = 1.0f;
     f->mt = f->mr = f->mb = f->ml = 0.0f;
     f->pt = f->pr = f->pb = f->pl = 0.0f;
     f->border_w = 0.0f;
@@ -566,7 +583,19 @@ static void xll_apply_css_decls(xll_frame *f, const char *decls, size_t n) {
                 f->align_items = XLL_AI_STRETCH;
                 f->is_table_row = 1u;
             } else if (xll_eq_ci(val, vn, "flex")) f->display = XLL_DISP_FLEX;
+            else if (xll_eq_ci(val, vn, "grid")) f->display = XLL_DISP_GRID;
             else if (xll_eq_ci(val, vn, "inline") || xll_eq_ci(val, vn, "inline-block")) f->display = XLL_DISP_INLINE;
+        } else if (xll_eq_ci(prop, pn, "grid-template-columns")) {
+            size_t nc = xl_css_parse_grid_cols(
+                (const uint8_t *)val, vn, f->grid_vals, f->grid_is_fr, XLL_MAX_GRID_COLS
+            );
+            f->grid_ncols = (uint8_t)nc;
+        } else if (xll_eq_ci(prop, pn, "transform")) {
+            float tx = 0.0f, ty = 0.0f, sx = 1.0f, sy = 1.0f;
+            if (xl_css_parse_transform((const uint8_t *)val, vn, &tx, &ty, &sx, &sy)) {
+                f->tx = tx; f->ty = ty; f->sx = sx; f->sy = sy;
+                f->has_transform = 1u;
+            }
         } else if (xll_eq_ci(prop, pn, "overflow") || xll_eq_ci(prop, pn, "overflow-x") ||
                    xll_eq_ci(prop, pn, "overflow-y")) {
             if (xll_eq_ci(val, vn, "hidden") || xll_eq_ci(val, vn, "clip")) f->overflow_hidden = 1u;
@@ -610,8 +639,24 @@ static void xll_apply_css_decls(xll_frame *f, const char *decls, size_t n) {
         } else if (xll_eq_ci(prop, pn, "flex-direction")) {
             if (xll_eq_ci(val, vn, "column") || xll_eq_ci(val, vn, "column-reverse")) f->flex_dir = XLL_FLEX_COL;
             else if (xll_eq_ci(val, vn, "row") || xll_eq_ci(val, vn, "row-reverse")) f->flex_dir = XLL_FLEX_ROW;
-        } else if (xll_eq_ci(prop, pn, "gap") || xll_eq_ci(prop, pn, "column-gap") || xll_eq_ci(prop, pn, "row-gap")) {
-            if (xll_parse_length(val, vn, &lv, &pct) && !pct && lv >= 0.0f) f->gap = lv;
+        } else if (xll_eq_ci(prop, pn, "gap")) {
+            float g0 = 0.0f, g1 = 0.0f;
+            size_t gi = 0u, gcnt = 0u;
+            while (gi < vn && gcnt < 2u) {
+                while (gi < vn && xll_is_space((uint8_t)val[gi])) gi++;
+                size_t gs = gi;
+                while (gi < vn && !xll_is_space((uint8_t)val[gi])) gi++;
+                if (gi > gs && xll_parse_length(val + gs, gi - gs, &lv, &pct) && !pct && lv >= 0.0f) {
+                    if (gcnt == 0u) g0 = lv; else g1 = lv;
+                    gcnt++;
+                }
+            }
+            if (gcnt == 1u) { f->gap = f->row_gap = f->col_gap = g0; }
+            else if (gcnt == 2u) { f->gap = f->row_gap = g0; f->col_gap = g1; }
+        } else if (xll_eq_ci(prop, pn, "column-gap") || xll_eq_ci(prop, pn, "grid-column-gap")) {
+            if (xll_parse_length(val, vn, &lv, &pct) && !pct && lv >= 0.0f) { f->gap = f->col_gap = lv; }
+        } else if (xll_eq_ci(prop, pn, "row-gap") || xll_eq_ci(prop, pn, "grid-row-gap")) {
+            if (xll_parse_length(val, vn, &lv, &pct) && !pct && lv >= 0.0f) { f->gap = f->row_gap = lv; }
         } else if (xll_eq_ci(prop, pn, "justify-content")) {
             if (xll_eq_ci(val, vn, "center")) f->justify = XLL_JC_CENTER;
             else if (xll_eq_ci(val, vn, "space-between")) f->justify = XLL_JC_BETWEEN;
@@ -950,6 +995,8 @@ static size_t xll_emit_box(xll_emit_ctx *ec, const xll_frame *f, size_t parent_i
         m->overflow_hidden = f->overflow_hidden;
         m->is_table_row = f->is_table_row;
         m->is_img = f->is_img;
+        m->has_transform = f->has_transform;
+        m->tx = f->tx; m->ty = f->ty; m->sx = f->sx; m->sy = f->sy;
         m->parent_idx = parent_idx;
         m->first_child = SIZE_MAX;
         m->last_child = SIZE_MAX;
@@ -1251,10 +1298,130 @@ static void xll_layout_flex_container(xll_frame *f, xll_emit_ctx *ec, float *inn
     free(items);
 }
 
+/* v11.0 #106 Basic CSS display: grid row-major layout (px, fr, repeat, gap) */
+static void xll_layout_grid_container(xll_frame *f, xll_emit_ctx *ec, float *inner_h_out) {
+    if (!ec->meta || f->out_idx >= ec->meta_cap) return;
+    xll_box_meta *pm = &ec->meta[f->out_idx];
+
+    size_t n_children = 0u;
+    size_t ch = pm->first_child;
+    while (ch != SIZE_MAX && ch < ec->meta_cap && n_children < XLL_MAX_BOXES) {
+        if (ec->meta[ch].display != XLL_DISP_NONE && ec->meta[ch].position != XLL_POS_ABSOLUTE) n_children++;
+        ch = ec->meta[ch].next_sibling;
+    }
+    if (n_children == 0u) return;
+
+    size_t *items = (size_t *)malloc(n_children * sizeof(size_t));
+    if (!items) return;
+    size_t ni = 0u;
+    ch = pm->first_child;
+    while (ch != SIZE_MAX && ch < ec->meta_cap && ni < n_children) {
+        if (ec->meta[ch].display != XLL_DISP_NONE && ec->meta[ch].position != XLL_POS_ABSOLUTE) items[ni++] = ch;
+        ch = ec->meta[ch].next_sibling;
+    }
+    n_children = ni;
+
+    size_t ncols = (f->grid_ncols > 0u) ? (size_t)f->grid_ncols : 1u;
+    if (ncols > XLL_MAX_GRID_COLS) ncols = XLL_MAX_GRID_COLS;
+    float col_gap = (f->col_gap > 0.0f) ? f->col_gap : 0.0f;
+    float row_gap = (f->row_gap > 0.0f) ? f->row_gap : 0.0f;
+    float avail = (f->content_w > 0.0f) ? f->content_w : 0.0f;
+
+    float col_w[XLL_MAX_GRID_COLS];
+    float col_x[XLL_MAX_GRID_COLS];
+    if (f->grid_ncols == 0u) {
+        col_w[0] = avail;
+    } else {
+        float fixed_sum = 0.0f, fr_sum = 0.0f;
+        for (size_t c = 0u; c < ncols; c++) {
+            if (f->grid_is_fr[c]) fr_sum += f->grid_vals[c];
+            else fixed_sum += f->grid_vals[c];
+        }
+        float total_cg = (ncols > 1u) ? col_gap * (float)(ncols - 1u) : 0.0f;
+        float rem = avail - fixed_sum - total_cg;
+        if (rem < 0.0f) rem = 0.0f;
+        for (size_t c = 0u; c < ncols; c++) {
+            col_w[c] = f->grid_is_fr[c]
+                ? ((fr_sum > 0.0f) ? (rem * (f->grid_vals[c] / fr_sum)) : 0.0f)
+                : f->grid_vals[c];
+        }
+    }
+    float cx = f->content_x;
+    for (size_t c = 0u; c < ncols; c++) {
+        col_x[c] = cx;
+        cx += col_w[c] + col_gap;
+    }
+
+    float row_y = f->start_y;
+    size_t n_rows = (n_children + ncols - 1u) / ncols;
+    for (size_t r = 0u; r < n_rows; r++) {
+        size_t rs = r * ncols;
+        size_t re = rs + ncols;
+        if (re > n_children) re = n_children;
+        float row_h = 0.0f;
+        for (size_t k = rs; k < re; k++) {
+            size_t cid = items[k];
+            size_t c = k - rs;
+            xll_box_meta *cm = &ec->meta[cid];
+            if (!cm->has_explicit_w) {
+                float nw = col_w[c] - cm->ml - cm->mr;
+                if (cm->min_w >= 0.0f && nw < cm->min_w) nw = cm->min_w;
+                if (cm->max_w >= 0.0f && nw > cm->max_w) nw = cm->max_w;
+                if (nw < 0.0f) nw = 0.0f;
+                xll_write_box_geom(ec, cid, cm->x, cm->y, nw, cm->h);
+            }
+            float ih = cm->h + cm->mt + cm->mb;
+            if (ih > row_h) row_h = ih;
+        }
+        for (size_t k = rs; k < re; k++) {
+            size_t cid = items[k];
+            size_t c = k - rs;
+            xll_box_meta *cm = &ec->meta[cid];
+            xll_shift_subtree(ec, cid, col_x[c] + cm->ml - cm->x, row_y + cm->mt - cm->y);
+        }
+        row_y += row_h + row_gap;
+    }
+    float total_h = (n_rows > 0u) ? (row_y - f->start_y - row_gap) : 0.0f;
+    *inner_h_out = total_h;
+    free(items);
+}
+
+/* v11.0 #112 Iterative CSS 2D transform application (translate + scale, top-left origin) */
+static void xll_apply_transform_subtree(
+    xll_emit_ctx *ec, size_t root_idx, float tx, float ty, float sx, float sy
+) {
+    if (!ec->meta || root_idx >= ec->meta_cap) return;
+    float abs_sx = (sx < 0.0f) ? -sx : sx;
+    float abs_sy = (sy < 0.0f) ? -sy : sy;
+    float ox = ec->meta[root_idx].x;
+    float oy = ec->meta[root_idx].y;
+
+    size_t stk[XLL_MAX_DEPTH];
+    size_t sp = 1u;
+    stk[0] = root_idx;
+    size_t visited = 0u;
+    while (sp > 0u && visited < XLL_MAX_BOXES) {
+        size_t idx = stk[--sp];
+        visited++;
+        if (idx >= ec->meta_cap) continue;
+        xll_box_meta *m = &ec->meta[idx];
+        float nx = ox + tx + (m->x - ox) * abs_sx;
+        float ny = oy + ty + (m->y - oy) * abs_sy;
+        float nw = m->w * abs_sx;
+        float nh = m->h * abs_sy;
+        xll_write_box_geom(ec, idx, nx, ny, nw, nh);
+        size_t ch = m->first_child;
+        while (ch != SIZE_MAX && ch < ec->meta_cap && sp < XLL_MAX_DEPTH) {
+            stk[sp++] = ch;
+            ch = ec->meta[ch].next_sibling;
+        }
+    }
+}
+
 static void xll_finalize_box(xll_frame *f, xll_frame *parent, xll_emit_ctx *ec) {
     if (f->hidden || f->display == XLL_DISP_NONE) return;
 
-    int is_block_like = (f->display == XLL_DISP_BLOCK || f->display == XLL_DISP_FLEX);
+    int is_block_like = (f->display == XLL_DISP_BLOCK || f->display == XLL_DISP_FLEX || f->display == XLL_DISP_GRID);
 
     if (is_block_like && f->line_h > 0.0f) {
         f->cur_y += f->line_h;
@@ -1276,6 +1443,8 @@ static void xll_finalize_box(xll_frame *f, xll_frame *parent, xll_emit_ctx *ec) 
 
         if (f->display == XLL_DISP_FLEX) {
             xll_layout_flex_container(f, ec, &inner_h);
+        } else if (f->display == XLL_DISP_GRID) {
+            xll_layout_grid_container(f, ec, &inner_h);
         }
 
         if (f->height_px >= 0.0f) {
@@ -1714,18 +1883,18 @@ static size_t xll_layout_internal(
             }
 
             if (!f->hidden) {
-                /* Direct child of a flex container becomes block-level flex item */
-                if (par->display == XLL_DISP_FLEX && f->display == XLL_DISP_INLINE) {
+                /* Direct child of a flex/grid container becomes block-level item */
+                if ((par->display == XLL_DISP_FLEX || par->display == XLL_DISP_GRID) && f->display == XLL_DISP_INLINE) {
                     f->display = XLL_DISP_BLOCK;
                 }
 
-                if (f->display == XLL_DISP_BLOCK || f->display == XLL_DISP_FLEX) {
+                if (f->display == XLL_DISP_BLOCK || f->display == XLL_DISP_FLEX || f->display == XLL_DISP_GRID) {
                     if (f->position != XLL_POS_ABSOLUTE && par->line_h > 0.0f) {
                         par->cur_y += par->line_h;
                         par->line_x = 0.0f;
                         par->line_h = 0.0f;
                     }
-                    float gap = (par->display == XLL_DISP_FLEX || f->position == XLL_POS_ABSOLUTE)
+                    float gap = (par->display == XLL_DISP_FLEX || par->display == XLL_DISP_GRID || f->position == XLL_POS_ABSOLUTE)
                         ? f->mt
                         : (par->has_prev_mb ? xll_collapse_pair(par->prev_mb, f->mt) : f->mt);
                     f->x = par->content_x + f->ml;
@@ -1871,6 +2040,9 @@ static size_t xll_layout_internal(
             if (m->pos_set & XLL_POS_SET_TOP) ny = cb_y + m->pos_top;
             else if (m->pos_set & XLL_POS_SET_BOTTOM) ny = cb_y + cb_h - m->h - m->pos_bottom;
             xll_shift_subtree(&ec, bi, nx - m->x, ny - m->y);
+        }
+        if (m->has_transform) {
+            xll_apply_transform_subtree(&ec, bi, m->tx, m->ty, m->sx, m->sy);
         }
     }
 

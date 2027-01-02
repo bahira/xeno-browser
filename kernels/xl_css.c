@@ -2837,3 +2837,262 @@ XENO_KERNEL_API int xl_css_match_pseudo(
     }
     return 0;
 }
+
+/* =========================================================================
+ * v11.0 #106 — CSS grid-template-columns parser (px, em, rem, fr, repeat())
+ * ========================================================================= */
+
+static int xc_parse_grid_track(const uint8_t *s, size_t n, float *val_out, uint8_t *fr_out) {
+    size_t off = 0u, len = n;
+    xc_trim(s, &off, &len);
+    if (len == 0u) return 0;
+    s += off;
+    n = len;
+
+    size_t pos = 0u;
+    double dv = 0.0;
+    if (!xc_parse_number(s, n, &pos, &dv)) return 0;
+    if (dv < 0.0 || dv > 100000.0) return 0;
+    size_t uoff = pos, ulen = n - pos;
+    xc_trim(s, &uoff, &ulen);
+    if (xc_eq_ci_s(s + uoff, ulen, "fr")) {
+        if (dv <= 0.0) return 0;
+        *val_out = (float)dv;
+        *fr_out = 1u;
+        return 1;
+    }
+    if (xc_eq_ci_s(s + uoff, ulen, "px") || (ulen == 0u && dv == 0.0)) {
+        *val_out = (float)dv;
+        *fr_out = 0u;
+        return 1;
+    }
+    if (xc_eq_ci_s(s + uoff, ulen, "rem") || xc_eq_ci_s(s + uoff, ulen, "em")) {
+        *val_out = (float)(dv * 16.0);
+        *fr_out = 0u;
+        return 1;
+    }
+    return 0;
+}
+
+static size_t xc_parse_grid_list(
+    const uint8_t *val, size_t n,
+    float *track_vals, uint8_t *is_fr,
+    size_t cap, size_t count, int allow_repeat
+) {
+    size_t i = 0u;
+    while (i < n && count < cap) {
+        while (i < n && xc_is_space(val[i])) i++;
+        if (i >= n) break;
+        size_t s = i;
+        int pd = 0;
+        while (i < n) {
+            uint8_t c = val[i];
+            if (c == '(') pd++;
+            else if (c == ')' && pd > 0) pd--;
+            else if (xc_is_space(c) && pd == 0) break;
+            i++;
+        }
+        size_t tl = i - s;
+        if (tl == 0u) continue;
+        if (allow_repeat && tl > 8u && xc_eq_ci_s(val + s, 7u, "repeat(") && val[s + tl - 1u] == ')') {
+            const uint8_t *inner = val + s + 7u;
+            size_t in_len = tl - 8u;
+            const uint8_t *comma = (const uint8_t *)memchr(inner, ',', in_len);
+            if (!comma) continue;
+            size_t no = 0u, nl = (size_t)(comma - inner);
+            xc_trim(inner, &no, &nl);
+            size_t reps = 0u;
+            int num_ok = (nl > 0u);
+            for (size_t k = 0u; k < nl; k++) {
+                uint8_t d = inner[no + k];
+                if (d < '0' || d > '9') { num_ok = 0; break; }
+                reps = reps * 10u + (size_t)(d - '0');
+                if (reps > 64u) { num_ok = 0; break; }
+            }
+            if (!num_ok || reps == 0u) continue;
+            size_t po = (size_t)(comma - inner) + 1u;
+            size_t pl = in_len - po;
+            xc_trim(inner, &po, &pl);
+            float pat_v[16];
+            uint8_t pat_f[16];
+            size_t pat_n = xc_parse_grid_list(inner + po, pl, pat_v, pat_f, 16u, 0u, 0);
+            for (size_t r = 0u; r < reps && count < cap; r++) {
+                for (size_t p = 0u; p < pat_n && count < cap; p++) {
+                    track_vals[count] = pat_v[p];
+                    is_fr[count] = pat_f[p];
+                    count++;
+                }
+            }
+        } else {
+            float tv = 0.0f;
+            uint8_t tf = 0u;
+            if (xc_parse_grid_track(val + s, tl, &tv, &tf)) {
+                track_vals[count] = tv;
+                is_fr[count] = tf;
+                count++;
+            }
+        }
+    }
+    return count;
+}
+
+XENO_KERNEL_API size_t xl_css_parse_grid_cols(
+    const uint8_t *val,
+    size_t n,
+    float *track_vals,
+    uint8_t *is_fr,
+    size_t cap
+) {
+    if (!val || !track_vals || !is_fr || n == 0u || cap == 0u || n > 1024u) return 0u;
+    return xc_parse_grid_list(val, n, track_vals, is_fr, cap, 0u, 1);
+}
+
+/* =========================================================================
+ * v11.0 #112 — CSS 2D transform parser: translate/translateX/Y, scale/X/Y
+ * ========================================================================= */
+
+static int xc_parse_tf_len(const uint8_t *s, size_t n, float *out_px) {
+    size_t off = 0u, len = n;
+    xc_trim(s, &off, &len);
+    if (len == 0u) return 0;
+    s += off;
+    n = len;
+    size_t pos = 0u;
+    double dv = 0.0;
+    if (!xc_parse_number(s, n, &pos, &dv)) return 0;
+    if (dv < -100000.0 || dv > 100000.0) return 0;
+    size_t uoff = pos, ulen = n - pos;
+    xc_trim(s, &uoff, &ulen);
+    if (ulen == 0u || xc_eq_ci_s(s + uoff, ulen, "px")) {
+        *out_px = (float)dv;
+        return 1;
+    }
+    if (xc_eq_ci_s(s + uoff, ulen, "rem") || xc_eq_ci_s(s + uoff, ulen, "em")) {
+        *out_px = (float)(dv * 16.0);
+        return 1;
+    }
+    return 0;
+}
+
+static int xc_parse_tf_num(const uint8_t *s, size_t n, float *out_v) {
+    size_t off = 0u, len = n;
+    xc_trim(s, &off, &len);
+    if (len == 0u) return 0;
+    s += off;
+    n = len;
+    size_t pos = 0u;
+    double dv = 0.0;
+    if (!xc_parse_number(s, n, &pos, &dv)) return 0;
+    while (pos < n && xc_is_space(s[pos])) pos++;
+    if (pos != n || dv < -100.0 || dv > 100.0) return 0;
+    *out_v = (float)dv;
+    return 1;
+}
+
+XENO_KERNEL_API int xl_css_parse_transform(
+    const uint8_t *val,
+    size_t n,
+    float *tx_out,
+    float *ty_out,
+    float *sx_out,
+    float *sy_out
+) {
+    if (!val || n == 0u || n > 1024u) return 0;
+    size_t off = 0u, len = n;
+    xc_trim(val, &off, &len);
+    if (len == 0u) return 0;
+    const uint8_t *s = val + off;
+    if (xc_eq_ci_s(s, len, "none")) {
+        if (tx_out) *tx_out = 0.0f;
+        if (ty_out) *ty_out = 0.0f;
+        if (sx_out) *sx_out = 1.0f;
+        if (sy_out) *sy_out = 1.0f;
+        return 1;
+    }
+
+    float tx = 0.0f, ty = 0.0f, sx = 1.0f, sy = 1.0f;
+    int got_any = 0;
+    size_t i = 0u;
+    while (i < len) {
+        while (i < len && xc_is_space(s[i])) i++;
+        if (i >= len) break;
+        size_t fn_s = i;
+        while (i < len && xc_is_ident(s[i])) i++;
+        size_t fn_l = i - fn_s;
+        if (fn_l == 0u || i >= len || s[i] != '(') return 0;
+        size_t arg_s = i + 1u;
+        i++;
+        while (i < len && s[i] != ')') i++;
+        if (i >= len || s[i] != ')') return 0;
+        size_t arg_l = i - arg_s;
+        i++; /* skip ')' */
+
+        const uint8_t *fn = s + fn_s;
+        const uint8_t *args = s + arg_s;
+        const uint8_t *comma = (const uint8_t *)memchr(args, ',', arg_l);
+
+        if (xc_eq_ci_s(fn, fn_l, "translate")) {
+            float dx = 0.0f, dy = 0.0f;
+            if (comma) {
+                size_t a1 = (size_t)(comma - args);
+                if (!xc_parse_tf_len(args, a1, &dx) ||
+                    !xc_parse_tf_len(comma + 1u, arg_l - a1 - 1u, &dy)) return 0;
+            } else {
+                if (!xc_parse_tf_len(args, arg_l, &dx)) return 0;
+            }
+            tx += sx * dx;
+            ty += sy * dy;
+            got_any = 1;
+        } else if (xc_eq_ci_s(fn, fn_l, "translatex")) {
+            float dx = 0.0f;
+            if (comma || !xc_parse_tf_len(args, arg_l, &dx)) return 0;
+            tx += sx * dx;
+            got_any = 1;
+        } else if (xc_eq_ci_s(fn, fn_l, "translatey")) {
+            float dy = 0.0f;
+            if (comma || !xc_parse_tf_len(args, arg_l, &dy)) return 0;
+            ty += sy * dy;
+            got_any = 1;
+        } else if (xc_eq_ci_s(fn, fn_l, "scale")) {
+            float a = 1.0f, b = 1.0f;
+            if (comma) {
+                size_t a1 = (size_t)(comma - args);
+                if (!xc_parse_tf_num(args, a1, &a) ||
+                    !xc_parse_tf_num(comma + 1u, arg_l - a1 - 1u, &b)) return 0;
+            } else {
+                if (!xc_parse_tf_num(args, arg_l, &a)) return 0;
+                b = a;
+            }
+            sx *= a;
+            sy *= b;
+            got_any = 1;
+        } else if (xc_eq_ci_s(fn, fn_l, "scalex")) {
+            float a = 1.0f;
+            if (comma || !xc_parse_tf_num(args, arg_l, &a)) return 0;
+            sx *= a;
+            got_any = 1;
+        } else if (xc_eq_ci_s(fn, fn_l, "scaley")) {
+            float b = 1.0f;
+            if (comma || !xc_parse_tf_num(args, arg_l, &b)) return 0;
+            sy *= b;
+            got_any = 1;
+        } else {
+            return 0;
+        }
+        if (tx > 100000.0f) tx = 100000.0f;
+        if (tx < -100000.0f) tx = -100000.0f;
+        if (ty > 100000.0f) ty = 100000.0f;
+        if (ty < -100000.0f) ty = -100000.0f;
+        if (sx > 100.0f) sx = 100.0f;
+        if (sx < -100.0f) sx = -100.0f;
+        if (sy > 100.0f) sy = 100.0f;
+        if (sy < -100.0f) sy = -100.0f;
+    }
+
+    if (!got_any) return 0;
+    if (tx_out) *tx_out = tx;
+    if (ty_out) *ty_out = ty;
+    if (sx_out) *sx_out = sx;
+    if (sy_out) *sy_out = sy;
+    return 1;
+}

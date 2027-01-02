@@ -202,6 +202,25 @@ XENO_KERNEL_API size_t xl_css_match_style_ex(
     size_t out_cap
 );
 
+/* v11.0 #106 grid-template-columns parser (px, em, rem, fr, repeat(N, ...)) */
+XENO_KERNEL_API size_t xl_css_parse_grid_cols(
+    const uint8_t *val,
+    size_t n,
+    float *track_vals,
+    uint8_t *is_fr,
+    size_t cap
+);
+
+/* v11.0 #112 CSS 2D transform parser (translate, scale, translateX/Y, scaleX/Y, none) */
+XENO_KERNEL_API int xl_css_parse_transform(
+    const uint8_t *val,
+    size_t n,
+    float *tx_out,
+    float *ty_out,
+    float *sx_out,
+    float *sy_out
+);
+
 /* kernels/xl_paint.c — colors are packed 0xAARRGGBB, framebuffer is premultiplied RGBA8 bytes */
 XENO_KERNEL_API int xl_paint_boxes(
     uint8_t *fb,
@@ -338,6 +357,99 @@ XENO_KERNEL_API int xl_paint_box_shadow(
     float clip_h
 );
 
+/* v11.0 #109 Minimal SVG path decoder & AA stroke/fill rasterizer (zero libm) */
+XENO_KERNEL_API int xl_paint_svg_path(
+    uint8_t *fb,
+    uint32_t fb_w,
+    uint32_t fb_h,
+    const uint8_t *path_d,
+    size_t path_len,
+    uint32_t fill_argb,   /* 0xAARRGGBB; alpha==0 skips fill */
+    uint32_t stroke_argb, /* 0xAARRGGBB; alpha==0 or stroke_w<=0 skips stroke */
+    float stroke_w,
+    float clip_x,
+    float clip_y,
+    float clip_w,
+    float clip_h
+);
+
+/* v11.0 #343 Rasterized glyph LRU cache (avoids redundant 2x2 AA supersampling) */
+#define XL_GLYPH_CACHE_SLOTS     64u
+#define XL_GLYPH_CACHE_MAX_SCALE 4u
+#define XL_GLYPH_CACHE_MAX_DIM   (8u * XL_GLYPH_CACHE_MAX_SCALE + 2u)
+#define XL_GLYPH_CACHE_MAX_PIX   (XL_GLYPH_CACHE_MAX_DIM * XL_GLYPH_CACHE_MAX_DIM)
+
+typedef struct {
+    uint32_t last_used;
+    uint8_t valid;
+    uint8_t ch;
+    uint8_t scale;
+    uint8_t qx;
+    uint8_t qy;
+    uint8_t w;
+    uint8_t h;
+    uint8_t pad;
+    uint8_t cov[XL_GLYPH_CACHE_MAX_PIX];
+} xl_glyph_cache_entry_t;
+
+typedef struct {
+    uint32_t clock;
+    uint32_t hits;
+    uint32_t misses;
+    xl_glyph_cache_entry_t slots[XL_GLYPH_CACHE_SLOTS];
+} xl_glyph_cache_t;
+
+XENO_KERNEL_API void xl_glyph_cache_init(xl_glyph_cache_t *cache);
+
+XENO_KERNEL_API size_t xl_glyph_cache_draw_text(
+    xl_glyph_cache_t *cache,
+    uint8_t *fb,
+    uint32_t fb_w,
+    uint32_t fb_h,
+    float x,
+    float y,
+    const uint8_t *text,
+    size_t len,
+    uint32_t argb, /* 0xAARRGGBB */
+    uint32_t scale,
+    float clip_x,
+    float clip_y,
+    float clip_w,
+    float clip_h
+);
+
+/* v11.0 #353 Bayer 4x4 ordered dithering on vertical gradients */
+XENO_KERNEL_API int xl_paint_gradient_v_dithered(
+    uint8_t *fb,
+    uint32_t fb_w,
+    uint32_t fb_h,
+    float x,
+    float y,
+    float w,
+    float h,
+    uint32_t top_argb,
+    uint32_t bot_argb
+);
+
+/* v11.0 #354 Zero-libm bilinear & Lanczos-2 RGBA8 image resamplers */
+XENO_KERNEL_API int xl_paint_resample_bilinear(
+    const uint8_t *src,
+    uint32_t src_w,
+    uint32_t src_h,
+    uint8_t *dst,
+    uint32_t dst_w,
+    uint32_t dst_h
+);
+
+XENO_KERNEL_API int xl_paint_resample_lanczos2(
+    const uint8_t *src,
+    uint32_t src_w,
+    uint32_t src_h,
+    uint8_t *dst,
+    uint32_t dst_w,
+    uint32_t dst_h
+);
+
 /* kernels/xl_layout.c (XL-Engine P2 — DOM + CSS -> block/inline box layout) */
 XENO_KERNEL_API size_t xl_layout_collapse_margins(
     const float *mt,
@@ -446,6 +558,30 @@ XENO_KERNEL_API int xeno_media_unpack_tile(
     size_t out_cap,
     uint32_t *tile_w_out,
     uint32_t *tile_h_out,
+    uint32_t *bpp_out
+);
+
+/* v11.0 #344 Inter-frame 64x64 tile delta codec (XMD1) */
+XENO_KERNEL_API size_t xeno_media_tile_delta_bound(uint32_t w, uint32_t h, uint32_t bpp);
+
+XENO_KERNEL_API size_t xeno_media_pack_tile_delta(
+    const uint8_t *prev_pixels,
+    const uint8_t *curr_pixels,
+    uint32_t w,
+    uint32_t h,
+    uint32_t bpp,
+    uint8_t *dst,
+    size_t dst_cap
+);
+
+XENO_KERNEL_API int xeno_media_unpack_tile_delta(
+    const uint8_t *prev_pixels,
+    const uint8_t *src,
+    size_t src_len,
+    uint8_t *out_pixels,
+    size_t out_cap,
+    uint32_t *w_out,
+    uint32_t *h_out,
     uint32_t *bpp_out
 );
 

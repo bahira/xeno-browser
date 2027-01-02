@@ -300,6 +300,7 @@ def _build_safe_reader_html(title: str, url: str, text_summary: str, links: List
     links_section = f"<section><h2>Links</h2><ul>{link_items}</ul></section>" if link_items else ""
     return (
         "<!doctype html><html><head><meta charset=\"utf-8\">"
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:;\">"
         f"<title>{esc_title}</title>"
         "<style>"
         "body{background:#07090f;color:#e8ecf4;padding:20px;}"

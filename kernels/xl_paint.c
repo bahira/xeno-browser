@@ -14,6 +14,7 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "xeno_kernels.h"
@@ -708,6 +709,34 @@ static double xp_glyph_bilinear(const uint8_t glyph[8], double u, double v) {
     return top + (bot - top) * fy;
 }
 
+static double xp_glyph_cov(
+    const uint8_t glyph[8],
+    double pdx, double pdy,
+    double gx, double gy,
+    double inv_sc
+) {
+    static const double k_sub[4][2] = {
+        { 0.25, 0.25 }, { 0.75, 0.25 }, { 0.25, 0.75 }, { 0.75, 0.75 }
+    };
+    double sum = 0.0;
+    for (int s = 0; s < 4; s++) {
+        double u = (pdx + k_sub[s][0] - gx) * inv_sc;
+        double v = (pdy + k_sub[s][1] - gy) * inv_sc;
+        if (u > -0.5 && u < 8.5 && v > -0.5 && v < 8.5) {
+            sum += xp_glyph_bilinear(glyph, u, v);
+        }
+    }
+    double bcov = sum * 0.25;
+    /* Slight stem-preserving blend with center texel keeps thin strokes legible */
+    double cu = (pdx + 0.5 - gx) * inv_sc;
+    double cv = (pdy + 0.5 - gy) * inv_sc;
+    double center = 0.0;
+    if (cu >= 0.0 && cu < 8.0 && cv >= 0.0 && cv < 8.0) {
+        center = (double)xp_glyph_bit(glyph, (int32_t)cu, (int32_t)cv);
+    }
+    return bcov * 0.75 + center * 0.25;
+}
+
 /* Anti-aliased 8x8 glyph text renderer with 2x2 supersampled bilinear coverage,
  * Porter-Duff source-over alpha blending, and strict scissor clipping (#102). */
 XENO_KERNEL_API size_t xl_paint_text_aa(
@@ -754,10 +783,6 @@ XENO_KERNEL_API size_t xl_paint_text_aa(
     double dcx1 = (double)cx1;
     double dcy1 = (double)cy1;
 
-    static const double k_sub[4][2] = {
-        { 0.25, 0.25 }, { 0.75, 0.25 }, { 0.25, 0.75 }, { 0.75, 0.75 }
-    };
-
     size_t glyphs_drawn = 0u;
     for (size_t i = 0u; i < len; i++) {
         uint8_t ch = text[i];
@@ -803,24 +828,7 @@ XENO_KERNEL_API size_t xl_paint_text_aa(
             uint8_t *row = fb + ((size_t)py * (size_t)fb_w + (size_t)px0) * 4u;
             double pdy = (double)py;
             for (int32_t px = px0; px < px1; px++) {
-                double pdx = (double)px;
-                double sum = 0.0;
-                for (int s = 0; s < 4; s++) {
-                    double u = (pdx + k_sub[s][0] - gx) * inv_sc;
-                    double v = (pdy + k_sub[s][1] - gy) * inv_sc;
-                    if (u > -0.5 && u < 8.5 && v > -0.5 && v < 8.5) {
-                        sum += xp_glyph_bilinear(glyph, u, v);
-                    }
-                }
-                double bcov = sum * 0.25;
-                /* Slight stem-preserving blend with center texel keeps thin strokes legible */
-                double cu = (pdx + 0.5 - gx) * inv_sc;
-                double cv = (pdy + 0.5 - gy) * inv_sc;
-                double center = 0.0;
-                if (cu >= 0.0 && cu < 8.0 && cv >= 0.0 && cv < 8.0) {
-                    center = (double)xp_glyph_bit(glyph, (int32_t)cu, (int32_t)cv);
-                }
-                double cov_f = bcov * 0.75 + center * 0.25;
+                double cov_f = xp_glyph_cov(glyph, (double)px, pdy, gx, gy, inv_sc);
                 uint32_t cov = (uint32_t)(cov_f * 255.0 + 0.5);
                 if (cov > 255u) cov = 255u;
                 uint32_t ea = xp_div255(base_a * cov);
@@ -997,5 +1005,887 @@ XENO_KERNEL_API int xl_paint_box_shadow(
             px++;
         }
     }
+    return drawn;
+}
+
+/* =========================================================================
+ * v11.0 #343 — Rasterized glyph LRU cache (zero redundant AA supersampling)
+ * ========================================================================= */
+XENO_KERNEL_API void xl_glyph_cache_init(xl_glyph_cache_t *cache) {
+    if (!cache) return;
+    memset(cache, 0, sizeof(*cache));
+}
+
+static xl_glyph_cache_entry_t *xp_glyph_cache_get(
+    xl_glyph_cache_t *cache, uint8_t ch, uint8_t scale, uint8_t qx, uint8_t qy
+) {
+    size_t victim = 0u;
+    uint32_t oldest = UINT32_MAX;
+    for (size_t i = 0u; i < XL_GLYPH_CACHE_SLOTS; i++) {
+        xl_glyph_cache_entry_t *e = &cache->slots[i];
+        if (e->valid && e->ch == ch && e->scale == scale && e->qx == qx && e->qy == qy) {
+            cache->hits++;
+            if (cache->clock >= 0xFFFF0000u) {
+                for (size_t k = 0u; k < XL_GLYPH_CACHE_SLOTS; k++) cache->slots[k].last_used >>= 1;
+                cache->clock >>= 1;
+            }
+            e->last_used = ++cache->clock;
+            return e;
+        }
+        if (!e->valid) {
+            victim = i;
+            oldest = 0u;
+        } else if (oldest != 0u && e->last_used < oldest) {
+            oldest = e->last_used;
+            victim = i;
+        }
+    }
+
+    cache->misses++;
+    if (cache->clock >= 0xFFFF0000u) {
+        for (size_t k = 0u; k < XL_GLYPH_CACHE_SLOTS; k++) cache->slots[k].last_used >>= 1;
+        cache->clock >>= 1;
+    }
+    xl_glyph_cache_entry_t *dst = &cache->slots[victim];
+    uint32_t dim = 8u * (uint32_t)scale + 2u;
+    dst->valid = 1u;
+    dst->ch = ch;
+    dst->scale = scale;
+    dst->qx = qx;
+    dst->qy = qy;
+    dst->w = (uint8_t)dim;
+    dst->h = (uint8_t)dim;
+    dst->last_used = ++cache->clock;
+
+    const uint8_t *glyph = xl_font8x8[ch - 32u];
+    double inv_sc = 1.0 / (double)scale;
+    double gx = 1.0 + (double)qx * 0.25;
+    double gy = 1.0 + (double)qy * 0.25;
+    for (uint32_t ly = 0u; ly < dim; ly++) {
+        double pdy = (double)ly;
+        uint8_t *crow = dst->cov + (size_t)ly * (size_t)dim;
+        for (uint32_t lx = 0u; lx < dim; lx++) {
+            double cf = xp_glyph_cov(glyph, (double)lx, pdy, gx, gy, inv_sc);
+            uint32_t cv = (uint32_t)(cf * 255.0 + 0.5);
+            crow[lx] = (cv > 255u) ? 255u : (uint8_t)cv;
+        }
+    }
+    return dst;
+}
+
+XENO_KERNEL_API size_t xl_glyph_cache_draw_text(
+    xl_glyph_cache_t *cache,
+    uint8_t *fb,
+    uint32_t fb_w,
+    uint32_t fb_h,
+    float x,
+    float y,
+    const uint8_t *text,
+    size_t len,
+    uint32_t argb,
+    uint32_t scale,
+    float clip_x,
+    float clip_y,
+    float clip_w,
+    float clip_h
+) {
+    if (scale == 0u) scale = 1u;
+    if (!cache || scale > XL_GLYPH_CACHE_MAX_SCALE) {
+        return xl_paint_text_aa(fb, fb_w, fb_h, x, y, text, len, argb, scale, clip_x, clip_y, clip_w, clip_h);
+    }
+    if (!xp_valid_fb(fb, fb_w, fb_h) || !text || len == 0u) return 0u;
+    if (!xp_is_finite_f(x) || !xp_is_finite_f(y)) return 0u;
+
+    int32_t cx0, cy0, cx1, cy1;
+    if (!xp_clamp_clip_rect(clip_x, clip_y, clip_w, clip_h, fb_w, fb_h, &cx0, &cy0, &cx1, &cy1)) {
+        return 0u;
+    }
+
+    uint32_t base_a = (argb >> 24) & 0xFFu;
+    if (base_a == 0u) return 0u;
+    uint32_t sr = (argb >> 16) & 0xFFu;
+    uint32_t sg = (argb >> 8) & 0xFFu;
+    uint32_t sb = argb & 0xFFu;
+
+    double adv = 8.0 * (double)scale;
+    double line_adv = 10.0 * (double)scale;
+    double start_x = (double)x;
+    double cx = start_x;
+    double cy = (double)y;
+    size_t glyphs_drawn = 0u;
+
+    for (size_t i = 0u; i < len; i++) {
+        uint8_t ch = text[i];
+        if (ch == '\r') continue;
+        if (ch == '\n') { cx = start_x; cy += line_adv; if (cy >= (double)cy1 + 1.0) break; continue; }
+        if (ch == '\t') { cx += adv * 2.0; continue; }
+        if (ch <= 32u || ch > 126u) { cx += adv; continue; }
+
+        double gx = cx;
+        double gy = cy;
+        cx += adv;
+
+        if (gx + adv + 1.0 <= (double)cx0 || gx - 1.0 >= (double)cx1 ||
+            gy + adv + 1.0 <= (double)cy0 || gy - 1.0 >= (double)cy1) {
+            continue;
+        }
+        int32_t bx = (int32_t)xp_floor_d(gx);
+        int32_t by = (int32_t)xp_floor_d(gy);
+        int32_t qx = (int32_t)((gx - (double)bx) * 4.0 + 0.5);
+        int32_t qy = (int32_t)((gy - (double)by) * 4.0 + 0.5);
+        if (qx >= 4) { qx = 0; bx++; }
+        if (qy >= 4) { qy = 0; by++; }
+
+        xl_glyph_cache_entry_t *ent = xp_glyph_cache_get(cache, ch, (uint8_t)scale, (uint8_t)qx, (uint8_t)qy);
+        int32_t ox = bx - 1;
+        int32_t oy = by - 1;
+        int32_t dim = (int32_t)ent->w;
+        int32_t lx0 = (ox < cx0) ? (cx0 - ox) : 0;
+        int32_t ly0 = (oy < cy0) ? (cy0 - oy) : 0;
+        int32_t lx1 = (ox + dim > cx1) ? (cx1 - ox) : dim;
+        int32_t ly1 = (oy + dim > cy1) ? (cy1 - oy) : dim;
+        if (lx0 >= lx1 || ly0 >= ly1) continue;
+
+        int drew_any = 0;
+        for (int32_t ly = ly0; ly < ly1; ly++) {
+            const uint8_t *crow = ent->cov + (size_t)ly * (size_t)dim;
+            uint8_t *row = fb + ((size_t)(oy + ly) * (size_t)fb_w + (size_t)(ox + lx0)) * 4u;
+            for (int32_t lx = lx0; lx < lx1; lx++) {
+                uint32_t cov = crow[lx];
+                if (cov > 0u) {
+                    uint32_t ea = xp_div255(base_a * cov);
+                    if (ea > 0u) {
+                        uint32_t ia = 255u - ea;
+                        row[0] = xp_div255(sr * ea + (uint32_t)row[0] * ia);
+                        row[1] = xp_div255(sg * ea + (uint32_t)row[1] * ia);
+                        row[2] = xp_div255(sb * ea + (uint32_t)row[2] * ia);
+                        row[3] = (uint8_t)(ea + xp_div255((uint32_t)row[3] * ia));
+                        drew_any = 1;
+                    }
+                }
+                row += 4;
+            }
+        }
+        if (drew_any) glyphs_drawn++;
+    }
+    return glyphs_drawn;
+}
+
+/* =========================================================================
+ * v11.0 #353 — Bayer 4x4 ordered dithering on vertical gradients
+ * ========================================================================= */
+XENO_KERNEL_API int xl_paint_gradient_v_dithered(
+    uint8_t *fb,
+    uint32_t fb_w,
+    uint32_t fb_h,
+    float x,
+    float y,
+    float w,
+    float h,
+    uint32_t top_argb,
+    uint32_t bot_argb
+) {
+    static const uint8_t k_bayer4x4[4][4] = {
+        {  0u,  8u,  2u, 10u },
+        { 12u,  4u, 14u,  6u },
+        {  3u, 11u,  1u,  9u },
+        { 15u,  7u, 13u,  5u }
+    };
+    if (!xp_valid_fb(fb, fb_w, fb_h)) return 0;
+    int32_t x0, y0, x1, y1;
+    if (!xp_clamp_box(x, y, w, h, fb_w, fb_h, &x0, &y0, &x1, &y1)) return 0;
+
+    double a0 = (double)((top_argb >> 24) & 0xFFu);
+    double r0 = (double)((top_argb >> 16) & 0xFFu);
+    double g0 = (double)((top_argb >> 8) & 0xFFu);
+    double b0 = (double)(top_argb & 0xFFu);
+    double a1 = (double)((bot_argb >> 24) & 0xFFu);
+    double r1 = (double)((bot_argb >> 16) & 0xFFu);
+    double g1 = (double)((bot_argb >> 8) & 0xFFu);
+    double b1 = (double)(bot_argb & 0xFFu);
+    if (a0 == 0.0 && a1 == 0.0) return 0;
+
+    double dy0 = (double)y;
+    double denom = (double)h - 1.0;
+    int drawn = 0;
+
+    for (int32_t py = y0; py < y1; py++) {
+        double t = (denom > 0.0) ? (((double)py - dy0) / denom) : 0.0;
+        if (t < 0.0) t = 0.0;
+        if (t > 1.0) t = 1.0;
+        double it = 1.0 - t;
+        uint32_t aq = (uint32_t)((a0 * it + a1 * t) * 16.0 + 0.5);
+        uint32_t rq = (uint32_t)((r0 * it + r1 * t) * 16.0 + 0.5);
+        uint32_t gq = (uint32_t)((g0 * it + g1 * t) * 16.0 + 0.5);
+        uint32_t bq = (uint32_t)((b0 * it + b1 * t) * 16.0 + 0.5);
+        const uint8_t *brow = k_bayer4x4[py & 3];
+        uint8_t *row = fb + ((size_t)py * (size_t)fb_w + (size_t)x0) * 4u;
+
+        for (int32_t px = x0; px < x1; px++) {
+            uint32_t th = brow[px & 3];
+            uint32_t ca = (aq + th) >> 4; if (ca > 255u) ca = 255u;
+            if (ca > 0u) {
+                uint32_t sr = (rq + th) >> 4; if (sr > 255u) sr = 255u;
+                uint32_t sg = (gq + th) >> 4; if (sg > 255u) sg = 255u;
+                uint32_t sb = (bq + th) >> 4; if (sb > 255u) sb = 255u;
+                if (ca == 255u) {
+                    row[0] = (uint8_t)sr;
+                    row[1] = (uint8_t)sg;
+                    row[2] = (uint8_t)sb;
+                    row[3] = 255u;
+                } else {
+                    uint32_t ia = 255u - ca;
+                    row[0] = xp_div255(sr * ca + (uint32_t)row[0] * ia);
+                    row[1] = xp_div255(sg * ca + (uint32_t)row[1] * ia);
+                    row[2] = xp_div255(sb * ca + (uint32_t)row[2] * ia);
+                    row[3] = (uint8_t)(ca + xp_div255((uint32_t)row[3] * ia));
+                }
+                drawn = 1;
+            }
+            row += 4;
+        }
+    }
+    return drawn;
+}
+
+/* =========================================================================
+ * v11.0 #354 — Zero-libm bilinear & Lanczos-2 RGBA8 image resamplers
+ * ========================================================================= */
+static int xp_buffers_overlap(const uint8_t *a, size_t na, const uint8_t *b, size_t nb) {
+#ifdef UINTPTR_MAX
+    uintptr_t pa = (uintptr_t)a;
+    uintptr_t pb = (uintptr_t)b;
+    if (pa == pb) return 1;
+    if (pa < pb && pb - pa < na) return 1;
+    if (pb < pa && pa - pb < nb) return 1;
+#else
+    if (a == b) return 1;
+    (void)na;
+    (void)nb;
+#endif
+    return 0;
+}
+
+static int xp_clamp_idx(int32_t v, int32_t hi) {
+    if (v < 0) return 0;
+    if (v > hi) return hi;
+    return v;
+}
+
+XENO_KERNEL_API int xl_paint_resample_bilinear(
+    const uint8_t *src, uint32_t src_w, uint32_t src_h,
+    uint8_t *dst, uint32_t dst_w, uint32_t dst_h
+) {
+    if (!xp_valid_fb(src, src_w, src_h) || !xp_valid_fb(dst, dst_w, dst_h)) return 0;
+    size_t ssz = (size_t)src_w * (size_t)src_h * 4u;
+    size_t dsz = (size_t)dst_w * (size_t)dst_h * 4u;
+    if (xp_buffers_overlap(src, ssz, dst, dsz)) return 0;
+
+    double sx_step = (double)src_w / (double)dst_w;
+    double sy_step = (double)src_h / (double)dst_h;
+    int32_t max_x = (int32_t)src_w - 1;
+    int32_t max_y = (int32_t)src_h - 1;
+
+    for (uint32_t dy = 0u; dy < dst_h; dy++) {
+        double sy = ((double)dy + 0.5) * sy_step - 0.5;
+        int32_t iy0 = (int32_t)xp_floor_d(sy);
+        double fy = sy - (double)iy0;
+        double ify = 1.0 - fy;
+        int32_t y0 = xp_clamp_idx(iy0, max_y);
+        int32_t y1 = xp_clamp_idx(iy0 + 1, max_y);
+        const uint8_t *r0 = src + (size_t)y0 * (size_t)src_w * 4u;
+        const uint8_t *r1 = src + (size_t)y1 * (size_t)src_w * 4u;
+        uint8_t *dr = dst + (size_t)dy * (size_t)dst_w * 4u;
+
+        for (uint32_t dx = 0u; dx < dst_w; dx++) {
+            double sx = ((double)dx + 0.5) * sx_step - 0.5;
+            int32_t ix0 = (int32_t)xp_floor_d(sx);
+            double fx = sx - (double)ix0;
+            double ifx = 1.0 - fx;
+            int32_t x0 = xp_clamp_idx(ix0, max_x);
+            int32_t x1 = xp_clamp_idx(ix0 + 1, max_x);
+            double w00 = ifx * ify, w10 = fx * ify, w01 = ifx * fy, w11 = fx * fy;
+            const uint8_t *p00 = r0 + (size_t)x0 * 4u;
+            const uint8_t *p10 = r0 + (size_t)x1 * 4u;
+            const uint8_t *p01 = r1 + (size_t)x0 * 4u;
+            const uint8_t *p11 = r1 + (size_t)x1 * 4u;
+            for (int c = 0; c < 4; c++) {
+                double v = w00 * p00[c] + w10 * p10[c] + w01 * p01[c] + w11 * p11[c];
+                int32_t iv = (int32_t)(v + 0.5);
+                if (iv < 0) iv = 0;
+                else if (iv > 255) iv = 255;
+                dr[dx * 4u + (uint32_t)c] = (uint8_t)iv;
+            }
+        }
+    }
+    return 1;
+}
+
+/* Pure-C99 sin(pi*t) for t in [0, 2] via symmetry + degree-13 Taylor on [0, pi/2] (zero libm) */
+static double xp_sin_pi_d(double t) {
+    double sign = 1.0;
+    if (t > 1.0) { sign = -1.0; t -= 1.0; }
+    if (t > 0.5) { t = 1.0 - t; }
+    double u = 3.14159265358979323846 * t;
+    double u2 = u * u;
+    double p = 1.0 / 5040.0 - u2 * (1.0 / 362880.0 - u2 * (1.0 / 39916800.0 - u2 / 6227020800.0));
+    double s = u * (1.0 - u2 * (1.0 / 6.0 - u2 * (1.0 / 120.0 - u2 * p)));
+    return sign * s;
+}
+
+static double xp_lanczos2_d(double x) {
+    double ax = xp_fabs_d(x);
+    if (ax >= 2.0) return 0.0;
+    if (ax < 1e-7) return 1.0;
+    const double pi = 3.14159265358979323846;
+    double s1 = xp_sin_pi_d(ax) / (pi * ax);
+    double ax2 = ax * 0.5;
+    double s2 = xp_sin_pi_d(ax2) / (pi * ax2);
+    return s1 * s2;
+}
+
+XENO_KERNEL_API int xl_paint_resample_lanczos2(
+    const uint8_t *src, uint32_t src_w, uint32_t src_h,
+    uint8_t *dst, uint32_t dst_w, uint32_t dst_h
+) {
+    if (!xp_valid_fb(src, src_w, src_h) || !xp_valid_fb(dst, dst_w, dst_h)) return 0;
+    size_t ssz = (size_t)src_w * (size_t)src_h * 4u;
+    size_t dsz = (size_t)dst_w * (size_t)dst_h * 4u;
+    if (xp_buffers_overlap(src, ssz, dst, dsz)) return 0;
+
+    int32_t *x_idx = (int32_t *)malloc((size_t)dst_w * 4u * sizeof(int32_t));
+    double *x_wt = (double *)malloc((size_t)dst_w * 4u * sizeof(double));
+    if (!x_idx || !x_wt) {
+        free(x_idx);
+        free(x_wt);
+        return 0;
+    }
+
+    double sx_step = (double)src_w / (double)dst_w;
+    double sy_step = (double)src_h / (double)dst_h;
+    int32_t max_x = (int32_t)src_w - 1;
+    int32_t max_y = (int32_t)src_h - 1;
+
+    for (uint32_t dx = 0u; dx < dst_w; dx++) {
+        double sx = ((double)dx + 0.5) * sx_step - 0.5;
+        int32_t cx = (int32_t)xp_floor_d(sx);
+        double wsum = 0.0;
+        for (int k = 0; k < 4; k++) {
+            int32_t ix = cx + k - 1;
+            double wt = xp_lanczos2_d(sx - (double)ix);
+            x_idx[(size_t)dx * 4u + (size_t)k] = xp_clamp_idx(ix, max_x);
+            x_wt[(size_t)dx * 4u + (size_t)k] = wt;
+            wsum += wt;
+        }
+        if (xp_fabs_d(wsum) > 1e-12) {
+            double inv = 1.0 / wsum;
+            for (int k = 0; k < 4; k++) x_wt[(size_t)dx * 4u + (size_t)k] *= inv;
+        }
+    }
+
+    for (uint32_t dy = 0u; dy < dst_h; dy++) {
+        double sy = ((double)dy + 0.5) * sy_step - 0.5;
+        int32_t cy = (int32_t)xp_floor_d(sy);
+        const uint8_t *srows[4];
+        double yw[4];
+        double ysum = 0.0;
+        for (int j = 0; j < 4; j++) {
+            int32_t iy = cy + j - 1;
+            yw[j] = xp_lanczos2_d(sy - (double)iy);
+            srows[j] = src + (size_t)xp_clamp_idx(iy, max_y) * (size_t)src_w * 4u;
+            ysum += yw[j];
+        }
+        if (xp_fabs_d(ysum) > 1e-12) {
+            double inv = 1.0 / ysum;
+            for (int j = 0; j < 4; j++) yw[j] *= inv;
+        }
+
+        uint8_t *dr = dst + (size_t)dy * (size_t)dst_w * 4u;
+        for (uint32_t dx = 0u; dx < dst_w; dx++) {
+            const int32_t *xi = x_idx + (size_t)dx * 4u;
+            const double *xw = x_wt + (size_t)dx * 4u;
+            double acc[4] = {0.0, 0.0, 0.0, 0.0};
+            for (int j = 0; j < 4; j++) {
+                double wy = yw[j];
+                if (wy == 0.0) continue;
+                const uint8_t *sr = srows[j];
+                double r_acc[4] = {0.0, 0.0, 0.0, 0.0};
+                for (int k = 0; k < 4; k++) {
+                    double wx = xw[k];
+                    if (wx == 0.0) continue;
+                    const uint8_t *p = sr + (size_t)xi[k] * 4u;
+                    r_acc[0] += wx * (double)p[0];
+                    r_acc[1] += wx * (double)p[1];
+                    r_acc[2] += wx * (double)p[2];
+                    r_acc[3] += wx * (double)p[3];
+                }
+                acc[0] += wy * r_acc[0];
+                acc[1] += wy * r_acc[1];
+                acc[2] += wy * r_acc[2];
+                acc[3] += wy * r_acc[3];
+            }
+            for (int c = 0; c < 4; c++) {
+                int32_t iv = (int32_t)(acc[c] >= 0.0 ? acc[c] + 0.5 : acc[c] - 0.5);
+                if (iv < 0) iv = 0;
+                else if (iv > 255) iv = 255;
+                dr[dx * 4u + (uint32_t)c] = (uint8_t)iv;
+            }
+        }
+    }
+
+    free(x_idx);
+    free(x_wt);
+    return 1;
+}
+
+/* =========================================================================
+ * v11.0 #109 — Minimal SVG path decoder & AA stroke/fill rasterizer
+ * Supports M/m, L/l, H/h, V/v, Q/q, C/c, Z/z (zero libm, strict bounds).
+ * ========================================================================= */
+#define XP_SVG_MAX_PATH     65536u
+#define XP_SVG_MAX_CMDS     2048u
+#define XP_SVG_MAX_SEGS     4096u
+#define XP_SVG_MAX_SUBPATHS 256u
+#define XP_SVG_MAX_CROSS    256u
+
+typedef struct {
+    float x0, y0, x1, y1;
+    uint8_t fill_only;
+} xp_svg_seg;
+
+typedef struct {
+    double x;
+    int dir;
+} xp_svg_cross;
+
+static int xp_svg_skip_ws_comma(const uint8_t *s, size_t n, size_t *pos) {
+    while (*pos < n) {
+        uint8_t c = s[*pos];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == ',') (*pos)++;
+        else break;
+    }
+    return (*pos < n) ? 1 : 0;
+}
+
+static int xp_svg_is_cmd(uint8_t c) {
+    return c == 'M' || c == 'm' || c == 'L' || c == 'l' ||
+           c == 'H' || c == 'h' || c == 'V' || c == 'v' ||
+           c == 'Q' || c == 'q' || c == 'C' || c == 'c' ||
+           c == 'Z' || c == 'z';
+}
+
+static int xp_svg_read_num(const uint8_t *s, size_t n, size_t *pos, double *out) {
+    if (!xp_svg_skip_ws_comma(s, n, pos)) return 0;
+    size_t i = *pos;
+    int neg = 0;
+    if (s[i] == '-') { neg = 1; i++; }
+    else if (s[i] == '+') { i++; }
+    double v = 0.0;
+    int got = 0;
+    while (i < n && s[i] >= '0' && s[i] <= '9') {
+        if (v < 1e9) v = v * 10.0 + (double)(s[i] - '0');
+        i++;
+        got = 1;
+    }
+    if (i < n && s[i] == '.') {
+        i++;
+        double frac = 0.1;
+        while (i < n && s[i] >= '0' && s[i] <= '9') {
+            if (frac >= 1e-9) { v += (double)(s[i] - '0') * frac; frac *= 0.1; }
+            i++;
+            got = 1;
+        }
+    }
+    if (!got) return 0;
+    if (i < n && (s[i] == 'e' || s[i] == 'E')) {
+        i++;
+        int eneg = 0;
+        if (i < n && s[i] == '-') { eneg = 1; i++; }
+        else if (i < n && s[i] == '+') { i++; }
+        int expv = 0, egot = 0;
+        while (i < n && s[i] >= '0' && s[i] <= '9') {
+            if (expv < 30) expv = expv * 10 + (int)(s[i] - '0');
+            i++;
+            egot = 1;
+        }
+        if (!egot) return 0;
+        if (expv > 12) return 0;
+        double mult = 1.0;
+        for (int k = 0; k < expv; k++) mult *= 10.0;
+        v = eneg ? (v / mult) : (v * mult);
+    }
+    if (neg) v = -v;
+    if (!xp_is_finite_d(v) || xp_fabs_d(v) > 1e6) return 0;
+    *pos = i;
+    *out = v;
+    return 1;
+}
+
+static int xp_svg_push_seg(
+    xp_svg_seg *segs, size_t *n_segs,
+    double x0, double y0, double x1, double y1, uint8_t fill_only
+) {
+    if (*n_segs >= XP_SVG_MAX_SEGS) return 0;
+    if (x0 == x1 && y0 == y1) return 1;
+    segs[*n_segs].x0 = (float)x0;
+    segs[*n_segs].y0 = (float)y0;
+    segs[*n_segs].x1 = (float)x1;
+    segs[*n_segs].y1 = (float)y1;
+    segs[*n_segs].fill_only = fill_only;
+    (*n_segs)++;
+    return 1;
+}
+
+static int xp_svg_flatten_quad(
+    xp_svg_seg *segs, size_t *n_segs,
+    double x0, double y0, double x1, double y1, double x2, double y2
+) {
+    double poly = xp_fabs_d(x1 - x0) + xp_fabs_d(y1 - y0) + xp_fabs_d(x2 - x1) + xp_fabs_d(y2 - y1);
+    int steps = (int)(poly * 0.25) + 4;
+    if (steps < 4) steps = 4;
+    if (steps > 16) steps = 16;
+    double px = x0, py = y0;
+    for (int s = 1; s <= steps; s++) {
+        double t = (double)s / (double)steps;
+        double mt = 1.0 - t;
+        double nx = mt * mt * x0 + 2.0 * mt * t * x1 + t * t * x2;
+        double ny = mt * mt * y0 + 2.0 * mt * t * y1 + t * t * y2;
+        if (!xp_svg_push_seg(segs, n_segs, px, py, nx, ny, 0u)) return 0;
+        px = nx; py = ny;
+    }
+    return 1;
+}
+
+static int xp_svg_flatten_cubic(
+    xp_svg_seg *segs, size_t *n_segs,
+    double x0, double y0, double x1, double y1,
+    double x2, double y2, double x3, double y3
+) {
+    double poly = xp_fabs_d(x1 - x0) + xp_fabs_d(y1 - y0) +
+                  xp_fabs_d(x2 - x1) + xp_fabs_d(y2 - y1) +
+                  xp_fabs_d(x3 - x2) + xp_fabs_d(y3 - y2);
+    int steps = (int)(poly * 0.25) + 4;
+    if (steps < 4) steps = 4;
+    if (steps > 24) steps = 24;
+    double px = x0, py = y0;
+    for (int s = 1; s <= steps; s++) {
+        double t = (double)s / (double)steps;
+        double mt = 1.0 - t;
+        double mt2 = mt * mt, t2 = t * t;
+        double nx = mt2 * mt * x0 + 3.0 * mt2 * t * x1 + 3.0 * mt * t2 * x2 + t2 * t * x3;
+        double ny = mt2 * mt * y0 + 3.0 * mt2 * t * y1 + 3.0 * mt * t2 * y2 + t2 * t * y3;
+        if (!xp_svg_push_seg(segs, n_segs, px, py, nx, ny, 0u)) return 0;
+        px = nx; py = ny;
+    }
+    return 1;
+}
+
+static void xp_blend_cov_pixel(uint8_t *row, uint32_t base_a, uint32_t sr, uint32_t sg, uint32_t sb, uint32_t cov) {
+    if (cov == 0u) return;
+    if (cov > 255u) cov = 255u;
+    uint32_t ea = xp_div255(base_a * cov);
+    if (ea == 0u) return;
+    if (ea == 255u) {
+        row[0] = (uint8_t)sr; row[1] = (uint8_t)sg; row[2] = (uint8_t)sb; row[3] = 255u;
+    } else {
+        uint32_t ia = 255u - ea;
+        row[0] = xp_div255(sr * ea + (uint32_t)row[0] * ia);
+        row[1] = xp_div255(sg * ea + (uint32_t)row[1] * ia);
+        row[2] = xp_div255(sb * ea + (uint32_t)row[2] * ia);
+        row[3] = (uint8_t)(ea + xp_div255((uint32_t)row[3] * ia));
+    }
+}
+
+XENO_KERNEL_API int xl_paint_svg_path(
+    uint8_t *fb,
+    uint32_t fb_w,
+    uint32_t fb_h,
+    const uint8_t *path_d,
+    size_t path_len,
+    uint32_t fill_argb,
+    uint32_t stroke_argb,
+    float stroke_w,
+    float clip_x,
+    float clip_y,
+    float clip_w,
+    float clip_h
+) {
+    if (!xp_valid_fb(fb, fb_w, fb_h) || !path_d || path_len == 0u || path_len > XP_SVG_MAX_PATH) return 0;
+    int32_t cx0, cy0, cx1, cy1;
+    if (!xp_clamp_clip_rect(clip_x, clip_y, clip_w, clip_h, fb_w, fb_h, &cx0, &cy0, &cx1, &cy1)) return 0;
+
+    uint32_t fa = (fill_argb >> 24) & 0xFFu;
+    uint32_t sa = (stroke_argb >> 24) & 0xFFu;
+    if (sa > 0u && (!xp_is_finite_f(stroke_w) || stroke_w <= 0.0f)) sa = 0u;
+    if (fa == 0u && sa == 0u) return 0;
+    double sw = (sa > 0u) ? (double)stroke_w : 0.0;
+    if (sw > 256.0) sw = 256.0;
+    double hw = sw * 0.5;
+
+    xp_svg_seg *segs = (xp_svg_seg *)malloc(XP_SVG_MAX_SEGS * sizeof(xp_svg_seg));
+    if (!segs) return 0;
+
+    size_t n_segs = 0u, cmds = 0u, subpaths = 0u, pos = 0u;
+    uint8_t cmd = 0u;
+    double cur_x = 0.0, cur_y = 0.0, sub_x = 0.0, sub_y = 0.0;
+    int have_sub = 0, sub_closed = 1;
+
+    while (xp_svg_skip_ws_comma(path_d, path_len, &pos)) {
+        if (++cmds > XP_SVG_MAX_CMDS) break;
+        if (xp_svg_is_cmd(path_d[pos])) {
+            cmd = path_d[pos++];
+        } else if (cmd == 0u) {
+            break;
+        } else if (cmd == 'M') {
+            cmd = 'L';
+        } else if (cmd == 'm') {
+            cmd = 'l';
+        }
+
+        if (cmd == 'Z' || cmd == 'z') {
+            if (have_sub) {
+                (void)xp_svg_push_seg(segs, &n_segs, cur_x, cur_y, sub_x, sub_y, 0u);
+                cur_x = sub_x; cur_y = sub_y;
+                sub_closed = 1;
+            }
+            cmd = 0u;
+        } else if (cmd == 'M' || cmd == 'm') {
+            double x = 0.0, y = 0.0;
+            if (!xp_svg_read_num(path_d, path_len, &pos, &x) ||
+                !xp_svg_read_num(path_d, path_len, &pos, &y)) break;
+            if (have_sub && !sub_closed) {
+                (void)xp_svg_push_seg(segs, &n_segs, cur_x, cur_y, sub_x, sub_y, 1u);
+            }
+            if (++subpaths > XP_SVG_MAX_SUBPATHS) break;
+            if (cmd == 'm') { x += cur_x; y += cur_y; }
+            cur_x = sub_x = x;
+            cur_y = sub_y = y;
+            have_sub = 1;
+            sub_closed = 0;
+        } else if (cmd == 'L' || cmd == 'l') {
+            double x = 0.0, y = 0.0;
+            if (!have_sub ||
+                !xp_svg_read_num(path_d, path_len, &pos, &x) ||
+                !xp_svg_read_num(path_d, path_len, &pos, &y)) break;
+            if (cmd == 'l') { x += cur_x; y += cur_y; }
+            if (!xp_svg_push_seg(segs, &n_segs, cur_x, cur_y, x, y, 0u)) break;
+            cur_x = x; cur_y = y; sub_closed = 0;
+        } else if (cmd == 'H' || cmd == 'h') {
+            double x = 0.0;
+            if (!have_sub || !xp_svg_read_num(path_d, path_len, &pos, &x)) break;
+            if (cmd == 'h') x += cur_x;
+            if (!xp_svg_push_seg(segs, &n_segs, cur_x, cur_y, x, cur_y, 0u)) break;
+            cur_x = x; sub_closed = 0;
+        } else if (cmd == 'V' || cmd == 'v') {
+            double y = 0.0;
+            if (!have_sub || !xp_svg_read_num(path_d, path_len, &pos, &y)) break;
+            if (cmd == 'v') y += cur_y;
+            if (!xp_svg_push_seg(segs, &n_segs, cur_x, cur_y, cur_x, y, 0u)) break;
+            cur_y = y; sub_closed = 0;
+        } else if (cmd == 'Q' || cmd == 'q') {
+            double x1 = 0.0, y1 = 0.0, x2 = 0.0, y2 = 0.0;
+            if (!have_sub ||
+                !xp_svg_read_num(path_d, path_len, &pos, &x1) ||
+                !xp_svg_read_num(path_d, path_len, &pos, &y1) ||
+                !xp_svg_read_num(path_d, path_len, &pos, &x2) ||
+                !xp_svg_read_num(path_d, path_len, &pos, &y2)) break;
+            if (cmd == 'q') { x1 += cur_x; y1 += cur_y; x2 += cur_x; y2 += cur_y; }
+            if (!xp_svg_flatten_quad(segs, &n_segs, cur_x, cur_y, x1, y1, x2, y2)) break;
+            cur_x = x2; cur_y = y2; sub_closed = 0;
+        } else if (cmd == 'C' || cmd == 'c') {
+            double x1 = 0.0, y1 = 0.0, x2 = 0.0, y2 = 0.0, x3 = 0.0, y3 = 0.0;
+            if (!have_sub ||
+                !xp_svg_read_num(path_d, path_len, &pos, &x1) ||
+                !xp_svg_read_num(path_d, path_len, &pos, &y1) ||
+                !xp_svg_read_num(path_d, path_len, &pos, &x2) ||
+                !xp_svg_read_num(path_d, path_len, &pos, &y2) ||
+                !xp_svg_read_num(path_d, path_len, &pos, &x3) ||
+                !xp_svg_read_num(path_d, path_len, &pos, &y3)) break;
+            if (cmd == 'c') {
+                x1 += cur_x; y1 += cur_y;
+                x2 += cur_x; y2 += cur_y;
+                x3 += cur_x; y3 += cur_y;
+            }
+            if (!xp_svg_flatten_cubic(segs, &n_segs, cur_x, cur_y, x1, y1, x2, y2, x3, y3)) break;
+            cur_x = x3; cur_y = y3; sub_closed = 0;
+        } else {
+            break;
+        }
+    }
+    if (have_sub && !sub_closed) {
+        (void)xp_svg_push_seg(segs, &n_segs, cur_x, cur_y, sub_x, sub_y, 1u);
+    }
+    if (n_segs == 0u) {
+        free(segs);
+        return 0;
+    }
+
+    double min_x = (double)segs[0].x0, max_x = min_x;
+    double min_y = (double)segs[0].y0, max_y = min_y;
+    for (size_t i = 0u; i < n_segs; i++) {
+        double sx0 = (double)segs[i].x0, sy0 = (double)segs[i].y0;
+        double sx1 = (double)segs[i].x1, sy1 = (double)segs[i].y1;
+        if (sx0 < min_x) min_x = sx0;
+        if (sx1 < min_x) min_x = sx1;
+        if (sx0 > max_x) max_x = sx0;
+        if (sx1 > max_x) max_x = sx1;
+        if (sy0 < min_y) min_y = sy0;
+        if (sy1 < min_y) min_y = sy1;
+        if (sy0 > max_y) max_y = sy0;
+        if (sy1 > max_y) max_y = sy1;
+    }
+
+    double pad = hw + 1.0;
+    double fbx0 = xp_floor_d(min_x - pad), fby0 = xp_floor_d(min_y - pad);
+    double fbx1 = xp_ceil_d(max_x + pad),  fby1 = xp_ceil_d(max_y + pad);
+    if (fbx0 < (double)cx0) fbx0 = (double)cx0;
+    if (fby0 < (double)cy0) fby0 = (double)cy0;
+    if (fbx1 > (double)cx1) fbx1 = (double)cx1;
+    if (fby1 > (double)cy1) fby1 = (double)cy1;
+    int32_t bx0 = (int32_t)fbx0, by0 = (int32_t)fby0;
+    int32_t bx1 = (int32_t)fbx1, by1 = (int32_t)fby1;
+    if (bx0 >= bx1 || by0 >= by1) {
+        free(segs);
+        return 0;
+    }
+
+    size_t bw = (size_t)(bx1 - bx0);
+    uint32_t *acc = (uint32_t *)malloc(bw * sizeof(uint32_t));
+    if (!acc) {
+        free(segs);
+        return 0;
+    }
+    int drawn = 0;
+
+    /* 1. Fill pass: 4x vertical scanline supersampling, non-zero winding rule */
+    if (fa > 0u) {
+        uint32_t fr = (fill_argb >> 16) & 0xFFu;
+        uint32_t fg = (fill_argb >> 8) & 0xFFu;
+        uint32_t fb_c = fill_argb & 0xFFu;
+        xp_svg_cross cr[XP_SVG_MAX_CROSS];
+
+        for (int32_t py = by0; py < by1; py++) {
+            memset(acc, 0, bw * sizeof(uint32_t));
+            int hit_row = 0;
+            for (int s = 0; s < 4; s++) {
+                double sy = (double)py + ((double)s + 0.5) * 0.25;
+                size_t nc = 0u;
+                for (size_t i = 0u; i < n_segs && nc < XP_SVG_MAX_CROSS; i++) {
+                    double y0 = (double)segs[i].y0, y1 = (double)segs[i].y1;
+                    if (y0 == y1) continue;
+                    int dir = 0;
+                    if (y1 > y0 && sy >= y0 && sy < y1) dir = 1;
+                    else if (y1 < y0 && sy >= y1 && sy < y0) dir = -1;
+                    if (dir == 0) continue;
+                    double x0 = (double)segs[i].x0, x1 = (double)segs[i].x1;
+                    cr[nc].x = x0 + (sy - y0) * (x1 - x0) / (y1 - y0);
+                    cr[nc].dir = dir;
+                    nc++;
+                }
+                if (nc < 2u) continue;
+                for (size_t a = 1u; a < nc; a++) {
+                    xp_svg_cross key = cr[a];
+                    size_t b = a;
+                    while (b > 0u && cr[b - 1u].x > key.x) { cr[b] = cr[b - 1u]; b--; }
+                    cr[b] = key;
+                }
+                int winding = 0;
+                for (size_t k = 0u; k + 1u < nc; k++) {
+                    winding += cr[k].dir;
+                    if (winding == 0) continue;
+                    double xl = cr[k].x, xr = cr[k + 1u].x;
+                    if (xr <= (double)bx0 || xl >= (double)bx1 || xr <= xl) continue;
+                    if (xl < (double)bx0) xl = (double)bx0;
+                    if (xr > (double)bx1) xr = (double)bx1;
+                    int32_t ix0 = (int32_t)xp_floor_d(xl);
+                    int32_t ix1 = (int32_t)xp_ceil_d(xr);
+                    if (ix0 < bx0) ix0 = bx0;
+                    if (ix1 > bx1) ix1 = bx1;
+                    for (int32_t px = ix0; px < ix1; px++) {
+                        double ol = (xl > (double)px) ? xl : (double)px;
+                        double or_ = (xr < (double)(px + 1)) ? xr : (double)(px + 1);
+                        if (or_ > ol) {
+                            uint32_t add = (uint32_t)((or_ - ol) * 256.0 + 0.5);
+                            acc[(size_t)(px - bx0)] += add;
+                            hit_row = 1;
+                        }
+                    }
+                }
+            }
+            if (!hit_row) continue;
+            uint8_t *row = fb + ((size_t)py * (size_t)fb_w + (size_t)bx0) * 4u;
+            for (size_t k = 0u; k < bw; k++) {
+                uint32_t cov = (acc[k] + 2u) >> 2;
+                if (cov > 0u) {
+                    xp_blend_cov_pixel(row, fa, fr, fg, fb_c, cov);
+                    drawn = 1;
+                }
+                row += 4;
+            }
+        }
+    }
+
+    /* 2. Stroke pass: exact point-to-segment distance max-coverage per row */
+    if (sa > 0u) {
+        uint32_t sr = (stroke_argb >> 16) & 0xFFu;
+        uint32_t sg = (stroke_argb >> 8) & 0xFFu;
+        uint32_t sb = stroke_argb & 0xFFu;
+        double reach = hw + 0.5;
+        double reach2 = reach * reach;
+
+        for (int32_t py = by0; py < by1; py++) {
+            double pcy = (double)py + 0.5;
+            memset(acc, 0, bw * sizeof(uint32_t));
+            int hit_row = 0;
+
+            for (size_t i = 0u; i < n_segs; i++) {
+                if (segs[i].fill_only) continue;
+                double x0 = (double)segs[i].x0, y0 = (double)segs[i].y0;
+                double x1 = (double)segs[i].x1, y1 = (double)segs[i].y1;
+                double sy0 = (y0 < y1 ? y0 : y1) - reach;
+                double sy1 = (y0 > y1 ? y0 : y1) + reach;
+                if (pcy < sy0 || pcy > sy1) continue;
+
+                double sx0 = (x0 < x1 ? x0 : x1) - reach;
+                double sx1 = (x0 > x1 ? x0 : x1) + reach;
+                int32_t ix0 = (int32_t)xp_floor_d(sx0);
+                int32_t ix1 = (int32_t)xp_ceil_d(sx1);
+                if (ix0 < bx0) ix0 = bx0;
+                if (ix1 > bx1) ix1 = bx1;
+                double dx = x1 - x0, dy = y1 - y0;
+                double len2 = dx * dx + dy * dy;
+
+                for (int32_t px = ix0; px < ix1; px++) {
+                    double pcx = (double)px + 0.5;
+                    double t = (len2 > 1e-12) ? (((pcx - x0) * dx + (pcy - y0) * dy) / len2) : 0.0;
+                    if (t < 0.0) t = 0.0;
+                    else if (t > 1.0) t = 1.0;
+                    double rx = pcx - (x0 + t * dx);
+                    double ry = pcy - (y0 + t * dy);
+                    double d2 = rx * rx + ry * ry;
+                    if (d2 >= reach2) continue;
+                    double cov_f = reach - xp_sqrt_d(d2);
+                    if (cov_f > 1.0) cov_f = 1.0;
+                    uint32_t cov = (uint32_t)(cov_f * 255.0 + 0.5);
+                    if (cov > acc[(size_t)(px - bx0)]) {
+                        acc[(size_t)(px - bx0)] = cov;
+                        hit_row = 1;
+                    }
+                }
+            }
+            if (!hit_row) continue;
+            uint8_t *row = fb + ((size_t)py * (size_t)fb_w + (size_t)bx0) * 4u;
+            for (size_t k = 0u; k < bw; k++) {
+                if (acc[k] > 0u) {
+                    xp_blend_cov_pixel(row, sa, sr, sg, sb, acc[k]);
+                    drawn = 1;
+                }
+                row += 4;
+            }
+        }
+    }
+
+    free(acc);
+    free(segs);
     return drawn;
 }
