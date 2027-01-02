@@ -142,7 +142,13 @@ def test_native_host_bitmap_lifetime_safety():
     with open(host_path, "r", encoding="utf-8") as fh:
         src = fh.read()
     tree = ast.parse(src, filename=host_path)
-    fns = {n.name: (ast.get_source_segment(src, n) or "") for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+    lines = src.splitlines(keepends=True)
+    target_names = {"_png_to_bmp", "_fav_cache_put", "_fetch_favicon_async", "_on_closing", "_on_closed"}
+    fns = {
+        n.name: "".join(lines[n.lineno - 1 : (n.end_lineno or n.lineno)])
+        for n in ast.walk(tree)
+        if isinstance(n, ast.FunctionDef) and n.name in target_names
+    }
 
     png_src = fns["_png_to_bmp"]
     assert "Bitmap(tmp)" in png_src
