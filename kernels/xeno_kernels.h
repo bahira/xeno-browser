@@ -65,9 +65,35 @@ XENO_KERNEL_API size_t xl_dom_dump(const uint8_t *html, size_t n, uint8_t *out, 
 XENO_KERNEL_API size_t xl_dom_node_count(const uint8_t *html, size_t n);
 
 /* kernels/xl_css.c */
+typedef struct xl_css_sheet xl_css_sheet;
+
 XENO_KERNEL_API size_t xl_css_rule_count(const uint8_t *css, size_t n);
 
 XENO_KERNEL_API size_t xl_css_parse_rules(const uint8_t *css, size_t n, uint8_t *out, size_t out_cap);
+
+XENO_KERNEL_API xl_css_sheet *xl_css_parse_sheet(const uint8_t *css, size_t n);
+
+XENO_KERNEL_API void xl_css_free_sheet(xl_css_sheet *sheet);
+
+XENO_KERNEL_API int xl_css_sheet_truncated(const xl_css_sheet *sheet);
+
+XENO_KERNEL_API size_t xl_css_sheet_extract_vars(
+    const xl_css_sheet *sheet,
+    uint8_t *out,
+    size_t out_cap
+);
+
+XENO_KERNEL_API size_t xl_css_match_sheet(
+    const xl_css_sheet *sheet,
+    const uint8_t *tag,
+    size_t tag_n,
+    const uint8_t *elem_id,
+    size_t id_n,
+    const uint8_t *classes,
+    size_t cls_n,
+    uint8_t *out,
+    size_t out_cap
+);
 
 XENO_KERNEL_API size_t xl_css_match_style(
     const uint8_t *css,
@@ -101,7 +127,7 @@ XENO_KERNEL_API size_t xl_css_merge_inline(
 XENO_KERNEL_API int xl_css_parse_color(
     const uint8_t *s,
     size_t n,
-    uint32_t *out
+    uint32_t *out /* 0xAARRGGBB */
 );
 
 XENO_KERNEL_API float xl_css_eval_calc(
@@ -109,6 +135,22 @@ XENO_KERNEL_API float xl_css_eval_calc(
     size_t n,
     float parent_px,
     float rem_px
+);
+
+XENO_KERNEL_API size_t xl_css_match_sheet_ex(
+    const xl_css_sheet *sheet,
+    const uint8_t *tag,
+    size_t tag_n,
+    const uint8_t *elem_id,
+    size_t id_n,
+    const uint8_t *classes,
+    size_t cls_n,
+    const uint8_t *ancestor_path,
+    size_t anc_n,
+    const uint8_t *attrs,
+    size_t attrs_n,
+    uint8_t *out,
+    size_t out_cap
 );
 
 XENO_KERNEL_API size_t xl_css_match_style_ex(
@@ -128,7 +170,7 @@ XENO_KERNEL_API size_t xl_css_match_style_ex(
     size_t out_cap
 );
 
-/* kernels/xl_paint.c */
+/* kernels/xl_paint.c — colors are packed 0xAARRGGBB, framebuffer is premultiplied RGBA8 bytes */
 XENO_KERNEL_API int xl_paint_boxes(
     uint8_t *fb,
     uint32_t fb_w,
@@ -137,7 +179,7 @@ XENO_KERNEL_API int xl_paint_boxes(
     const float *y,
     const float *w,
     const float *h,
-    const uint32_t *rgba,
+    const uint32_t *argb, /* 0xAARRGGBB per box */
     size_t n_boxes
 );
 
@@ -149,7 +191,7 @@ XENO_KERNEL_API size_t xl_paint_text(
     float y,
     const uint8_t *text,
     size_t len,
-    uint32_t rgba,
+    uint32_t argb, /* 0xAARRGGBB */
     uint32_t scale
 );
 
@@ -162,7 +204,7 @@ XENO_KERNEL_API int xl_paint_border(
     float w,
     float h,
     float border_w,
-    uint32_t rgba
+    uint32_t argb /* 0xAARRGGBB */
 );
 
 XENO_KERNEL_API int xl_paint_rounded_rect(
@@ -174,7 +216,7 @@ XENO_KERNEL_API int xl_paint_rounded_rect(
     float w,
     float h,
     float radius,
-    uint32_t rgba
+    uint32_t argb /* 0xAARRGGBB */
 );
 
 XENO_KERNEL_API int xl_paint_boxes_clipped(
@@ -250,7 +292,7 @@ XENO_KERNEL_API size_t xl_layout_doc_boxes(
     float *y_out,
     float *w_out,
     float *h_out,
-    uint32_t *rgba_out,
+    uint32_t *argb_out, /* 0xAARRGGBB per box */
     uint8_t *visible_out,
     size_t cap
 );

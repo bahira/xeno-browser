@@ -18,6 +18,7 @@ import hashlib
 import io
 import math
 import re
+import time
 from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Tuple
 
@@ -42,6 +43,8 @@ FORBIDDEN_PDF_NAMES = (
     "/ObjStm",
 )
 
+FORBIDDEN_URI_SCHEMES = ("javascript:", "data:", "vbscript:", "file:")
+
 ALLOWED_TYPE4_OPS = frozenset({
     "add", "sub", "mul", "neg", "exch", "dup", "index", "pop", "min", "max", "roll",
     "abs", "cvi",
@@ -49,16 +52,174 @@ ALLOWED_TYPE4_OPS = frozenset({
 
 MAX_PDF_SCAN_OBJECTS = 2048
 MAX_PDF_OBJ_BYTES = 512 * 1024
+MAX_PDF_DICT_DEPTH = 64
 MAX_RENDER_DIM = 1024
+MAX_TYPE4_TOTAL_OPS = 2_000_000
+DEFAULT_TYPE4_TIMEOUT_S = 0.5
 
 _NAME_TOKEN_RE = re.compile(rb"/[A-Za-z0-9#_.+\-]+")
 _HEX_ESC_RE = re.compile(rb"#([0-9A-Fa-f]{2})")
 _OBJ_START_RE = re.compile(rb"\b\d+\s+\d+\s+obj\b")
+_WS_BYTES = b" \t\r\n\x0c\x00"
 
 
 def _decode_pdf_name(raw_name: bytes) -> str:
     decoded = _HEX_ESC_RE.sub(lambda m: bytes([int(m.group(1), 16)]), raw_name)
     return decoded.decode("latin-1")
+
+
+def _skip_ws_and_comments(data: bytes, pos: int, end: int | None = None) -> int:
+    limit = len(data) if end is None else end
+    while pos < limit:
+        b = data[pos]
+        if b in _WS_BYTES:
+            pos += 1
+        elif b == 0x25:  # '%' comment to EOL
+            nl = data.find(b"\n", pos + 1, limit)
+            cr = data.find(b"\r", pos + 1, limit)
+            if nl == -1 and cr == -1:
+                return limit
+            if nl == -1:
+                pos = cr + 1
+            elif cr == -1:
+                pos = nl + 1
+            else:
+                pos = min(nl, cr) + 1
+        else:
+            break
+    return pos
+
+
+def _parse_pdf_literal_string(data: bytes, pos: int, end: int | None = None) -> Tuple[bytes, int] | None:
+    limit = len(data) if end is None else end
+    if pos >= limit or data[pos] != 0x28:  # '('
+        return None
+    pos += 1
+    out = bytearray()
+    depth = 1
+    while pos < limit and depth > 0:
+        b = data[pos]
+        pos += 1
+        if b == 0x5C:  # '\\'
+            if pos >= limit:
+                return None
+            esc = data[pos]
+            pos += 1
+            if esc == ord("n"):
+                out.append(0x0A)
+            elif esc == ord("r"):
+                out.append(0x0D)
+            elif esc == ord("t"):
+                out.append(0x09)
+            elif esc == ord("b"):
+                out.append(0x08)
+            elif esc == ord("f"):
+                out.append(0x0C)
+            elif esc in (0x28, 0x29, 0x5C):
+                out.append(esc)
+            elif esc == 0x0D:
+                if pos < limit and data[pos] == 0x0A:
+                    pos += 1
+            elif esc == 0x0A:
+                pass
+            elif 0x30 <= esc <= 0x37:
+                oct_digits = bytes([esc])
+                for _ in range(2):
+                    if pos < limit and 0x30 <= data[pos] <= 0x37:
+                        oct_digits += bytes([data[pos]])
+                        pos += 1
+                    else:
+                        break
+                out.append(int(oct_digits, 8) & 0xFF)
+            else:
+                out.append(esc)
+        elif b == 0x28:
+            depth += 1
+            out.append(b)
+        elif b == 0x29:
+            depth -= 1
+            if depth > 0:
+                out.append(b)
+        else:
+            out.append(b)
+    if depth != 0:
+        return None
+    return bytes(out), pos
+
+
+def _parse_pdf_hex_string(data: bytes, pos: int, end: int | None = None) -> Tuple[bytes, int] | None:
+    limit = len(data) if end is None else end
+    if pos >= limit or data[pos] != 0x3C:  # '<'
+        return None
+    if pos + 1 < limit and data[pos + 1] == 0x3C:
+        return None
+    gt = data.find(b">", pos + 1, limit)
+    if gt == -1:
+        return None
+    raw_hex = re.sub(rb"\s+", b"", data[pos + 1 : gt])
+    if len(raw_hex) % 2 == 1:
+        raw_hex += b"0"
+    try:
+        return bytes.fromhex(raw_hex.decode("ascii")), gt + 1
+    except ValueError:
+        return None
+
+
+def _has_forbidden_uri(pdf_bytes: bytes) -> bool:
+    total = len(pdf_bytes)
+    for m in _NAME_TOKEN_RE.finditer(pdf_bytes):
+        if _decode_pdf_name(m.group(0)) != "/URI":
+            continue
+        p = _skip_ws_and_comments(pdf_bytes, m.end(), total)
+        if p >= total:
+            continue
+        parsed: Tuple[bytes, int] | None = None
+        if pdf_bytes[p] == 0x28:
+            parsed = _parse_pdf_literal_string(pdf_bytes, p, total)
+        elif pdf_bytes[p] == 0x3C and not (p + 1 < total and pdf_bytes[p + 1] == 0x3C):
+            parsed = _parse_pdf_hex_string(pdf_bytes, p, total)
+        if parsed is None:
+            continue
+        uri_bytes = parsed[0]
+        cleaned = re.sub(r"[\x00-\x20\x7f]+", "", uri_bytes.decode("latin-1")).lower()
+        if cleaned.startswith(FORBIDDEN_URI_SCHEMES):
+            return True
+    return False
+
+
+def _find_matching_dict_end(body: bytes, dict_start: int, max_depth: int = MAX_PDF_DICT_DEPTH) -> int:
+    """Find matching '>>' for '<<' at dict_start, skipping strings, hex strings, and comments."""
+    total = len(body)
+    pos = dict_start + 2
+    depth = 1
+    while pos < total and depth > 0:
+        b = body[pos]
+        if b == 0x25:  # '%' comment
+            pos = _skip_ws_and_comments(body, pos, total)
+        elif b == 0x28:  # '(' literal string
+            res = _parse_pdf_literal_string(body, pos, total)
+            if res is None:
+                return -1
+            pos = res[1]
+        elif b == 0x3C:
+            if pos + 1 < total and body[pos + 1] == 0x3C:
+                depth += 1
+                if depth > max_depth:
+                    return -1
+                pos += 2
+            else:
+                res = _parse_pdf_hex_string(body, pos, total)
+                if res is None:
+                    return -1
+                pos = res[1]
+        elif b == 0x3E and pos + 1 < total and body[pos + 1] == 0x3E:
+            depth -= 1
+            if depth == 0:
+                return pos
+            pos += 2
+        else:
+            pos += 1
+    return -1
 
 
 def _iter_pdf_objects(pdf_bytes: bytes, max_objects: int = MAX_PDF_SCAN_OBJECTS) -> Iterator[bytes]:
@@ -83,13 +244,13 @@ def _extract_stream_from_obj(body: bytes) -> Tuple[bytes, bytes] | None:
     dict_start = body.find(b"<<")
     if dict_start == -1:
         return None
-    dict_end = body.find(b">>", dict_start + 2)
+    dict_end = _find_matching_dict_end(body, dict_start)
     if dict_end == -1:
         return None
-    stream_kw = body.find(b"stream", dict_end + 2)
-    if stream_kw == -1:
+    after_dict = _skip_ws_and_comments(body, dict_end + 2, len(body))
+    if body[after_dict : after_dict + 6] != b"stream":
         return None
-    p = stream_kw + 6
+    p = after_dict + 6
     if p < len(body) and body[p : p + 2] == b"\r\n":
         p += 2
     elif p < len(body) and body[p : p + 1] in (b"\n", b"\r"):
@@ -118,7 +279,7 @@ class PDFAuditResult:
 
 
 def audit_pdf_bytes(pdf_bytes: bytes) -> PDFAuditResult:
-    """Audit raw PDF bytes for forbidden active content and extract Type 4 streams."""
+    """Audit raw PDF bytes for forbidden active content/URIs and extract Type 4 streams."""
     if not pdf_bytes.startswith(b"%PDF-"):
         raise ValueError("Invalid PDF header (missing %PDF-)")
 
@@ -128,6 +289,8 @@ def audit_pdf_bytes(pdf_bytes: bytes) -> PDFAuditResult:
     for nm in names:
         if nm in forbidden_set and nm not in blocked:
             blocked.append(nm)
+    if _has_forbidden_uri(pdf_bytes) and "/URI" not in blocked:
+        blocked.append("/URI")
 
     # Count /Subtype /Image pairs (normalized for hex escaping)
     image_count = 0
@@ -149,10 +312,13 @@ def audit_pdf_bytes(pdf_bytes: bytes) -> PDFAuditResult:
         if dom_m:
             try:
                 vals = [float(x) for x in dom_m.group(1).split()]
-                if len(vals) == 4 and all(math.isfinite(v) for v in vals):
-                    dom = (vals[0], vals[1], vals[2], vals[3])
             except ValueError as exc:
                 raise ValueError(f"Invalid /Domain numeric array: {exc}") from exc
+            if len(vals) != 4 or not all(math.isfinite(v) for v in vals):
+                raise ValueError("Invalid /Domain numeric array (expected 4 finite numbers)")
+            if not (vals[0] < vals[1] and vals[2] < vals[3]):
+                raise ValueError("Invalid /Domain bounds (require x0 < x1 and y0 < y1)")
+            dom = (vals[0], vals[1], vals[2], vals[3])
         try:
             ps_txt = payload.decode("ascii", errors="strict").strip()
         except UnicodeDecodeError as exc:
@@ -186,12 +352,17 @@ def _eval_type4_tokens(
     y: float,
     *,
     max_stack: int = 100,
+    op_budget: List[int] | None = None,
 ) -> Tuple[float, float, float]:
     fx, fy = float(x), float(y)
     if not (math.isfinite(fx) and math.isfinite(fy)):
         raise ValueError("Non-finite input coordinate")
     stack: List[float] = [fx, fy]
     for tok in tokens:
+        if op_budget is not None:
+            op_budget[0] -= 1
+            if op_budget[0] < 0:
+                raise ValueError("Type 4 total CPU op budget exceeded")
         if tok in ("add", "sub", "mul", "min", "max"):
             if len(stack) < 2:
                 raise ValueError(f"Stack underflow on {tok}")
@@ -263,6 +434,10 @@ def _eval_type4_tokens(
             n = int(tn)
             if n < 0 or n > len(stack):
                 raise ValueError(f"roll n={n} out of range")
+            if op_budget is not None:
+                op_budget[0] -= n
+                if op_budget[0] < 0:
+                    raise ValueError("Type 4 total CPU op budget exceeded")
             if n > 0:
                 j %= n
                 if j:
@@ -312,10 +487,14 @@ def render_type4_ppm_and_cache(
     width: int = 32,
     height: int = 32,
     max_ops: int = 4096,
+    max_total_ops: int = MAX_TYPE4_TOTAL_OPS,
+    timeout_s: float = DEFAULT_TYPE4_TIMEOUT_S,
 ) -> Dict[str, object]:
     """Audit PDF, render its first /FunctionType 4 shader to P6 PPM, and cache in XVMPageArena."""
     if not (1 <= width <= MAX_RENDER_DIM and 1 <= height <= MAX_RENDER_DIM):
         raise ValueError(f"Render dimensions must be between 1 and {MAX_RENDER_DIM}")
+    if max_total_ops <= 0 or timeout_s <= 0.0:
+        raise ValueError("CPU budget and timeout must be positive")
     audit = audit_pdf_bytes(pdf_bytes)
     if not audit.safe:
         raise PermissionError(f"XENO-PDF-SHIELD blocked active PDF content: {audit.blocked_names}")
@@ -323,14 +502,22 @@ def render_type4_ppm_and_cache(
         raise ValueError("PDF contains no /FunctionType 4 shading stream")
 
     tokens = _tokenize_type4(audit.type4_streams[0], max_ops=max_ops)
+    estimated_ops = width * height * max(1, len(tokens))
+    if estimated_ops > max_total_ops:
+        raise ValueError(f"Type 4 total CPU op budget exceeded: {estimated_ops} > {max_total_ops}")
+
     x0, x1, y0, y1 = audit.domains[0]
     rgb = bytearray(width * height * 3)
     idx = 0
+    budget = [max_total_ops]
+    deadline = time.monotonic() + float(timeout_s)
     for iy in range(height):
+        if time.monotonic() > deadline:
+            raise TimeoutError("Type 4 shader render exceeded time budget")
         yv = y0 + (y1 - y0) * (iy / max(1, height - 1))
         for ix in range(width):
             xv = x0 + (x1 - x0) * (ix / max(1, width - 1))
-            r, g, b = _eval_type4_tokens(tokens, xv, yv, max_stack=100)
+            r, g, b = _eval_type4_tokens(tokens, xv, yv, max_stack=100, op_budget=budget)
             rgb[idx] = int(round(r * 255.0))
             rgb[idx + 1] = int(round(g * 255.0))
             rgb[idx + 2] = int(round(b * 255.0))

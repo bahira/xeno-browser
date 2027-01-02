@@ -61,8 +61,10 @@ def test_xvm_mmap_vault_handles_corrupt_zlib_and_size_cap():
         arena.put("https://x.local/1", {"text": "B" * 5000})
         arena.close()
 
+        from xvm_mmap_vault import HEADER_STRUCT
+
         raw = bytearray(open(vp, "rb").read())
-        raw[48 + len(b"https://x.local/0") + 5] ^= 0xFF
+        raw[HEADER_STRUCT.size + len(b"https://x.local/0") + 5] ^= 0xFF
         with open(vp, "wb") as fh:
             fh.write(raw)
 

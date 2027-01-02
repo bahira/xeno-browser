@@ -85,7 +85,7 @@ static inline uint32_t xm_get_u32(const uint8_t *p) {
 }
 
 /* Standard IEEE 802.3 CRC32 with compile-time constant LUT (zero data race). */
-static uint32_t xm_crc32(const uint8_t *data, size_t n) {
+static uint32_t xm_crc32_update(uint32_t crc, const uint8_t *data, size_t n) {
     static const uint32_t lut[256] = {
         0x00000000u, 0x77073096u, 0xEE0E612Cu, 0x990951BAu, 0x076DC419u, 0x706AF48Fu, 0xE963A535u, 0x9E6495A3u,
         0x0EDB8832u, 0x79DCB8A4u, 0xE0D5E91Eu, 0x97D2D988u, 0x09B64C2Bu, 0x7EB17CBDu, 0xE7B82D07u, 0x90BF1D91u,
@@ -120,11 +120,15 @@ static uint32_t xm_crc32(const uint8_t *data, size_t n) {
         0xBDBDF21Cu, 0xCABAC28Au, 0x53B39330u, 0x24B4A3A6u, 0xBAD03605u, 0xCDD70693u, 0x54DE5729u, 0x23D967BFu,
         0xB3667A2Eu, 0xC4614AB8u, 0x5D681B02u, 0x2A6F2B94u, 0xB40BBE37u, 0xC30C8EA1u, 0x5A05DF1Bu, 0x2D02EF8Du
     };
-    uint32_t c = 0xFFFFFFFFu;
+    uint32_t c = crc ^ 0xFFFFFFFFu;
     for (size_t i = 0u; i < n; i++) {
         c = lut[(c ^ data[i]) & 0xFFu] ^ (c >> 8);
     }
     return c ^ 0xFFFFFFFFu;
+}
+
+static uint32_t xm_crc32(const uint8_t *data, size_t n) {
+    return xm_crc32_update(0u, data, n);
 }
 
 static int xm_image_bytes(uint32_t w, uint32_t h, uint32_t bpp, size_t *stride_out, size_t *total_out) {
@@ -208,8 +212,7 @@ static size_t xm_tans11_pack_plane(const uint8_t *in, size_t n, uint8_t *dst, si
         dst[0] = 0x00u;
         return 1u;
     }
-    if (dst_cap < 1u || n > dst_cap - 1u) return 0u;
-    if (n > (SIZE_MAX - 72u) / 2u) return 0u;
+    if (dst_cap < 2u) return 0u;
 
     uint64_t counts[256];
     memset(counts, 0, sizeof(counts));
@@ -224,11 +227,21 @@ static size_t xm_tans11_pack_plane(const uint8_t *in, size_t n, uint8_t *dst, si
         }
     }
     if (n_syms == 1) {
-        if (dst_cap < 2u) return 0u;
         dst[0] = 0xFFu;
         dst[1] = sole;
         return 2u;
     }
+
+    size_t total_raw = (n <= SIZE_MAX - 1u) ? (1u + n) : SIZE_MAX;
+    size_t hdr = 2u + (size_t)n_syms * 3u + 10u + 1u + 4u;
+    size_t max_out = (total_raw < dst_cap) ? total_raw : dst_cap;
+    if (hdr + 8u >= max_out) {
+        if (n > dst_cap - 1u) return 0u;
+        dst[0] = 0x00u;
+        memcpy(dst + 1u, in, n);
+        return 1u + n;
+    }
+    size_t rev_limit = max_out - hdr - 8u;
 
     uint16_t norm[256];
     xm_norm_freqs(counts, norm);
@@ -267,17 +280,24 @@ static size_t xm_tans11_pack_plane(const uint8_t *in, size_t n, uint8_t *dst, si
         dFS[s] = (int32_t)ss[s] - (int32_t)f;
     }
 
+    if (n > SIZE_MAX - 4u) return 0u;
     size_t n_pad = ((n + 4u) / 5u) * 5u;
     size_t steps = n_pad / 5u;
-    uint8_t *rev = (uint8_t *)malloc(n_pad * 2u + 64u);
-    if (!rev) return 0u;
+    uint8_t *rev = (uint8_t *)malloc(rev_limit + 16u);
+    if (!rev) {
+        if (n > dst_cap - 1u) return 0u;
+        dst[0] = 0x00u;
+        memcpy(dst + 1u, in, n);
+        return 1u + n;
+    }
 
     uint32_t st[5] = { XM_L, XM_L, XM_L, XM_L, XM_L };
     uint64_t bb = 0u;
     int bc = 0;
     size_t rp = 0u;
+    int overflowed = 0;
 
-    for (size_t s_rev = steps; s_rev > 0u; s_rev--) {
+    for (size_t s_rev = steps; s_rev > 0u && !overflowed; s_rev--) {
         size_t base = (s_rev - 1u) * 5u;
         for (int l = 4; l >= 0; l--) {
             size_t idx = base + (size_t)l;
@@ -288,30 +308,23 @@ static size_t xm_tans11_pack_plane(const uint8_t *in, size_t n, uint8_t *dst, si
             bb |= ((uint64_t)low << (unsigned)bc);
             bc += (int)nb;
             while (bc >= 8) {
+                if (rp >= rev_limit) { overflowed = 1; break; }
                 rev[rp++] = (uint8_t)(bb & 0xFFu);
                 bb >>= 8;
                 bc -= 8;
             }
+            if (overflowed) break;
             st[l] = et[(size_t)(dFS[sym] + (int32_t)(cur >> nb))];
         }
     }
 
     size_t slen = rp + (bc > 0 ? 1u : 0u);
-    size_t hdr = 2u + (size_t)n_syms * 3u + 10u + 1u + 4u;
-    size_t total_raw  = 1u + n;
-
-    if (slen > (size_t)UINT32_MAX || hdr > SIZE_MAX - 8u || slen > SIZE_MAX - hdr - 8u) {
+    if (overflowed || slen > (size_t)UINT32_MAX || slen >= rev_limit || hdr + slen + 8u >= total_raw || hdr + slen + 8u > dst_cap) {
+        free(rev);
+        if (n > dst_cap - 1u) return 0u;
         dst[0] = 0x00u;
         memcpy(dst + 1u, in, n);
-        free(rev);
-        return total_raw;
-    }
-    size_t total_tans = hdr + slen + 8u;
-    if (total_tans >= total_raw || total_tans > dst_cap) {
-        dst[0] = 0x00u;
-        memcpy(dst + 1u, in, n);
-        free(rev);
-        return total_raw;
+        return 1u + n;
     }
 
     size_t p = 0u;
@@ -340,6 +353,61 @@ static size_t xm_tans11_pack_plane(const uint8_t *in, size_t n, uint8_t *dst, si
 
     free(rev);
     return p;
+}
+
+static int xm_tans11_validate_plane(const uint8_t *src, size_t src_len, size_t n, size_t *consumed, uint8_t *sole_out) {
+    if (src_len < 1u) return -1;
+    uint8_t mode = src[0];
+    if (sole_out) *sole_out = 0u;
+    if (n == 0u) {
+        if (mode != 0x00u) return -3;
+        if (consumed) *consumed = 1u;
+        return 0;
+    }
+    if (mode == 0x00u) {
+        if (n > src_len - 1u) return -2;
+        if (consumed) *consumed = 1u + n;
+        return 0;
+    }
+    if (mode == 0xFFu) {
+        if (src_len < 2u) return -2;
+        if (sole_out) *sole_out = src[1];
+        if (consumed) *consumed = 2u;
+        return 0;
+    }
+    if (mode != 0x01u) return -3;
+
+    size_t p = 1u;
+    if (p >= src_len) return -2;
+    int n_syms = (int)src[p++] + 1;
+    if (n_syms < 2) return -4;
+    if (src_len - p < 15u || (size_t)n_syms * 3u > src_len - p - 15u) return -2;
+
+    uint16_t norm[256];
+    memset(norm, 0, sizeof(norm));
+    uint32_t sum_f = 0u;
+    for (int k = 0; k < n_syms; k++) {
+        uint8_t s = src[p++];
+        uint16_t f = xm_get_u16_le(src + p);
+        p += 2u;
+        if (f == 0u || norm[s] != 0u) return -4;
+        norm[s] = f;
+        sum_f += f;
+    }
+    if (sum_f != XM_L) return -4;
+
+    for (int l = 0; l < 5; l++) {
+        uint32_t st_l = (uint32_t)xm_get_u16_le(src + p);
+        p += 2u;
+        if (st_l >= XM_L) return -4;
+    }
+    uint32_t bit_off = src[p++];
+    if (bit_off > 7u) return -4;
+    uint32_t slen = xm_get_u32(src + p);
+    p += 4u;
+    if (src_len - p < 8u || (size_t)slen > src_len - p - 8u) return -2;
+    if (consumed) *consumed = p + (size_t)slen + 8u;
+    return 0;
 }
 
 static int xm_tans11_unpack_plane(const uint8_t *src, size_t src_len, uint8_t *out, size_t n, size_t *consumed) {
@@ -541,13 +609,15 @@ XENO_KERNEL_API size_t xeno_media_pack_image(
                 }
             }
             /* Header for XMG2 (28 bytes): [0..19 base][20..23 n_sym][24..27 n_run][tans(syms)][tans(runs)] */
-            if (dst_cap > 28u) {
+            size_t raw_ximg_len = 20u + 1u + n;
+            size_t max_xmg2_cap = (dst_cap < raw_ximg_len) ? dst_cap : raw_ximg_len;
+            if (max_xmg2_cap > 28u) {
                 size_t p = 28u;
-                size_t l_sym = xm_tans11_pack_plane(syms, n_sym, dst + p, dst_cap - p);
-                if (l_sym > 0u && l_sym < dst_cap - p) {
+                size_t l_sym = xm_tans11_pack_plane(syms, n_sym, dst + p, max_xmg2_cap - p);
+                if (l_sym > 0u && l_sym < max_xmg2_cap - p) {
                     p += l_sym;
-                    size_t l_run = xm_tans11_pack_plane(runs, n_run, dst + p, dst_cap - p);
-                    if (l_run > 0u) {
+                    size_t l_run = xm_tans11_pack_plane(runs, n_run, dst + p, max_xmg2_cap - p);
+                    if (l_run > 0u && l_run < max_xmg2_cap - p) {
                         p += l_run;
                         dst[0] = 'X'; dst[1] = 'M'; dst[2] = 'G'; dst[3] = '2';
                         xm_put_u32(dst + 4, w);
@@ -600,6 +670,21 @@ XENO_KERNEL_API int xeno_media_unpack_image(
         size_t n_sym = (size_t)xm_get_u32(src + 20);
         size_t n_run = (size_t)xm_get_u32(src + 24);
         if (n_sym > n || n_run > n_sym) return -4;
+
+        /* Zero-alloc pre-validation of both plane headers and exact container length */
+        size_t v_c1 = 0u, v_c2 = 0u;
+        uint8_t sym_sole = 0u;
+        int vr1 = xm_tans11_validate_plane(src + 28u, src_len - 28u, n_sym, &v_c1, &sym_sole);
+        if (vr1 != 0) return -10 + vr1;
+        if (v_c1 > src_len - 28u) return -19;
+        if (src[28u] == 0xFFu) {
+            if (sym_sole == 0u && n_run != n_sym) return -6;
+            if (sym_sole != 0u && (n_sym != n || n_run != 0u)) return -6;
+        }
+        int vr2 = xm_tans11_validate_plane(src + 28u + v_c1, src_len - 28u - v_c1, n_run, &v_c2, NULL);
+        if (vr2 != 0) return -20 + vr2;
+        if (v_c2 != src_len - 28u - v_c1) return -6; /* reject trailing bytes */
+
         uint8_t *syms = (uint8_t *)malloc(n_sym ? n_sym : 1u);
         uint8_t *runs = (uint8_t *)malloc(n_run ? n_run : 1u);
         if (!syms || !runs) { free(syms); free(runs); return -5; }
@@ -610,6 +695,7 @@ XENO_KERNEL_API int xeno_media_unpack_image(
         if (c1 > src_len - 28u) { free(syms); free(runs); return -19; }
         int rc2 = xm_tans11_unpack_plane(src + 28u + c1, src_len - 28u - c1, runs, n_run, &c2);
         if (rc2 != 0) { free(syms); free(runs); return -20 + rc2; }
+        if (c2 != src_len - 28u - c1) { free(syms); free(runs); return -6; }
 
         /* Expand 2-stream Zero-Run RLE directly into out[] using fast memset */
         size_t pos = 0u, r_idx = 0u;
@@ -627,10 +713,12 @@ XENO_KERNEL_API int xeno_media_unpack_image(
             }
         }
         free(syms); free(runs);
-        if (pos != n) return -6;
+        if (pos != n || r_idx != n_run) return -6;
     } else {
-        int rc = xm_tans11_unpack_plane(src + 20u, src_len - 20u, out, n, NULL);
+        size_t consumed = 0u;
+        int rc = xm_tans11_unpack_plane(src + 20u, src_len - 20u, out, n, &consumed);
         if (rc != 0) return -10 + rc;
+        if (consumed != src_len - 20u) return -6; /* reject trailing bytes */
     }
 
     /* In-place inverse Sub-Left prefix sum */
@@ -670,10 +758,11 @@ XENO_KERNEL_API size_t xeno_media_pack_audio_pcm16(
     const void *pcm, size_t n_samples, uint32_t sample_rate, uint32_t channels,
     uint8_t *dst, size_t dst_cap
 ) {
-    if (!pcm || !dst || channels == 0u || channels > 8u || dst_cap < 24u) return 0u;
+    if (!pcm || !dst || sample_rate == 0u || channels == 0u || channels > 8u || dst_cap < 24u) return 0u;
     if (n_samples > XM_MAX_AUDIO_SAMPLES || n_samples > SIZE_MAX / 2u || n_samples > (size_t)UINT32_MAX) {
         return 0u;
     }
+    if ((n_samples % (size_t)channels) != 0u) return 0u;
 
     const uint8_t *pcm_bytes = (const uint8_t *)pcm;
     uint32_t crc = xm_crc32(pcm_bytes, n_samples * 2u);
@@ -720,10 +809,20 @@ XENO_KERNEL_API int xeno_media_unpack_audio_pcm16(
     uint32_t sr = xm_get_u32(src + 8);
     uint32_t ch = xm_get_u32(src + 12);
     uint32_t stored_crc = xm_get_u32(src + 16);
-    if (ch == 0u || ch > 8u) return -3;
+    if (sr == 0u || ch == 0u || ch > 8u) return -3;
+    if ((n_samples % (size_t)ch) != 0u) return -3;
     if (n_samples > XM_MAX_AUDIO_SAMPLES || n_samples > SIZE_MAX / 2u || n_samples > out_samples_cap) {
         return -4;
     }
+
+    /* Zero-alloc pre-validation of both plane headers and exact container length */
+    size_t v_c1 = 0u, v_c2 = 0u;
+    int vr1 = xm_tans11_validate_plane(src + 20u, src_len - 20u, n_samples, &v_c1, NULL);
+    if (vr1 != 0) return -10 + vr1;
+    if (v_c1 > src_len - 20u) return -19;
+    int vr2 = xm_tans11_validate_plane(src + 20u + v_c1, src_len - 20u - v_c1, n_samples, &v_c2, NULL);
+    if (vr2 != 0) return -20 + vr2;
+    if (v_c2 != src_len - 20u - v_c1) return -6; /* reject trailing bytes */
 
     uint8_t *hi = (uint8_t *)malloc(n_samples ? n_samples : 1u);
     uint8_t *lo = (uint8_t *)malloc(n_samples ? n_samples : 1u);
@@ -735,6 +834,7 @@ XENO_KERNEL_API int xeno_media_unpack_audio_pcm16(
     if (c1 > src_len - 20u) { free(hi); free(lo); return -19; }
     int rc2 = xm_tans11_unpack_plane(src + 20u + c1, src_len - 20u - c1, lo, n_samples, &c2);
     if (rc2 != 0) { free(hi); free(lo); return -20 + rc2; }
+    if (c2 != src_len - 20u - c1) { free(hi); free(lo); return -6; }
 
     uint8_t *out_bytes = (uint8_t *)out;
     for (size_t i = 0u; i < n_samples; i++) {
@@ -787,8 +887,10 @@ XENO_KERNEL_API int xeno_media_unpack_bytes(const uint8_t *src, size_t src_len, 
     uint32_t stored_crc = xm_get_u32(src + 8);
     if (n > XM_MAX_BIN_BYTES) return -3;
     if (n > out_cap || (!out && n != 0u)) return -4;
-    int rc = xm_tans11_unpack_plane(src + XM_BIN_HDR, src_len - XM_BIN_HDR, out, n, NULL);
+    size_t consumed = 0u;
+    int rc = xm_tans11_unpack_plane(src + XM_BIN_HDR, src_len - XM_BIN_HDR, out, n, &consumed);
     if (rc != 0) return -10 + rc;
+    if (consumed != src_len - XM_BIN_HDR) return -6; /* reject trailing bytes */
     if (n != 0u && xm_crc32(out, n) != stored_crc) return -7;
     return 0;
 }
@@ -821,14 +923,29 @@ XENO_KERNEL_API size_t xeno_media_pack_mv_frame(
     }
 
     size_t raw_bytes = n * 3u;
-    uint8_t *raw = (uint8_t *)malloc(raw_bytes);
-    if (!raw) return 0u;
+    uint32_t crc = 0u;
+    int uniform = 1;
+    uint8_t u0 = (uint8_t)mv_dx[0];
+    uint8_t u1 = (uint8_t)mv_dy[0];
+    uint8_t u2 = ref_idx[0];
+    uint8_t chunk[384]; /* 128 triples on stack — zero heap alloc */
+    size_t ci = 0u;
     for (size_t i = 0u; i < n; i++) {
-        raw[i * 3u]      = (uint8_t)mv_dx[i];
-        raw[i * 3u + 1u] = (uint8_t)mv_dy[i];
-        raw[i * 3u + 2u] = ref_idx[i];
+        uint8_t d0 = (uint8_t)mv_dx[i];
+        uint8_t d1 = (uint8_t)mv_dy[i];
+        uint8_t d2 = ref_idx[i];
+        if (d0 != u0 || d1 != u1 || d2 != u2) uniform = 0;
+        chunk[ci++] = d0;
+        chunk[ci++] = d1;
+        chunk[ci++] = d2;
+        if (ci == sizeof(chunk)) {
+            crc = xm_crc32_update(crc, chunk, ci);
+            ci = 0u;
+        }
     }
-    uint32_t crc = xm_crc32(raw, raw_bytes);
+    if (ci > 0u) {
+        crc = xm_crc32_update(crc, chunk, ci);
+    }
 
     dst[0] = 'X'; dst[1] = 'M'; dst[2] = 'V'; dst[3] = 'P';
     xm_put_u32(dst + 4, w_blk);
@@ -836,19 +953,11 @@ XENO_KERNEL_API size_t xeno_media_pack_mv_frame(
     xm_put_u32(dst + 12, crc);
 
     /* Mode 0: all blocks share identical (dx, dy, ref) -> 20 bytes total */
-    int uniform = 1;
-    for (size_t i = 1u; i < n; i++) {
-        if (raw[i * 3u] != raw[0] || raw[i * 3u + 1u] != raw[1] || raw[i * 3u + 2u] != raw[2]) {
-            uniform = 0;
-            break;
-        }
-    }
     if (uniform) {
         dst[16] = 0u;
-        dst[17] = raw[0];
-        dst[18] = raw[1];
-        dst[19] = raw[2];
-        free(raw);
+        dst[17] = u0;
+        dst[18] = u1;
+        dst[19] = u2;
         return 20u;
     }
 
@@ -857,12 +966,12 @@ XENO_KERNEL_API size_t xeno_media_pack_mv_frame(
     int rle_ok = 1;
     size_t i = 0u;
     while (i < n) {
-        uint8_t d0 = raw[i * 3u], d1 = raw[i * 3u + 1u], d2 = raw[i * 3u + 2u];
+        uint8_t d0 = (uint8_t)mv_dx[i], d1 = (uint8_t)mv_dy[i], d2 = ref_idx[i];
         size_t run = 1u;
         while (run < n - i && run < 256u &&
-               raw[(i + run) * 3u] == d0 &&
-               raw[(i + run) * 3u + 1u] == d1 &&
-               raw[(i + run) * 3u + 2u] == d2) {
+               (uint8_t)mv_dx[i + run] == d0 &&
+               (uint8_t)mv_dy[i + run] == d1 &&
+               ref_idx[i + run] == d2) {
             run++;
         }
         if (dst_cap - p < 4u || raw_bytes - (p - 17u) <= 4u) {
@@ -877,18 +986,20 @@ XENO_KERNEL_API size_t xeno_media_pack_mv_frame(
     }
     if (rle_ok) {
         dst[16] = 1u;
-        free(raw);
         return p;
     }
 
     /* Mode 2: raw fallback */
     if (dst_cap - 17u < raw_bytes) {
-        free(raw);
         return 0u;
     }
     dst[16] = 2u;
-    memcpy(dst + 17u, raw, raw_bytes);
-    free(raw);
+    uint8_t *raw_dst = dst + 17u;
+    for (size_t k = 0u; k < n; k++) {
+        raw_dst[k * 3u]      = (uint8_t)mv_dx[k];
+        raw_dst[k * 3u + 1u] = (uint8_t)mv_dy[k];
+        raw_dst[k * 3u + 2u] = ref_idx[k];
+    }
     return 17u + raw_bytes;
 }
 
@@ -914,7 +1025,7 @@ XENO_KERNEL_API int xeno_media_unpack_mv_frame(
     if (n > blk_cap) return -4;
 
     if (mode == 0u) {
-        if (src_len < 20u) return -5;
+        if (src_len != 20u) return -5;
         int8_t dx = xm_u8_to_i8(src[17]);
         int8_t dy = xm_u8_to_i8(src[18]);
         uint8_t rf = src[19];
@@ -939,9 +1050,10 @@ XENO_KERNEL_API int xeno_media_unpack_mv_frame(
             }
             o += run;
         }
+        if (p != src_len) return -6; /* reject trailing bytes */
     } else if (mode == 2u) {
         size_t raw_bytes = n * 3u;
-        if (src_len - 17u < raw_bytes) return -8;
+        if (src_len - 17u != raw_bytes) return -8;
         const uint8_t *raw = src + 17u;
         for (size_t i = 0u; i < n; i++) {
             mv_dx_out[i] = xm_u8_to_i8(raw[i * 3u]);
@@ -952,16 +1064,22 @@ XENO_KERNEL_API int xeno_media_unpack_mv_frame(
         return -9;
     }
 
-    size_t raw_bytes = n * 3u;
-    uint8_t *chk = (uint8_t *)malloc(raw_bytes);
-    if (!chk) return -10;
+    /* Streaming CRC32 over decoded triples — zero heap alloc */
+    uint32_t actual_crc = 0u;
+    uint8_t chunk[384];
+    size_t ci = 0u;
     for (size_t i = 0u; i < n; i++) {
-        chk[i * 3u]      = (uint8_t)mv_dx_out[i];
-        chk[i * 3u + 1u] = (uint8_t)mv_dy_out[i];
-        chk[i * 3u + 2u] = ref_idx_out[i];
+        chunk[ci++] = (uint8_t)mv_dx_out[i];
+        chunk[ci++] = (uint8_t)mv_dy_out[i];
+        chunk[ci++] = ref_idx_out[i];
+        if (ci == sizeof(chunk)) {
+            actual_crc = xm_crc32_update(actual_crc, chunk, ci);
+            ci = 0u;
+        }
     }
-    uint32_t actual_crc = xm_crc32(chk, raw_bytes);
-    free(chk);
+    if (ci > 0u) {
+        actual_crc = xm_crc32_update(actual_crc, chunk, ci);
+    }
     if (actual_crc != stored_crc) return -11;
     if (w_blk_out) *w_blk_out = w_blk;
     if (h_blk_out) *h_blk_out = h_blk;

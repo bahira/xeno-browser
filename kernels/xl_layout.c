@@ -16,6 +16,7 @@
  * ========================================================================= */
 
 #include <limits.h>
+#include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -159,7 +160,7 @@ static uint8_t xll_lower(uint8_t c) {
 }
 
 static int xll_is_finite_f(float v) {
-    return (v == v) && (v <= 1e30f) && (v >= -1e30f);
+    return isfinite(v) ? 1 : 0;
 }
 
 static int xll_eq_ci_n(const char *a, size_t an, const char *b, size_t bn) {
@@ -196,6 +197,11 @@ static int xll_is_void_tag(const char *tag, size_t n) {
         if (xll_eq_ci(tag, n, k_void[i])) return 1;
     }
     return 0;
+}
+
+static int xll_is_raw_text_tag(const char *tag, size_t n) {
+    return xll_eq_ci(tag, n, "script") || xll_eq_ci(tag, n, "style") ||
+           xll_eq_ci(tag, n, "textarea") || xll_eq_ci(tag, n, "title");
 }
 
 static int xll_is_non_rendered_tag(const char *tag, size_t n) {
@@ -705,7 +711,7 @@ static size_t xll_extract_html_styles(const uint8_t *html, size_t html_n, uint8_
                 if (k + want_len <= html_n &&
                     xll_eq_ci_n((const char *)(html + k), want_len, want_close, want_len)) {
                     size_t after = k + want_len;
-                    if (after < html_n && (html[after] == '>' || xll_is_space(html[after]))) {
+                    if (after < html_n && (html[after] == '>' || html[after] == '/' || xll_is_space(html[after]))) {
                         body_e = i;
                         while (after < html_n && html[after] != '>') after++;
                         i = (after < html_n) ? (after + 1u) : html_n;
@@ -739,9 +745,12 @@ XENO_KERNEL_API size_t xl_layout_collapse_margins(
     if (!mt || !mb || !heights || !y_top || !y_bot || n == 0u) return 0u;
     float cur_y = 0.0f;
     for (size_t i = 0u; i < n; i++) {
-        float gap = (i == 0u) ? mt[i] : xll_collapse_pair(mb[i - 1u], mt[i]);
+        float mti = xll_is_finite_f(mt[i]) ? mt[i] : 0.0f;
+        float mbi_prev = (i == 0u) ? 0.0f : (xll_is_finite_f(mb[i - 1u]) ? mb[i - 1u] : 0.0f);
+        float gap = (i == 0u) ? mti : xll_collapse_pair(mbi_prev, mti);
         cur_y += gap;
-        float h = (heights[i] > 0.0f) ? heights[i] : 0.0f;
+        float hi = xll_is_finite_f(heights[i]) ? heights[i] : 0.0f;
+        float h = (hi > 0.0f) ? hi : 0.0f;
         y_top[i] = cur_y;
         y_bot[i] = cur_y + h;
         cur_y += h;
@@ -765,6 +774,8 @@ typedef struct {
 } xll_emit_ctx;
 
 static int xll_is_visible(float y, float w, float h, float scroll_y, float view_h) {
+    if (!xll_is_finite_f(y) || !xll_is_finite_f(w) || !xll_is_finite_f(h) ||
+        !xll_is_finite_f(scroll_y) || !xll_is_finite_f(view_h)) return 0;
     return (h > 0.0f && w > 0.0f && (y + h) >= scroll_y && y <= (scroll_y + view_h)) ? 1 : 0;
 }
 
@@ -1330,10 +1341,14 @@ static size_t xll_layout_internal(
         eff_css_n = ext_n;
     }
 
-    /* Extract :root custom properties once for inline var(...) resolution */
+    /* Parse stylesheet once for O(N_el) matching instead of O(N_el * |CSS|) */
+    xl_css_sheet *sheet = NULL;
     size_t vars_n = 0u;
     if (eff_css && eff_css_n > 0u) {
-        vars_n = xl_css_extract_vars(eff_css, eff_css_n, (uint8_t *)vars_buf, XLL_VARS_BUF);
+        sheet = xl_css_parse_sheet(eff_css, eff_css_n);
+        if (sheet) {
+            vars_n = xl_css_sheet_extract_vars(sheet, (uint8_t *)vars_buf, XLL_VARS_BUF);
+        }
     }
 
     xll_emit_ctx ec;
@@ -1483,9 +1498,9 @@ static size_t xll_layout_internal(
                 }
 
                 size_t mn = 0u;
-                if (eff_css && eff_css_n > 0u) {
-                    mn = xl_css_match_style_ex(
-                        eff_css, eff_css_n,
+                if (sheet) {
+                    mn = xl_css_match_sheet_ex(
+                        sheet,
                         (const uint8_t *)f->tag, f->tag_n,
                         (const uint8_t *)f->id, f->id_n,
                         (const uint8_t *)f->cls, f->cls_n,
@@ -1600,6 +1615,31 @@ static size_t xll_layout_internal(
 
             if (f->is_void) {
                 xll_finalize_box(f, par, &ec);
+            } else if (xll_is_raw_text_tag(f->tag, f->tag_n)) {
+                /* Skip raw-text element content verbatim up to matching </tag> */
+                size_t raw_s = i;
+                size_t raw_e = html_n;
+                while (i < html_n) {
+                    if (html[i] == '<' && i + 2u + f->tag_n <= html_n && html[i + 1u] == '/') {
+                        size_t k = i + 2u;
+                        while (k < html_n && xll_is_space(html[k])) k++;
+                        if (k + f->tag_n <= html_n &&
+                            xll_eq_ci_n((const char *)(html + k), f->tag_n, f->tag, f->tag_n)) {
+                            size_t after = k + f->tag_n;
+                            if (after >= html_n || html[after] == '>' || html[after] == '/' || xll_is_space(html[after])) {
+                                raw_e = i;
+                                while (after < html_n && html[after] != '>') after++;
+                                i = (after < html_n) ? (after + 1u) : html_n;
+                                break;
+                            }
+                        }
+                    }
+                    i++;
+                }
+                if (!f->hidden && raw_e > raw_s && f->out_idx != SIZE_MAX) {
+                    xll_capture_text(&ec, f->out_idx, html + raw_s, raw_e - raw_s);
+                }
+                xll_finalize_box(f, par, &ec);
             } else {
                 sp++;
             }
@@ -1636,6 +1676,7 @@ static size_t xll_layout_internal(
         sp--;
     }
 
+    xl_css_free_sheet(sheet);
     free(stack);
     free(style_buf);
     free(merged_buf);
@@ -1659,14 +1700,14 @@ XENO_KERNEL_API size_t xl_layout_doc_boxes(
     float *y_out,
     float *w_out,
     float *h_out,
-    uint32_t *rgba_out,
+    uint32_t *argb_out,
     uint8_t *visible_out,
     size_t cap
 ) {
     return xll_layout_internal(
         html, html_n, css, css_n,
         viewport_w, scroll_y, view_h,
-        x_out, y_out, w_out, h_out, rgba_out, visible_out, cap,
+        x_out, y_out, w_out, h_out, argb_out, visible_out, cap,
         NULL, 0u, NULL, 0u
     );
 }

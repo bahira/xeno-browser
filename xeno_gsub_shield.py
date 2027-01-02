@@ -10,7 +10,10 @@ parity against the source rule table.
 """
 from __future__ import annotations
 
+import re
 import struct
+import unicodedata
+import urllib.parse
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 BADGE_GLYPHS = ("badge.SAFE", "badge.TRACKER", "badge.PHISH")
@@ -370,12 +373,64 @@ def _unpack_checked(fmt: str, buf: bytes, pos: int, label: str) -> Tuple[Any, ..
     return struct.unpack_from(fmt, buf, pos)
 
 
+_INVISIBLE_RE = re.compile(r"[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]+")
+_CONFUSABLES_MAP = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p", "\u0441": "c",
+    "\u0445": "x", "\u0443": "y", "\u0456": "i", "\u04cf": "l", "\u0455": "s",
+    "\u0501": "d", "\u0261": "g", "\u043a": "k", "\u043c": "m", "\u0442": "t",
+    "\u043d": "h", "\u0432": "b",
+    "\u03b1": "a", "\u03b5": "e", "\u03bf": "o", "\u03c1": "p", "\u03c4": "t",
+    "\u03bd": "v", "\u03b9": "i", "\u03ba": "k", "\u03bc": "m", "\u03c7": "x",
+    "\u03c5": "u", "\u03c3": "s", "\u03b2": "b",
+})
+_CONTEXT_STOPWORDS = ("-and-", "-or-", "-not-", "-vs-", "-without-", "-avoid-", "_and_", "_or_")
+_MAX_CONTEXT_GAP = 16
+
+
+def _normalize_url_for_shield(text: str) -> str:
+    """Iteratively percent-decode, strip zero-width/bidi chars, decode IDNA, and fold confusables."""
+    cur = str(text or "")
+    for _ in range(4):
+        cur = _INVISIBLE_RE.sub("", cur)
+        decoded = urllib.parse.unquote(cur)
+        if decoded == cur:
+            break
+        cur = decoded
+    cur = _INVISIBLE_RE.sub("", cur)
+    cur = unicodedata.normalize("NFKC", cur)
+    low = cur.lower().strip()
+    if low.startswith(("http://", "https://")):
+        sp = urllib.parse.urlsplit(low.replace("\\", "/"))
+        raw_host = sp.hostname or ""
+        if raw_host:
+            try:
+                if "xn--" in raw_host:
+                    raw_host = raw_host.encode("ascii").decode("idna")
+            except Exception:
+                pass
+            host_norm = raw_host.translate(_CONFUSABLES_MAP)
+            rest = sp.path or ""
+            if sp.query:
+                rest += "?" + sp.query
+            if sp.fragment:
+                rest += "#" + sp.fragment
+            port_part = ""
+            try:
+                if sp.port is not None:
+                    port_part = f":{sp.port}"
+            except ValueError:
+                port_part = ""
+            return f"{sp.scheme}://{host_norm}{port_part}{rest}".translate(_CONFUSABLES_MAP)
+    return low.translate(_CONFUSABLES_MAP)
+
+
 class GSUBShieldShaper:
     """Clean-room binary OpenType GSUB LookupType 4 + LookupType 6 Format 3 parser and zero-JS URL classifier."""
 
     def __init__(self, otf_bytes: bytes, meta: Dict[str, Dict[Any, Any]]) -> None:
         self.otf_bytes = otf_bytes
-        self.char_to_gid: Dict[str, int] = dict(meta["char_to_gid"])
+        self.char_to_gid: Dict[str, int] = {}
+        self._meta_char_to_gid: Dict[str, int] = dict(meta.get("char_to_gid", {}))
         self.gid_to_badge: Dict[int, str] = dict(meta["gid_to_badge"])
         self.token_to_gid: Dict[str, int] = dict(meta.get("token_to_gid", {}))
         self.token_gids: set = set(self.token_to_gid.values())
@@ -383,6 +438,8 @@ class GSUBShieldShaper:
         self.single_subst: Dict[int, Dict[int, int]] = {}
         self.chain_rules: List[Tuple[List[set], List[set], List[set], int, int]] = []
         self._parse_sfnt_gsub(otf_bytes)
+        if not self.char_to_gid:
+            raise ValueError("Missing or empty cmap format 4 mapping in SFNT font")
 
     @staticmethod
     def _read_coverage_format1(gsub: bytes, pos: int) -> set:
@@ -392,6 +449,59 @@ class GSUBShieldShaper:
         _check_bounds(gsub, pos + 4, g_count * 2, "coverage glyph array")
         return {struct.unpack_from(">H", gsub, pos + 4 + gi * 2)[0] for gi in range(g_count)}
 
+    def _parse_cmap_format4(self, cmap: bytes) -> Dict[str, int]:
+        if len(cmap) < 4:
+            raise ValueError("Truncated cmap table")
+        _ver, n_enc = _unpack_checked(">HH", cmap, 0, "cmap header")
+        _check_bounds(cmap, 4, n_enc * 8, "cmap encoding records")
+        sub_off: Optional[int] = None
+        for i in range(n_enc):
+            pid, eid, off = _unpack_checked(">HHI", cmap, 4 + i * 8, "cmap encoding record")
+            if (pid == 3 and eid == 1) or (pid == 0 and sub_off is None):
+                sub_off = off
+                if pid == 3 and eid == 1:
+                    break
+        if sub_off is None:
+            raise ValueError("Missing Unicode BMP cmap subtable")
+        fmt, length, _lang, seg_count_x2 = _unpack_checked(">HHHH", cmap, sub_off, "cmap format 4 header")
+        if fmt != 4:
+            raise ValueError(f"Unsupported cmap format {fmt} (expected 4)")
+        _check_bounds(cmap, sub_off, length, "cmap format 4 body")
+        if seg_count_x2 == 0 or (seg_count_x2 & 1) != 0:
+            raise ValueError("Invalid cmap format 4 segCountX2")
+        seg_count = seg_count_x2 // 2
+        end_pos = sub_off + 14
+        start_pos = end_pos + seg_count * 2 + 2
+        delta_pos = start_pos + seg_count * 2
+        range_pos = delta_pos + seg_count * 2
+        _check_bounds(cmap, end_pos, seg_count * 2, "cmap endCode")
+        _check_bounds(cmap, start_pos, seg_count * 2, "cmap startCode")
+        _check_bounds(cmap, delta_pos, seg_count * 2, "cmap idDelta")
+        _check_bounds(cmap, range_pos, seg_count * 2, "cmap idRangeOffset")
+        mapping: Dict[str, int] = {}
+        for si in range(seg_count):
+            end_c = struct.unpack_from(">H", cmap, end_pos + si * 2)[0]
+            start_c = struct.unpack_from(">H", cmap, start_pos + si * 2)[0]
+            delta = struct.unpack_from(">h", cmap, delta_pos + si * 2)[0]
+            iro_pos = range_pos + si * 2
+            iro = struct.unpack_from(">H", cmap, iro_pos)[0]
+            if start_c == 0xFFFF and end_c == 0xFFFF:
+                continue
+            if start_c > end_c:
+                raise ValueError("Invalid cmap segment range")
+            for cp in range(start_c, end_c + 1):
+                if iro == 0:
+                    gid = (cp + delta) & 0xFFFF
+                else:
+                    gid_addr = iro_pos + iro + (cp - start_c) * 2
+                    _check_bounds(cmap, gid_addr, 2, "cmap glyphIdArray")
+                    gid = struct.unpack_from(">H", cmap, gid_addr)[0]
+                    if gid != 0:
+                        gid = (gid + delta) & 0xFFFF
+                if gid != 0:
+                    mapping[chr(cp)] = gid
+        return mapping
+
     def _parse_sfnt_gsub(self, data: bytes) -> None:
         if len(data) < 12:
             raise ValueError("Truncated SFNT header")
@@ -400,17 +510,33 @@ class GSUBShieldShaper:
             raise ValueError(f"Unsupported SFNT version 0x{sfnt_ver:08x}")
         _check_bounds(data, 12, num_tables * 16, "SFNT table directory")
 
-        gsub_off = None
-        gsub_len = 0
+        tables: Dict[bytes, Tuple[int, int, int]] = {}
         for i in range(num_tables):
-            tag, _csum, off, length = _unpack_checked(">4sIII", data, 12 + i * 16, "table record")
-            if tag == b"GSUB":
-                gsub_off = off
-                gsub_len = length
-                break
-        if gsub_off is None:
+            tag, csum, off, length = _unpack_checked(">4sIII", data, 12 + i * 16, "table record")
+            _check_bounds(data, off, length, f"table {tag!r}")
+            tbl_bytes = data[off : off + length]
+            if tag == b"head":
+                if length < 12:
+                    raise ValueError("Truncated head table")
+                chk_bytes = tbl_bytes[:8] + b"\x00\x00\x00\x00" + tbl_bytes[12:]
+                calc_csum = _sfnt_checksum(chk_bytes)
+            else:
+                calc_csum = _sfnt_checksum(tbl_bytes)
+            if calc_csum != csum:
+                raise ValueError(f"SFNT table checksum mismatch for {tag!r}")
+            tables[tag] = (off, length, csum)
+
+        if b"head" in tables and _sfnt_checksum(data) != 0xB1B0AFBA:
+            raise ValueError("SFNT whole-font checkSumAdjustment mismatch")
+
+        if b"cmap" not in tables:
+            raise ValueError("Missing cmap table")
+        cmap_off, cmap_len, _ = tables[b"cmap"]
+        self.char_to_gid = self._parse_cmap_format4(data[cmap_off : cmap_off + cmap_len])
+
+        if b"GSUB" not in tables:
             raise ValueError("Missing GSUB table")
-        _check_bounds(data, gsub_off, gsub_len, "GSUB table")
+        gsub_off, gsub_len, _ = tables[b"GSUB"]
 
         gsub = data[gsub_off : gsub_off + gsub_len]
         maj, _min, _sl_off, _fl_off, ll_off = _unpack_checked(">HHHHH", gsub, 0, "GSUB header")
@@ -471,7 +597,7 @@ class GSUBShieldShaper:
                                 for ci in range(comp_count - 1)
                             )
                             items.append((comps, lig_gid))
-                        self.ligatures[fg] = items
+                        self.ligatures.setdefault(fg, []).extend(items)
                 elif lk_type == 6:
                     (fmt,) = _unpack_checked(">H", gsub, st_pos, "ChainContext format")
                     if fmt != 3:
@@ -514,60 +640,74 @@ class GSUBShieldShaper:
                         seq_idx, target_lk = struct.unpack_from(">HH", gsub, cur + j * 4)
                         self.chain_rules.append((bt_covs, in_covs, la_covs, seq_idx, target_lk))
 
-    def classify(self, text: str) -> str:
-        """Shape input text through parsed GSUB LookupType 4 (ligatures) + LookupType 6 (context)."""
-        low = text.lower()
-        gids = [self.char_to_gid.get(ch, 0) for ch in low]
-        shaped: List[int] = []
-        i = 0
-        found: Optional[str] = None
-        n = len(gids)
-        while i < n:
-            fg = gids[i]
-            cands = self.ligatures.get(fg)
-            if cands:
-                matched = False
-                for comps, lig_gid in cands:
-                    clen = len(comps)
-                    if i + 1 + clen <= n and tuple(gids[i + 1 : i + 1 + clen]) == comps:
-                        badge = self.gid_to_badge.get(lig_gid)
-                        if badge == "badge.PHISH":
-                            return "badge.PHISH"
-                        if badge == "badge.TRACKER":
-                            found = "badge.TRACKER"
-                        elif badge == "badge.SAFE" and found is None:
-                            found = "badge.SAFE"
-                        shaped.append(lig_gid)
-                        i += 1 + clen
-                        matched = True
-                        break
-                if matched:
-                    continue
-            shaped.append(fg)
-            i += 1
+        for fg in self.ligatures:
+            self.ligatures[fg].sort(key=lambda item: -len(item[0]))
 
-        if self.chain_rules and shaped:
-            tok_stream = [g for g in shaped if g in self.token_gids]
-            m = len(tok_stream)
+    def classify(self, text: str) -> str:
+        """Shape normalized input text through parsed GSUB LookupType 4 + LookupType 6 with PHISH > TRACKER > SAFE priority."""
+        norm = _normalize_url_for_shield(text)
+        gids = [self.char_to_gid.get(ch, 0) for ch in norm]
+        n = len(gids)
+        found: Optional[str] = None
+        token_hits: List[Tuple[int, int, int]] = []
+
+        # Full non-greedy scan across every offset so overlapping TRACKER/SAFE cannot mask PHISH
+        for i in range(n):
+            cands = self.ligatures.get(gids[i])
+            if not cands:
+                continue
+            for comps, lig_gid in cands:
+                clen = len(comps)
+                end_i = i + 1 + clen
+                if end_i <= n and tuple(gids[i + 1 : end_i]) == comps:
+                    badge = self.gid_to_badge.get(lig_gid)
+                    if badge == "badge.PHISH":
+                        return "badge.PHISH"
+                    if badge == "badge.TRACKER":
+                        found = "badge.TRACKER"
+                    elif badge == "badge.SAFE" and found is None:
+                        found = "badge.SAFE"
+                    if lig_gid in self.token_gids:
+                        token_hits.append((lig_gid, i, end_i))
+
+        if self.chain_rules and token_hits:
+            token_hits.sort(key=lambda item: (item[1], item[2]))
+            m = len(token_hits)
             for ti in range(m):
                 for bt_covs, in_covs, la_covs, seq_idx, target_lk in self.chain_rules:
                     if ti < len(bt_covs) or ti + len(in_covs) > m:
                         continue
-                    if not all(tok_stream[ti + k] in in_covs[k] for k in range(len(in_covs))):
+                    if not all(token_hits[ti + k][0] in in_covs[k] for k in range(len(in_covs))):
                         continue
-                    if not all(tok_stream[ti - 1 - k] in bt_covs[k] for k in range(len(bt_covs))):
+                    if not all(token_hits[ti - 1 - k][0] in bt_covs[k] for k in range(len(bt_covs))):
                         continue
                     if la_covs:
-                        la_ok = all(
-                            any(tok_stream[pos] in la_cov for pos in range(ti + len(in_covs), m))
-                            for la_cov in la_covs
-                        )
+                        anchor_end = token_hits[ti + len(in_covs) - 1][2]
+                        la_ok = True
+                        for la_cov in la_covs:
+                            hit_ok = False
+                            for pos in range(ti + len(in_covs), m):
+                                lg_p, s_p, _e_p = token_hits[pos]
+                                if lg_p not in la_cov or s_p < anchor_end:
+                                    continue
+                                sep = norm[anchor_end:s_p]
+                                if len(sep) > _MAX_CONTEXT_GAP or sep.count("/") > 1:
+                                    continue
+                                if any(ch.isspace() for ch in sep):
+                                    continue
+                                if any(sw in sep for sw in _CONTEXT_STOPWORDS):
+                                    continue
+                                hit_ok = True
+                                break
+                            if not hit_ok:
+                                la_ok = False
+                                break
                         if not la_ok:
                             continue
                     if seq_idx >= len(in_covs) or ti + seq_idx >= m:
                         continue
                     smap = self.single_subst.get(target_lk, {})
-                    src_g = tok_stream[ti + seq_idx]
+                    src_g = token_hits[ti + seq_idx][0]
                     dst_g = smap.get(src_g)
                     if dst_g is not None:
                         badge = self.gid_to_badge.get(dst_g)
@@ -599,8 +739,8 @@ def check_url_phishing_shield(url: str) -> Dict[str, Any]:
     Returns ``{"badge": "badge.SAFE"|"badge.TRACKER"|"badge.PHISH", "blocked": bool}``.
     Only ``badge.PHISH`` triggers interactive anti-phishing blocking.
     """
-    raw = str(url or "").strip()
-    if not raw or not raw.lower().startswith(("http://", "https://")):
+    raw = _normalize_url_for_shield(url)
+    if not raw or not raw.startswith(("http://", "https://")):
         return {"badge": "badge.SAFE", "blocked": False}
     badge = get_default_shield_shaper().classify(raw)
     return {"badge": badge, "blocked": badge == "badge.PHISH"}
