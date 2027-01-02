@@ -56,7 +56,7 @@ except Exception:
 try:
     from xeno_updater import CURRENT_VERSION as XENO_CURRENT_VERSION
 except Exception:
-    XENO_CURRENT_VERSION = "v9.0.0"
+    XENO_CURRENT_VERSION = "v10.0.0"
 
 try:
     from xeno_power_features import (
@@ -73,6 +73,7 @@ try:
         encode_qr_matrix as _pf_encode_qr_matrix,
         estimate_tab_memory_mb as _pf_estimate_tab_memory_mb,
         find_duplicate_tabs as _pf_find_duplicate_tabs,
+        format_json_or_markdown_html as _pf_format_json_or_markdown_html,
         list_audio_tabs as _pf_list_audio_tabs,
     )
     _DEFAULT_BANGS_ENGINE: Any = _SearchBangsEngineCls()
@@ -90,6 +91,7 @@ except Exception:
     _pf_encode_qr_matrix = None  # type: ignore[assignment]
     _pf_estimate_tab_memory_mb = None  # type: ignore[assignment]
     _pf_find_duplicate_tabs = None  # type: ignore[assignment]
+    _pf_format_json_or_markdown_html = None  # type: ignore[assignment]
     _pf_list_audio_tabs = None  # type: ignore[assignment]
     _DEFAULT_BANGS_ENGINE = None
 
@@ -99,44 +101,64 @@ except Exception:
     _AdblockEngineCls = None  # type: ignore[assignment,misc]
 
 try:
-    from xeno_network_profile import strip_tracking_params as _np_strip_tracking_params
+    from xeno_network_profile import (
+        OBFS4_PRESET as _np_OBFS4_PRESET,
+        SNOWFLAKE_PRESET as _np_SNOWFLAKE_PRESET,
+        TorLifecycleManager as _TorLifecycleManagerCls,
+        format_bridge_torrc_lines as _np_format_bridge_torrc_lines,
+        strip_tracking_params as _np_strip_tracking_params,
+    )
 except Exception:
+    _np_OBFS4_PRESET = {}
+    _np_SNOWFLAKE_PRESET = {}
+    _TorLifecycleManagerCls = None  # type: ignore[assignment,misc]
+    _np_format_bridge_torrc_lines = None  # type: ignore[assignment]
     _np_strip_tracking_params = None  # type: ignore[assignment]
 
 try:
     from xeno_security_audit import (
+        PhishingAllowlistStore as _PhishingAllowlistStoreCls,
         check_navigation_firewall as _sa_check_navigation_firewall,
         compute_file_hashes as _sa_compute_file_hashes,
         detect_homograph_spoof as _sa_detect_homograph_spoof,
         grade_security_headers as _sa_grade_security_headers,
         inspect_download_filename as _sa_inspect_download_filename,
+        read_http_stream_bounded as _sa_read_http_stream_bounded,
         redact_secrets as _sa_redact_secrets,
         verify_file_checksum as _sa_verify_file_checksum,
     )
 except Exception:
+    _PhishingAllowlistStoreCls = None  # type: ignore[assignment,misc]
     _sa_check_navigation_firewall = None  # type: ignore[assignment]
     _sa_compute_file_hashes = None  # type: ignore[assignment]
     _sa_detect_homograph_spoof = None  # type: ignore[assignment]
     _sa_grade_security_headers = None  # type: ignore[assignment]
     _sa_inspect_download_filename = None  # type: ignore[assignment]
+    _sa_read_http_stream_bounded = None  # type: ignore[assignment]
     _sa_redact_secrets = None  # type: ignore[assignment]
     _sa_verify_file_checksum = None  # type: ignore[assignment]
 
 try:
     from xeno_smart_ux import (
+        SAFE_PAGE_TRANSFORMS as _ux_SAFE_PAGE_TRANSFORMS,
+        UnifiedKnowledgeIndex as _UnifiedKnowledgeIndexCls,
         build_clean_print_css as _ux_build_clean_print_css,
         build_diagnostics_html as _ux_build_diagnostics_html,
         dev_tool_transform as _ux_dev_tool_transform,
         eval_omnibox_instant as _ux_eval_omnibox_instant,
+        get_safe_page_transform_js as _ux_get_safe_page_transform_js,
         rank_omnibox_frecency as _ux_rank_omnibox_frecency,
         should_exempt_from_sleep as _ux_should_exempt_from_sleep,
         unwrap_redirect_url as _ux_unwrap_redirect_url,
     )
 except Exception:
+    _ux_SAFE_PAGE_TRANSFORMS = {}
+    _UnifiedKnowledgeIndexCls = None  # type: ignore[assignment,misc]
     _ux_build_clean_print_css = None  # type: ignore[assignment]
     _ux_build_diagnostics_html = None  # type: ignore[assignment]
     _ux_dev_tool_transform = None  # type: ignore[assignment]
     _ux_eval_omnibox_instant = None  # type: ignore[assignment]
+    _ux_get_safe_page_transform_js = None  # type: ignore[assignment]
     _ux_rank_omnibox_frecency = None  # type: ignore[assignment]
     _ux_should_exempt_from_sleep = None  # type: ignore[assignment]
     _ux_unwrap_redirect_url = None  # type: ignore[assignment]
@@ -173,13 +195,22 @@ try:
     from xeno_host_dialogs import (
         build_offline_error_html as _hd_build_offline_error_html,
         download_progress_pct as _hd_download_progress_pct,
+        format_cold_start_html as _hd_format_cold_start_html,
+        format_cold_start_text as _hd_format_cold_start_text,
+        format_crash_dumps_html as _hd_format_crash_dumps_html,
+        format_crash_dumps_text as _hd_format_crash_dumps_text,
         format_diagnostics_gui_summary_html as _hd_format_diagnostics_gui_summary_html,
         format_diagnostics_gui_summary_text as _hd_format_diagnostics_gui_summary_text,
+        format_domain_switcher_text as _hd_format_domain_switcher_text,
         format_download_row as _hd_format_download_row,
         format_integrity_report_html as _hd_format_integrity_report_html,
         format_integrity_report_text as _hd_format_integrity_report_text,
+        format_memory_budget_html as _hd_format_memory_budget_html,
+        format_memory_budget_text as _hd_format_memory_budget_text,
         format_privacy_toggles_html as _hd_format_privacy_toggles_html,
         format_privacy_toggles_text as _hd_format_privacy_toggles_text,
+        format_profiles_summary_html as _hd_format_profiles_summary_html,
+        format_profiles_summary_text as _hd_format_profiles_summary_text,
         format_shortcuts_help_text as _hd_format_shortcuts_help_text,
         format_site_info_text as _hd_format_site_info_text,
         format_site_storage_report_html as _hd_format_site_storage_report_html,
@@ -187,19 +218,30 @@ try:
         format_tab_badge as _hd_format_tab_badge,
         format_tls_certificate_report_html as _hd_format_tls_certificate_report_html,
         format_tls_certificate_report_text as _hd_format_tls_certificate_report_text,
+        format_unified_search_html as _hd_format_unified_search_html,
+        format_unified_search_text as _hd_format_unified_search_text,
         format_zoom_badge as _hd_format_zoom_badge,
         safe_byte_count as _hd_safe_byte_count,
     )
 except Exception:
     _hd_build_offline_error_html = None  # type: ignore[assignment]
     _hd_download_progress_pct = None  # type: ignore[assignment]
+    _hd_format_cold_start_html = None  # type: ignore[assignment]
+    _hd_format_cold_start_text = None  # type: ignore[assignment]
+    _hd_format_crash_dumps_html = None  # type: ignore[assignment]
+    _hd_format_crash_dumps_text = None  # type: ignore[assignment]
     _hd_format_diagnostics_gui_summary_html = None  # type: ignore[assignment]
     _hd_format_diagnostics_gui_summary_text = None  # type: ignore[assignment]
+    _hd_format_domain_switcher_text = None  # type: ignore[assignment]
     _hd_format_download_row = None  # type: ignore[assignment]
     _hd_format_integrity_report_html = None  # type: ignore[assignment]
     _hd_format_integrity_report_text = None  # type: ignore[assignment]
+    _hd_format_memory_budget_html = None  # type: ignore[assignment]
+    _hd_format_memory_budget_text = None  # type: ignore[assignment]
     _hd_format_privacy_toggles_html = None  # type: ignore[assignment]
     _hd_format_privacy_toggles_text = None  # type: ignore[assignment]
+    _hd_format_profiles_summary_html = None  # type: ignore[assignment]
+    _hd_format_profiles_summary_text = None  # type: ignore[assignment]
     _hd_format_shortcuts_help_text = None  # type: ignore[assignment]
     _hd_format_site_info_text = None  # type: ignore[assignment]
     _hd_format_site_storage_report_html = None  # type: ignore[assignment]
@@ -207,16 +249,23 @@ except Exception:
     _hd_format_tab_badge = None  # type: ignore[assignment]
     _hd_format_tls_certificate_report_html = None  # type: ignore[assignment]
     _hd_format_tls_certificate_report_text = None  # type: ignore[assignment]
+    _hd_format_unified_search_html = None  # type: ignore[assignment]
+    _hd_format_unified_search_text = None  # type: ignore[assignment]
     _hd_format_zoom_badge = None  # type: ignore[assignment]
     _hd_safe_byte_count = None  # type: ignore[assignment]
 
 try:
     from xeno_privacy_v9 import (
+        BounceTrackingDetector as _BounceTrackingDetectorCls,
         BurnOnCloseRegistry as _BurnOnCloseRegistryCls,
+        VALID_REFERRER_POLICIES as _pv9_VALID_REFERRER_POLICIES,
         build_cookie_auto_reject_js as _pv9_build_cookie_auto_reject_js,
         build_fingerprint_guard_js as _pv9_build_fingerprint_guard_js,
+        build_referrer_policy_js as _pv9_build_referrer_policy_js,
         build_storage_inspect_js as _pv9_build_storage_inspect_js,
         build_storage_purge_js as _pv9_build_storage_purge_js,
+        build_webrtc_device_mask_js as _pv9_build_webrtc_device_mask_js,
+        enforce_referrer_header as _pv9_enforce_referrer_header,
         generate_integrity_manifest as _pv9_generate_integrity_manifest,
         get_process_gui_resources as _pv9_get_process_gui_resources,
         inspect_tls_certificate as _pv9_inspect_tls_certificate,
@@ -224,11 +273,16 @@ try:
         verify_integrity_manifest as _pv9_verify_integrity_manifest,
     )
 except Exception:
+    _BounceTrackingDetectorCls = None  # type: ignore[assignment,misc]
     _BurnOnCloseRegistryCls = None  # type: ignore[assignment,misc]
+    _pv9_VALID_REFERRER_POLICIES = frozenset({"strict-origin-when-cross-origin", "no-referrer"})
     _pv9_build_cookie_auto_reject_js = None  # type: ignore[assignment]
     _pv9_build_fingerprint_guard_js = None  # type: ignore[assignment]
+    _pv9_build_referrer_policy_js = None  # type: ignore[assignment]
     _pv9_build_storage_inspect_js = None  # type: ignore[assignment]
     _pv9_build_storage_purge_js = None  # type: ignore[assignment]
+    _pv9_build_webrtc_device_mask_js = None  # type: ignore[assignment]
+    _pv9_enforce_referrer_header = None  # type: ignore[assignment]
     _pv9_generate_integrity_manifest = None  # type: ignore[assignment]
     _pv9_get_process_gui_resources = None  # type: ignore[assignment]
     _pv9_inspect_tls_certificate = None  # type: ignore[assignment]
@@ -245,6 +299,75 @@ except Exception:
     _OfflineReaderCls = None  # type: ignore[assignment,misc]
     _or_list_cached_urls = None  # type: ignore[assignment]
     _or_render_offline_page = None  # type: ignore[assignment]
+
+try:
+    from xeno_telemetry_v10 import (
+        ColdStartProfiler as _ColdStartProfilerCls,
+        CrashRingBuffer as _CrashRingBufferCls,
+        StructuredJsonLogger as _StructuredJsonLoggerCls,
+        UiHeartbeatWatchdog as _UiHeartbeatWatchdogCls,
+        diff_profile_configs as _tel_diff_profile_configs,
+        evaluate_memory_budget as _tel_evaluate_memory_budget,
+        export_portable_profile as _tel_export_portable_profile,
+        import_portable_profile as _tel_import_portable_profile,
+        measure_process_tree_rss as _tel_measure_process_tree_rss,
+        merge_profile_configs as _tel_merge_profile_configs,
+        sweep_obsolete_caches as _tel_sweep_obsolete_caches,
+    )
+except Exception:
+    _ColdStartProfilerCls = None  # type: ignore[assignment,misc]
+    _CrashRingBufferCls = None  # type: ignore[assignment,misc]
+    _StructuredJsonLoggerCls = None  # type: ignore[assignment,misc]
+    _UiHeartbeatWatchdogCls = None  # type: ignore[assignment,misc]
+    _tel_diff_profile_configs = None  # type: ignore[assignment]
+    _tel_evaluate_memory_budget = None  # type: ignore[assignment]
+    _tel_export_portable_profile = None  # type: ignore[assignment]
+    _tel_import_portable_profile = None  # type: ignore[assignment]
+    _tel_measure_process_tree_rss = None  # type: ignore[assignment]
+    _tel_merge_profile_configs = None  # type: ignore[assignment]
+    _tel_sweep_obsolete_caches = None  # type: ignore[assignment]
+
+try:
+    from xeno_ux_v10 import (
+        AsyncPreviewFaviconPool as _AsyncPreviewFaviconPoolCls,
+        DomainUserAgentStore as _DomainUserAgentStoreCls,
+        IdentityProfileStore as _IdentityProfileStoreCls,
+        ProfileManager as _ProfileManagerCls,
+        ProtocolHandlerRegistry as _ProtocolHandlerRegistryCls,
+        STRICT_INTERNAL_CSP as _ux10_STRICT_INTERNAL_CSP,
+        SiteTypographyStore as _SiteTypographyStoreCls,
+        TabMemoryWatermarkMonitor as _TabMemoryWatermarkMonitorCls,
+        UA_PRESETS as _ux10_UA_PRESETS,
+        audit_internal_page_csp_and_xss as _ux10_audit_internal_page_csp_and_xss,
+        build_text_zoom_js as _ux10_build_text_zoom_js,
+        extract_clipboard_url_suggestion as _ux10_extract_clipboard_url_suggestion,
+        filter_open_tabs_by_domain as _ux10_filter_open_tabs_by_domain,
+        inject_strict_csp as _ux10_inject_strict_csp,
+        recover_offline_tabs_from_xvm as _ux10_recover_offline_tabs_from_xvm,
+    )
+except Exception:
+    _AsyncPreviewFaviconPoolCls = None  # type: ignore[assignment,misc]
+    _DomainUserAgentStoreCls = None  # type: ignore[assignment,misc]
+    _IdentityProfileStoreCls = None  # type: ignore[assignment,misc]
+    _ProfileManagerCls = None  # type: ignore[assignment,misc]
+    _ProtocolHandlerRegistryCls = None  # type: ignore[assignment,misc]
+    _ux10_STRICT_INTERNAL_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:;"
+    _SiteTypographyStoreCls = None  # type: ignore[assignment,misc]
+    _TabMemoryWatermarkMonitorCls = None  # type: ignore[assignment,misc]
+    _ux10_UA_PRESETS = {}
+    _ux10_audit_internal_page_csp_and_xss = None  # type: ignore[assignment]
+    _ux10_build_text_zoom_js = None  # type: ignore[assignment]
+    _ux10_extract_clipboard_url_suggestion = None  # type: ignore[assignment]
+    _ux10_filter_open_tabs_by_domain = None  # type: ignore[assignment]
+    _ux10_inject_strict_csp = None  # type: ignore[assignment]
+    _ux10_recover_offline_tabs_from_xvm = None  # type: ignore[assignment]
+
+STRICT_INTERNAL_CSP: str = _ux10_STRICT_INTERNAL_CSP
+WM_QUERYENDSESSION: int = 0x0011
+WM_ENDSESSION: int = 0x0016
+WM_DPICHANGED: int = 0x02E0
+SPI_GETHIGHCONTRAST: int = 0x0042
+HCF_HIGHCONTRASTON: int = 0x00000001
 
 DEFAULT_FINGERPRINT_GUARD: bool = False  # #265 strictly opt-in
 DEFAULT_COOKIE_AUTO_REJECT: bool = True  # #273 strictly reject-only
@@ -345,7 +468,7 @@ def build_offline_error_html(url: str, error_status: str = "") -> str:
     The URL and status are HTML-escaped; the retry link only targets http(s) URLs.
     """
     if _hd_build_offline_error_html is not None:
-        return _hd_build_offline_error_html(url, error_status)
+        return apply_strict_internal_csp(_hd_build_offline_error_html(url, error_status))
     import html as _html
 
     safe_url = _html.escape(str(url or ""), quote=True)
@@ -358,7 +481,7 @@ def build_offline_error_html(url: str, error_status: str = "") -> str:
         if str(url or "").lower().startswith(("http://", "https://"))
         else ""
     )
-    return (
+    return apply_strict_internal_csp(
         "<!doctype html><html><head><meta charset='utf-8'><title>Page unavailable</title>"
         "<style>body{background:#06070a;color:#f3efe6;font-family:Segoe UI,sans-serif;padding:72px}"
         "h1{color:#f2c97d;font-weight:600}code{color:#38bdf8;word-break:break-all}"
@@ -717,12 +840,12 @@ def render_diagnostics_page(info: Optional[Mapping[str, Any]] = None) -> str:
     if isinstance(gui_res, Mapping) and _hd_format_diagnostics_gui_summary_html is not None:
         try:
             display_info = {k: v for k, v in payload.items() if k != "gui_resources"}
-            return _hd_format_diagnostics_gui_summary_html(display_info, gui_res)
+            return apply_strict_internal_csp(_hd_format_diagnostics_gui_summary_html(display_info, gui_res))
         except Exception:
             pass
     if _ux_build_diagnostics_html is not None:
         try:
-            return _ux_build_diagnostics_html(payload)
+            return apply_strict_internal_csp(_ux_build_diagnostics_html(payload))
         except Exception:
             pass
     import html as _html
@@ -731,9 +854,8 @@ def render_diagnostics_page(info: Optional[Mapping[str, Any]] = None) -> str:
         f"<tr><th>{_html.escape(str(k), quote=True)}</th><td><code>{_html.escape(str(v), quote=True)}</code></td></tr>"
         for k, v in payload.items()
     )
-    return (
+    return apply_strict_internal_csp(
         "<!DOCTYPE html><html><head><meta charset='utf-8'>"
-        "<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">"
         "<title>XENO Diagnostics</title></head>"
         "<body style='background:#06070a;color:#ece6da;font-family:system-ui'>"
         f"<h1>xeno://diagnostics</h1><table>{rows}</table></body></html>"
@@ -1011,6 +1133,8 @@ def render_offline_reader_view(
             }
     if getattr(res, "ok", False):
         payload = res.to_dict(include_binary=emit_png)
+        if "safe_html" in payload and isinstance(payload["safe_html"], str):
+            payload["safe_html"] = apply_strict_internal_csp(payload["safe_html"])
         payload["fallback"] = False
         return payload
     err = str(getattr(res, "error", None) or "not_found")
@@ -1022,6 +1146,572 @@ def render_offline_reader_view(
         "safe_html": build_offline_error_html(clean_url, err),
         "error": err,
     }
+
+
+# ---------------------------------------------------------------------------
+# v10.0.0 Telemetry, Strict CSP, Privacy/UX Stores, Network/Tor & Chrome Helpers
+# ---------------------------------------------------------------------------
+
+
+def apply_strict_internal_csp(html_doc: str) -> str:
+    """Inject or enforce ``STRICT_INTERNAL_CSP`` on internal HTML documents (#76/#289)."""
+    doc = str(html_doc or "")
+    if _ux10_inject_strict_csp is not None:
+        return _ux10_inject_strict_csp(doc)
+    meta_tag = f'<meta http-equiv="Content-Security-Policy" content="{STRICT_INTERNAL_CSP}">'
+    if re.search(r"<meta\b[^>]*http-equiv\s*=\s*['\"]?content-security-policy['\"]?[^>]*>", doc, re.I):
+        return re.sub(
+            r"<meta\b[^>]*http-equiv\s*=\s*['\"]?content-security-policy['\"]?[^>]*>",
+            lambda _m: meta_tag,
+            doc,
+            count=1,
+            flags=re.I,
+        )
+    head_m = re.search(r"<head\b[^>]*>", doc, re.I)
+    if head_m:
+        return f"{doc[:head_m.end()]}\n{meta_tag}{doc[head_m.end():]}"
+    return f"<head>\n{meta_tag}\n</head>\n{doc}"
+
+
+def audit_host_internal_page(html_doc: str, page_name: str = "") -> Dict[str, Any]:
+    """Audit an internal HTML page for strict CSP presence and XSS hazards (#289)."""
+    if _ux10_audit_internal_page_csp_and_xss is not None:
+        return dict(_ux10_audit_internal_page_csp_and_xss(html_doc, page_name=page_name))
+    has_csp = STRICT_INTERNAL_CSP in str(html_doc or "")
+    return {"ok": has_csp, "page_name": page_name, "issues": [] if has_csp else ["missing_strict_csp"]}
+
+
+def render_json_or_markdown_page(raw_text: str, content_type: str = "json") -> str:
+    """Render formatted JSON/Markdown wrapped with strict internal CSP (#76)."""
+    if _pf_format_json_or_markdown_html is not None:
+        return apply_strict_internal_csp(_pf_format_json_or_markdown_html(raw_text, content_type=content_type))
+    import html as _html
+
+    escaped = _html.escape(str(raw_text or ""), quote=True)
+    return apply_strict_internal_csp(
+        f"<!doctype html><html><head><meta charset='utf-8'><title>XENO Viewer</title></head>"
+        f"<body style='background:#06070a;color:#ece6da'><pre>{escaped}</pre></body></html>"
+    )
+
+
+def collect_memory_budget(
+    tab_count: int = 20,
+    budget_mb: float = 150.0,
+    pid: Optional[int] = None,
+    xvm_bytes: int = 0,
+) -> Dict[str, Any]:
+    """Measure process-tree RSS and evaluate against the host memory budget (#83)."""
+    if _tel_measure_process_tree_rss is not None and _tel_evaluate_memory_budget is not None:
+        rss_info = _tel_measure_process_tree_rss(pid=pid, xvm_bytes=xvm_bytes)
+        rss_bytes = int(rss_info.get("total_rss_bytes", rss_info.get("rss_bytes", 0)) or 0)
+        budget_info = dict(_tel_evaluate_memory_budget(rss_bytes, tab_count=tab_count, budget_mb=budget_mb))
+        budget_info["rss"] = rss_info
+        return budget_info
+    return {
+        "rss_bytes": 0,
+        "rss_mb": 0.0,
+        "budget_mb": float(budget_mb),
+        "tab_count": int(tab_count),
+        "within_budget": True,
+        "rss": {"supported": False},
+    }
+
+
+def render_memory_budget_report(report: Mapping[str, Any]) -> Dict[str, str]:
+    """Format memory budget evaluation as text and CSP-locked HTML (#83)."""
+    if _hd_format_memory_budget_text is not None and _hd_format_memory_budget_html is not None:
+        return {
+            "text": _hd_format_memory_budget_text(report),
+            "html": apply_strict_internal_csp(_hd_format_memory_budget_html(report)),
+        }
+    return {"text": f"Memory budget: {dict(report)}", "html": render_diagnostics_page(report)}
+
+
+def create_cold_start_profiler() -> Any:
+    """Create a ColdStartProfiler instance (#84)."""
+    if _ColdStartProfilerCls is None:
+        return None
+    return _ColdStartProfilerCls()
+
+
+def render_cold_start_report(summary: Mapping[str, Any], *, budget_ms: float = 400.0) -> Dict[str, str]:
+    """Format cold-start profiling summary as text and CSP-locked HTML (#84)."""
+    if _hd_format_cold_start_text is not None and _hd_format_cold_start_html is not None:
+        return {
+            "text": _hd_format_cold_start_text(summary, budget_ms=budget_ms),
+            "html": apply_strict_internal_csp(_hd_format_cold_start_html(summary, budget_ms=budget_ms)),
+        }
+    return {"text": f"Cold start: {dict(summary)}", "html": render_diagnostics_page(summary)}
+
+
+def create_crash_ring_buffer(dump_dir: str, max_files: int = 10) -> Any:
+    """Create a CrashRingBuffer scoped to ``dump_dir`` (#90)."""
+    if _CrashRingBufferCls is None:
+        return None
+    return _CrashRingBufferCls(dump_dir, max_files=max_files)
+
+
+def render_crash_dumps_report(
+    dumps: Sequence[Mapping[str, Any]],
+    *,
+    dump_dir: str = "",
+    max_files: Optional[int] = None,
+) -> Dict[str, str]:
+    """Format crash ring-buffer entries as text and CSP-locked HTML (#90)."""
+    if _hd_format_crash_dumps_text is not None and _hd_format_crash_dumps_html is not None:
+        return {
+            "text": _hd_format_crash_dumps_text(dumps, dump_dir=dump_dir, max_files=max_files),
+            "html": apply_strict_internal_csp(_hd_format_crash_dumps_html(dumps, dump_dir=dump_dir, max_files=max_files)),
+        }
+    return {"text": f"Crash dumps: {len(dumps)}", "html": render_diagnostics_page({"crash_count": len(dumps)})}
+
+
+def create_structured_logger(log_dir: str, filename: str = "xeno_host.jsonl") -> Any:
+    """Create a rotating StructuredJsonLogger (#91)."""
+    if _StructuredJsonLoggerCls is None:
+        return None
+    return _StructuredJsonLoggerCls(log_dir, filename=filename)
+
+
+def create_ui_heartbeat_watchdog(
+    stall_threshold_ms: float = 500.0,
+    poll_interval_ms: float = 100.0,
+    on_stall: Any = None,
+) -> Any:
+    """Create a UiHeartbeatWatchdog thread guard (#282)."""
+    if _UiHeartbeatWatchdogCls is None:
+        return None
+    return _UiHeartbeatWatchdogCls(
+        stall_threshold_ms=stall_threshold_ms,
+        poll_interval_ms=poll_interval_ms,
+        on_stall=on_stall,
+    )
+
+
+def run_startup_cache_sweep(
+    profile_dir: str,
+    max_age_hours: float = 24.0,
+    *,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """Sweep stale temp/orphan cache files safely at startup (#290)."""
+    if _tel_sweep_obsolete_caches is None:
+        return {"removed": [], "bytes_freed": 0, "skipped": True}
+    return dict(_tel_sweep_obsolete_caches(profile_dir, max_age_hours=max_age_hours, dry_run=dry_run))
+
+
+def diff_host_profile_configs(left: Mapping[str, Any], right: Mapping[str, Any]) -> Dict[str, Any]:
+    """Compute a structured diff between two profile config dicts (#291)."""
+    if _tel_diff_profile_configs is None:
+        return {"added": {}, "removed": {}, "changed": {}}
+    return dict(_tel_diff_profile_configs(left, right))
+
+
+def merge_host_profile_configs(
+    base: Mapping[str, Any],
+    overlay: Mapping[str, Any],
+    prefer: str = "overlay",
+) -> Dict[str, Any]:
+    """Deterministically merge two profile config dicts (#291)."""
+    if _tel_merge_profile_configs is None:
+        merged = dict(base)
+        if prefer == "overlay":
+            merged.update(overlay)
+        else:
+            for k, v in overlay.items():
+                merged.setdefault(k, v)
+        return merged
+    return dict(_tel_merge_profile_configs(base, overlay, prefer=prefer))
+
+
+def export_host_portable_profile(
+    profile_dir: str,
+    zip_path: str,
+    include_vault: bool = False,
+) -> Dict[str, Any]:
+    """Export a versioned SHA-256 verified portable profile archive (#97)."""
+    if _tel_export_portable_profile is None:
+        raise RuntimeError("xeno_telemetry_v10 module unavailable")
+    return dict(_tel_export_portable_profile(profile_dir, zip_path, include_vault=include_vault))
+
+
+def import_host_portable_profile(zip_path: str, target_dir: str) -> Dict[str, Any]:
+    """Import and verify a portable profile archive with ZipSlip defense (#97)."""
+    if _tel_import_portable_profile is None:
+        raise RuntimeError("xeno_telemetry_v10 module unavailable")
+    return dict(_tel_import_portable_profile(zip_path, target_dir))
+
+
+def create_preview_favicon_pool(
+    max_workers: int = 2,
+    max_cache: int = 128,
+    fetcher: Any = None,
+) -> Any:
+    """Create a bounded AsyncPreviewFaviconPool respecting private/.onion bypass (#86)."""
+    if _AsyncPreviewFaviconPoolCls is None:
+        return None
+    return _AsyncPreviewFaviconPoolCls(max_workers=max_workers, max_cache=max_cache, fetcher=fetcher)
+
+
+def create_site_typography_store(path: str) -> Any:
+    """Create a per-origin SiteTypographyStore (#205)."""
+    if _SiteTypographyStoreCls is None:
+        return None
+    return _SiteTypographyStoreCls(path)
+
+
+def build_host_text_zoom_js(text_scale: float = 1.0, min_font_px: int = 0) -> str:
+    """Build text-only zoom & minimum font floor script (#205)."""
+    if _ux10_build_text_zoom_js is None:
+        return "(() => {})()"
+    return _ux10_build_text_zoom_js(text_scale=text_scale, min_font_px=min_font_px)
+
+
+def create_identity_profile_store(path: str, **kwargs: Any) -> Any:
+    """Create an encrypted IdentityProfileStore (#207)."""
+    if _IdentityProfileStoreCls is None:
+        return None
+    return _IdentityProfileStoreCls(path, **kwargs)
+
+
+def suggest_clipboard_url(clipboard_text: str, current_url: str = "") -> Optional[str]:
+    """Validate and extract a clean clipboard URL suggestion (#211)."""
+    if _ux10_extract_clipboard_url_suggestion is None:
+        return None
+    return _ux10_extract_clipboard_url_suggestion(clipboard_text, current_url=current_url)
+
+
+def get_ua_presets() -> Dict[str, Dict[str, str]]:
+    """Return available per-domain User-Agent presets (#212)."""
+    return {k: dict(v) for k, v in _ux10_UA_PRESETS.items()}
+
+
+def create_domain_ua_store(path: str) -> Any:
+    """Create a DomainUserAgentStore (#212)."""
+    if _DomainUserAgentStoreCls is None:
+        return None
+    return _DomainUserAgentStoreCls(path)
+
+
+def create_protocol_handler_registry(path: str) -> Any:
+    """Create a ProtocolHandlerRegistry blocking dangerous schemes (#215)."""
+    if _ProtocolHandlerRegistryCls is None:
+        return None
+    return _ProtocolHandlerRegistryCls(path)
+
+
+def filter_tabs_by_domain(tabs: Sequence[Mapping[str, Any]], query: str = "") -> List[Dict[str, Any]]:
+    """Group and rank open tabs by origin/domain for ``Ctrl+Shift+G`` (#218)."""
+    if _ux10_filter_open_tabs_by_domain is None:
+        return []
+    return list(_ux10_filter_open_tabs_by_domain(tabs, query=query))
+
+
+def render_domain_switcher_report(tabs: Sequence[Mapping[str, Any]], query: str = "") -> str:
+    """Format grouped domain switcher output for ``Ctrl+Shift+G`` (#218)."""
+    grouped = filter_tabs_by_domain(tabs, query=query)
+    if _hd_format_domain_switcher_text is not None:
+        return _hd_format_domain_switcher_text(grouped, query=query)
+    return f"{len(grouped)} domain group(s)"
+
+
+def create_tab_memory_watermark_monitor(warn_mb: float = 250.0, crit_mb: float = 500.0) -> Any:
+    """Create a TabMemoryWatermarkMonitor (#219)."""
+    if _TabMemoryWatermarkMonitorCls is None:
+        return None
+    return _TabMemoryWatermarkMonitorCls(warn_mb=warn_mb, crit_mb=crit_mb)
+
+
+def recover_startup_offline_tabs(urls: Sequence[str], vault: Any) -> Dict[str, Any]:
+    """Recover cached offline tabs from XVMMmapVault when starting offline (#220)."""
+    if _ux10_recover_offline_tabs_from_xvm is None:
+        return {"recovered": [], "missing": list(urls)}
+    return dict(_ux10_recover_offline_tabs_from_xvm(urls, vault))
+
+
+def create_profile_manager(root_dir: str) -> Any:
+    """Create a multi-profile ProfileManager with strict slug validation (#98)."""
+    if _ProfileManagerCls is None:
+        return None
+    return _ProfileManagerCls(root_dir)
+
+
+def render_profiles_summary_report(
+    profiles: Sequence[Any],
+    *,
+    active_profile: str = "",
+    root_dir: str = "",
+) -> Dict[str, str]:
+    """Format multi-profile summary as text and CSP-locked HTML (#98)."""
+    if _hd_format_profiles_summary_text is not None and _hd_format_profiles_summary_html is not None:
+        return {
+            "text": _hd_format_profiles_summary_text(profiles, active_profile=active_profile, root_dir=root_dir),
+            "html": apply_strict_internal_csp(
+                _hd_format_profiles_summary_html(profiles, active_profile=active_profile, root_dir=root_dir)
+            ),
+        }
+    return {"text": f"Profiles: {len(profiles)}", "html": render_diagnostics_page({"profiles": len(profiles)})}
+
+
+def create_bounce_tracking_detector() -> Any:
+    """Create a BounceTrackingDetector for redirect-only tracker detection (#267)."""
+    if _BounceTrackingDetectorCls is None:
+        return None
+    return _BounceTrackingDetectorCls()
+
+
+def get_valid_referrer_policies() -> frozenset[str]:
+    """Return allowed Referrer-Policy values (#272)."""
+    return frozenset(_pv9_VALID_REFERRER_POLICIES)
+
+
+def compute_referrer_header(
+    source_url: str,
+    target_url: str,
+    policy: str = "strict-origin-when-cross-origin",
+) -> Optional[str]:
+    """Compute enforced Referer header under ``policy`` (#272)."""
+    if _pv9_enforce_referrer_header is None:
+        return None
+    return _pv9_enforce_referrer_header(source_url, target_url, policy=policy)
+
+
+def build_host_referrer_policy_js(policy: str = "strict-origin-when-cross-origin") -> str:
+    """Build Referrer-Policy meta enforcement JS (#272)."""
+    if _pv9_build_referrer_policy_js is None:
+        return "(() => {})()"
+    return _pv9_build_referrer_policy_js(policy=policy)
+
+
+def build_host_webrtc_mask_js(enabled: bool = True) -> str:
+    """Build WebRTC enumerateDevices label/deviceId masking JS (#276)."""
+    if _pv9_build_webrtc_device_mask_js is None:
+        return "(() => {})()"
+    return _pv9_build_webrtc_device_mask_js(enabled=bool(enabled))
+
+
+def search_unified_knowledge(
+    query: str,
+    *,
+    bookmarks: Optional[Sequence[Mapping[str, Any]]] = None,
+    reading_list: Optional[Sequence[Mapping[str, Any]]] = None,
+    notes: Any = None,
+    history: Optional[Sequence[Mapping[str, Any]]] = None,
+    limit: int = 20,
+) -> List[Dict[str, Any]]:
+    """Run federated search across bookmarks, reading list, notes, and history (#297)."""
+    if _UnifiedKnowledgeIndexCls is None:
+        return []
+    return list(
+        _UnifiedKnowledgeIndexCls().search(
+            query,
+            bookmarks=bookmarks,
+            reading_list=reading_list,
+            notes=notes,
+            history=history,
+            limit=limit,
+        )
+    )
+
+
+def render_unified_search_report(query: str, results: Sequence[Mapping[str, Any]]) -> Dict[str, str]:
+    """Format federated knowledge search results as text and CSP-locked HTML (#297)."""
+    if _hd_format_unified_search_text is not None and _hd_format_unified_search_html is not None:
+        return {
+            "text": _hd_format_unified_search_text(query, results),
+            "html": apply_strict_internal_csp(_hd_format_unified_search_html(query, results)),
+        }
+    return {"text": f"Search '{query}': {len(results)} result(s)", "html": render_diagnostics_page({"query": query})}
+
+
+def get_safe_page_transforms() -> Dict[str, Any]:
+    """Return declarative static page transforms catalog (#298)."""
+    return dict(_ux_SAFE_PAGE_TRANSFORMS)
+
+
+def build_safe_page_transform_js(name: str) -> str:
+    """Return static declarative JS for a safe page transform (#298)."""
+    if _ux_get_safe_page_transform_js is None:
+        raise RuntimeError("xeno_smart_ux module unavailable")
+    return _ux_get_safe_page_transform_js(name)
+
+
+def create_phishing_allowlist_store(path: str) -> Any:
+    """Create a persistent PhishingAllowlistStore (#79)."""
+    if _PhishingAllowlistStoreCls is None:
+        return None
+    return _PhishingAllowlistStoreCls(path)
+
+
+def read_host_http_stream_bounded(
+    response: Any,
+    max_bytes: int = 5 * 1024 * 1024,
+    chunk_size: int = 16384,
+    chunk_timeout_s: float = 10.0,
+) -> bytes:
+    """Read an HTTP response stream with strict byte and chunk timeout caps (#287)."""
+    if _sa_read_http_stream_bounded is None:
+        raise RuntimeError("xeno_security_audit module unavailable")
+    return _sa_read_http_stream_bounded(
+        response,
+        max_bytes=max_bytes,
+        chunk_size=chunk_size,
+        chunk_timeout_s=chunk_timeout_s,
+    )
+
+
+def get_tor_bridge_presets() -> Dict[str, Dict[str, Any]]:
+    """Return obfs4 and Snowflake Tor bridge presets (#73)."""
+    out: Dict[str, Dict[str, Any]] = {}
+    if _np_OBFS4_PRESET:
+        out["obfs4"] = dict(_np_OBFS4_PRESET)
+    if _np_SNOWFLAKE_PRESET:
+        out["snowflake"] = dict(_np_SNOWFLAKE_PRESET)
+    return out
+
+
+def build_tor_bridge_lines(
+    bridges: Sequence[str],
+    transport_bin_map: Optional[Mapping[str, str]] = None,
+) -> List[str]:
+    """Validate and format Tor bridge torrc lines (#73)."""
+    if _np_format_bridge_torrc_lines is None:
+        raise RuntimeError("xeno_network_profile module unavailable")
+    return list(_np_format_bridge_torrc_lines(bridges, transport_bin_map=transport_bin_map))
+
+
+def create_tor_lifecycle_manager(
+    profile_dir: str,
+    tor_binary: Optional[str] = None,
+    **kwargs: Any,
+) -> Any:
+    """Create a TorLifecycleManager for SHA-256 verified on-demand Tor (#72)."""
+    if _TorLifecycleManagerCls is None:
+        return None
+    return _TorLifecycleManagerCls(profile_dir, tor_binary=tor_binary, **kwargs)
+
+
+def compute_targeted_tab_update(tab: Mapping[str, Any], is_active: bool = False) -> Dict[str, Any]:
+    """Build a minimal single-tab visual patch avoiding full tab-strip rebuild (#82)."""
+    return {
+        "id": int(tab.get("id") or 0),
+        "title": str(tab.get("title") or tab.get("url") or "New Tab"),
+        "favicon_uri": str(tab.get("favicon_uri") or ""),
+        "playing_audio": bool(tab.get("playing_audio")),
+        "loading": bool(tab.get("loading")),
+        "muted": bool(tab.get("muted")),
+        "sleeping": bool(tab.get("sleeping")),
+        "active": bool(is_active),
+        "rebuild_strip": False,
+    }
+
+
+def detect_high_contrast_mode() -> bool:
+    """Detect Windows High-Contrast theme via SystemParametersInfoW (#88)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        class _HIGHCONTRASTW(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", ctypes.c_uint),
+                ("dwFlags", ctypes.c_uint),
+                ("lpszDefaultScheme", ctypes.c_wchar_p),
+            ]
+
+        hc = _HIGHCONTRASTW()
+        hc.cbSize = ctypes.sizeof(_HIGHCONTRASTW)
+        ok = ctypes.windll.user32.SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            hc.cbSize,
+            ctypes.byref(hc),
+            0,
+        )
+        return bool(ok) and bool(hc.dwFlags & HCF_HIGHCONTRASTON)
+    except Exception:
+        return False
+
+
+def apply_control_accessibility(
+    ctrl: Any,
+    name: str,
+    *,
+    tab_stop: bool = True,
+    tab_index: Optional[int] = None,
+) -> None:
+    """Assign AccessibleName, keyboard TabStop, and optional TabIndex safely (#88)."""
+    if ctrl is None:
+        return
+    try:
+        ctrl.AccessibleName = str(name)
+    except Exception:
+        pass
+    try:
+        ctrl.TabStop = bool(tab_stop)
+    except Exception:
+        pass
+    if tab_index is not None:
+        try:
+            ctrl.TabIndex = max(0, int(tab_index))
+        except Exception:
+            pass
+
+
+def compute_dpi_rescale_metrics(old_dpi_scale: float, new_dpi: int) -> Dict[str, Any]:
+    """Compute bounded chrome rescale metrics for WM_DPICHANGED / DpiChanged (#89)."""
+    old_s = max(1.0, float(old_dpi_scale or 1.0))
+    dpi_i = max(96, min(288, int(new_dpi or 96)))
+    new_s = round(max(1.0, min(3.0, dpi_i / 96.0)), 3)
+    ratio = new_s / old_s
+    return {
+        "old_scale": old_s,
+        "new_scale": new_s,
+        "new_dpi": dpi_i,
+        "ratio": ratio,
+        "changed": abs(new_s - old_s) >= 0.01,
+        "min_width": int(round(900 * new_s)),
+        "min_height": int(round(580 * new_s)),
+        "nav_height": int(round(44 * new_s)),
+        "top_tab_height": int(round(36 * new_s)),
+    }
+
+
+def perform_session_end_drain(
+    *,
+    save_sessions_fn: Any = None,
+    save_prefs_fn: Any = None,
+    burn_registry: Any = None,
+    watchdog: Any = None,
+    favicon_pool: Any = None,
+    logger: Any = None,
+    done_flag: Optional[List[bool]] = None,
+) -> Dict[str, Any]:
+    """Flush sessions, prefs, background workers, and ephemeral data on OS shutdown (#292)."""
+    if done_flag is not None and done_flag[0]:
+        return {"already_drained": True, "errors": []}
+    if done_flag is not None:
+        done_flag[0] = True
+    errors: List[str] = []
+    steps: List[str] = []
+    for label, fn in (
+        ("sessions", save_sessions_fn),
+        ("prefs", save_prefs_fn),
+        ("watchdog", getattr(watchdog, "stop", None) if watchdog is not None else None),
+        ("favicon_pool", getattr(favicon_pool, "shutdown", None) if favicon_pool is not None else None),
+        ("burn_registry", getattr(burn_registry, "burn", None) if burn_registry is not None else None),
+    ):
+        if callable(fn):
+            try:
+                fn()
+                steps.append(label)
+            except Exception as exc:
+                errors.append(f"{label}:{exc}")
+    if logger is not None and hasattr(logger, "info"):
+        try:
+            logger.info("session_end", {"steps": steps, "errors": errors})
+            steps.append("logger")
+        except Exception as exc:
+            errors.append(f"logger:{exc}")
+    return {"already_drained": False, "steps": steps, "errors": errors}
 
 
 def inspect_host_download(path: str, mime_type: str = "") -> Dict[str, Any]:
@@ -1119,9 +1809,12 @@ def render_speed_dial_ntp(
 ) -> str:
     """Render standalone Obsidian & Warm Brass Speed Dial HTML for ``xeno://newtab``."""
     if _pf_build_speed_dial_ntp_html is not None:
-        return _pf_build_speed_dial_ntp_html(bookmarks, stats=stats, recent_tabs=recent_tabs, theme=theme)
-    return (
-        "<!doctype html><html><body style='background:#0b0c0f;color:#f2ede4;font-family:sans-serif;padding:40px'>"
+        return apply_strict_internal_csp(
+            _pf_build_speed_dial_ntp_html(bookmarks, stats=stats, recent_tabs=recent_tabs, theme=theme)
+        )
+    return apply_strict_internal_csp(
+        "<!doctype html><html><head><meta charset='utf-8'></head>"
+        "<body style='background:#0b0c0f;color:#f2ede4;font-family:sans-serif;padding:40px'>"
         "<h1>XENO — New Tab</h1><p>xeno://newtab</p></body></html>"
     )
 
@@ -2027,6 +2720,8 @@ def match_shortcut(ctrl: bool, shift: bool, alt: bool, key_name: str) -> Optiona
             return "reading_list"
         if k == "E":
             return "domain_notes"
+        if k == "G":
+            return "domain_switcher"
         if k == "S":
             return "screenshot"
         if k == "O":
@@ -2383,6 +3078,13 @@ PALETTE_COMMANDS: List[Dict[str, str]] = [
     {"kind": "cmd", "id": "offline_reader", "label": "📖 Offline Vault Reader (P4 XL-Engine · xeno://offline · Rust Ctrl+Alt+R)", "keywords": "offline reader vault xl cache p4 ctrl+alt+r"},
     {"kind": "cmd", "id": "verify_integrity", "label": "🔐 Verify Host DLL/Module Integrity (SHA-256)", "keywords": "integrity sha256 manifest verify dll security"},
     {"kind": "cmd", "id": "privacy_summary", "label": "🛡 Privacy & Shield Toggles Summary", "keywords": "privacy cookie fingerprint burn ephemeral summary"},
+    {"kind": "cmd", "id": "domain_switcher", "label": "🌐 Quick Domain Tab Switcher (Ctrl+Shift+G)", "keywords": "domain switcher tabs group filter ctrl+shift+g"},
+    {"kind": "cmd", "id": "unified_search", "label": "🔎 Unified Knowledge Search (Bookmarks / List / Notes / History)", "keywords": "unified search knowledge bookmarks notes reading history"},
+    {"kind": "cmd", "id": "profiles_manager", "label": "👤 Profiles Manager (Multi-Profile)", "keywords": "profiles manager multi switch create"},
+    {"kind": "cmd", "id": "cold_start_report", "label": "⏱ Cold-Start Profiler & Telemetry Report", "keywords": "cold start profiler boot latency telemetry"},
+    {"kind": "cmd", "id": "crash_dumps", "label": "🧯 Crash Reports Ring-Buffer", "keywords": "crash dump ring buffer diagnostics logs"},
+    {"kind": "cmd", "id": "page_transforms", "label": "✨ Safe Page Transforms (Readable / Print / Outline)", "keywords": "page transform readable contrast sticky outline print"},
+    {"kind": "cmd", "id": "export_profile", "label": "📤 Export Portable Profile (.zip)", "keywords": "export portable profile zip backup migrate"},
 ]
 
 
@@ -2631,6 +3333,55 @@ def _run_unified_win32_host_sta(
         CoreWebView2EnvironmentOptions = None
 
     os.makedirs(profile_dir, exist_ok=True)
+    cold_start_profiler: Any = create_cold_start_profiler()
+    if cold_start_profiler is not None:
+        try:
+            cold_start_profiler.mark("init")
+        except Exception:
+            pass
+    try:
+        run_startup_cache_sweep(profile_dir)
+    except Exception:
+        pass
+    crash_ring: Any = None
+    json_logger: Any = None
+    ui_watchdog: Any = None
+    preview_favicon_pool: Any = None
+    typography_store: Any = None
+    identity_store: Any = None
+    domain_ua_store: Any = None
+    protocol_registry: Any = None
+    tab_mem_monitor: Any = None
+    profile_mgr: Any = None
+    bounce_detector: Any = None
+    phish_allowlist: Any = None
+    tor_mgr: Any = None
+    try:
+        crash_ring = create_crash_ring_buffer(os.path.join(profile_dir, "crashes"))
+        json_logger = create_structured_logger(os.path.join(profile_dir, "logs"))
+        ui_watchdog = create_ui_heartbeat_watchdog()
+        preview_favicon_pool = create_preview_favicon_pool()
+        typography_store = create_site_typography_store(os.path.join(profile_dir, "typography.json"))
+        identity_store = create_identity_profile_store(os.path.join(profile_dir, "identities.json"))
+        domain_ua_store = create_domain_ua_store(os.path.join(profile_dir, "domain_ua.json"))
+        protocol_registry = create_protocol_handler_registry(os.path.join(profile_dir, "protocol_handlers.json"))
+        tab_mem_monitor = create_tab_memory_watermark_monitor()
+        profile_mgr = create_profile_manager(os.path.dirname(profile_dir) or profile_dir)
+        bounce_detector = create_bounce_tracking_detector()
+        phish_allowlist = create_phishing_allowlist_store(os.path.join(profile_dir, "phishing_allowlist.json"))
+        tor_mgr = create_tor_lifecycle_manager(profile_dir)
+    except Exception as exc:
+        print(f"[xeno-host] v10 store init partial: {exc}", flush=True)
+    session_end_drained: List[bool] = [False]
+    high_contrast_active = detect_high_contrast_mode()
+    if high_contrast_active:
+        print("[xeno-host] High-contrast theme detected (#88)", flush=True)
+    _ = (identity_store, domain_ua_store, protocol_registry, tab_mem_monitor, profile_mgr, tor_mgr)
+    if cold_start_profiler is not None:
+        try:
+            cold_start_profiler.mark("stores")
+        except Exception:
+            pass
     host_prefs = load_host_prefs(profile_dir)
     try:
         from xeno_daily_driver import DailyDriverStore
@@ -3131,6 +3882,18 @@ def _run_unified_win32_host_sta(
     btn_sleep = make_btn("", 34, fg=c_muted, height=32, icon=_vec_bmp("sleep", COLOR_MUTED, 14))
     btn_hub = make_btn(" Hub", 76, fg=c_brass, height=32, icon=_vec_bmp("hub", COLOR_BRASS, 14))
     btn_jingle = make_btn("", 32, fg=c_brass, height=32, icon=_vec_bmp("music", COLOR_BRASS, 14))
+
+    for _tab_idx, (_a_ctrl, _a_name) in enumerate((
+        (btn_top_ws, "Switch Workspace"),
+        (btn_top_scroll_l, "Scroll Tabs Left"),
+        (btn_top_scroll_r, "Scroll Tabs Right"),
+        (btn_top_new_tab, "New Tab"),
+        (btn_sidebar, "Toggle Sidebar"),
+        (url_box, "Address Bar"),
+        (btn_star, "Bookmark Page"),
+        (btn_shield, "Adblock Shield"),
+    )):
+        apply_control_accessibility(_a_ctrl, _a_name, tab_stop=True, tab_index=_tab_idx)
 
     nav_left = [btn_sidebar, btn_back, btn_fwd, btn_reload, lock_pic]
     nav_right = [btn_zoom_badge, btn_star, btn_go, btn_cmdk, btn_shield, btn_split, btn_pip, btn_extract, btn_sleep, btn_hub, btn_jingle]
@@ -3807,7 +4570,9 @@ def _run_unified_win32_host_sta(
             "force_dark_origins": len(force_dark_origins),
             "profile_dir": profile_dir,
             "dpi_scale": round(float(dpi_scale), 2),
+            "high_contrast": bool(high_contrast_active),
             "gui_resources": collect_gui_resources(),
+            "memory_budget": collect_memory_budget(tab_count=sum(t_counts.values())),
         }
         return render_diagnostics_page(info_map)
 
@@ -4105,13 +4870,22 @@ def _run_unified_win32_host_sta(
         _fav_inflight[inflight_key] = [on_loaded] if on_loaded is not None else []
 
         def _worker() -> None:
-            png = fav_store.get_favicon_png(
-                url,
-                favicon_uri=favicon_uri,
-                size=px(16),
-                allow_google_s2=allow_s2,
-                allow_disk_cache=allow_disk,
-            )
+            png: Optional[bytes] = None
+            if preview_favicon_pool is not None and allow_disk and allow_s2 and not favicon_uri:
+                try:
+                    cached_bytes = preview_favicon_pool.get_cached(url)
+                    if cached_bytes is not None:
+                        png = cached_bytes
+                except Exception:
+                    png = None
+            if not png:
+                png = fav_store.get_favicon_png(
+                    url,
+                    favicon_uri=favicon_uri,
+                    size=px(16),
+                    allow_google_s2=allow_s2,
+                    allow_disk_cache=allow_disk,
+                )
 
             def _apply() -> None:
                 callbacks = _fav_inflight.pop(inflight_key, [])
@@ -4869,6 +5643,13 @@ def _run_unified_win32_host_sta(
             if w is not None and not w["panel"].IsDisposed:
                 _update_tab_widget_visual(w, tab, is_cur, ws_id, accent, len(tlist))
 
+    def _update_single_tab_ui(tab: Dict[str, Any]) -> Dict[str, Any]:
+        """Targeted single-tab chrome update avoiding full tab-strip rebuild (#82)."""
+        tid = int(tab.get("id") or 0)
+        idx = _index_of_tab_id(tid, current_ws[0])
+        _update_single_tab_widget(tab)
+        return compute_targeted_tab_update(tab, is_active=(idx >= 0 and idx == _cur_idx()))
+
     def refresh_sidebar_tabs() -> None:
         ws_id = current_ws[0]
         accent = _ws_accent_color(ws_id)
@@ -5119,6 +5900,13 @@ def _run_unified_win32_host_sta(
                     msg_o = onion_reason or "Navigation to .onion is blocked under this workspace network profile."
                     _ui_dispatch(eff_form, lambda m=msg_o: MessageBox.Show(m, "XENO Network Privacy", MessageBoxButtons.OK, MessageBoxIcon.Warning))
                     return
+                if bounce_detector is not None and req_uri.lower().startswith(("http://", "https://")):
+                    try:
+                        _b_orig = _site_origin(req_uri)
+                        if _b_orig:
+                            bounce_detector.record_redirect(_b_orig, _b_orig, had_user_interaction=False)
+                    except Exception:
+                        pass
                 if (
                     _gsub_shield is not None
                     and req_uri.lower().startswith(("http://", "https://"))
@@ -5126,7 +5914,8 @@ def _run_unified_win32_host_sta(
                 ):
                     try:
                         host_p = (urllib.parse.urlparse(req_uri).hostname or "").lower()
-                        if host_p and host_p not in phish_bypass_hosts:
+                        allowlisted = bool(phish_allowlist is not None and phish_allowlist.is_allowed(host_p))
+                        if host_p and host_p not in phish_bypass_hosts and not allowlisted:
                             verdict = _gsub_shield.check_url_phishing_shield(req_uri)
                             if verdict.get("blocked"):
                                 args.Cancel = True
@@ -5142,6 +5931,11 @@ def _run_unified_win32_host_sta(
                                     )
                                     if ans == DialogResult.Yes:
                                         phish_bypass_hosts.add(h_ph)
+                                        if phish_allowlist is not None:
+                                            try:
+                                                phish_allowlist.add(h_ph, reason="user_bypass")
+                                            except Exception:
+                                                pass
                                         try:
                                             if core is not None:
                                                 core.Navigate(u_ph)
@@ -5522,6 +6316,23 @@ def _run_unified_win32_host_sta(
                                 core.AddScriptToExecuteOnDocumentCreatedAsync(
                                     build_fingerprint_guard_script(True)
                                 )
+                        except Exception:
+                            pass
+                        try:
+                            core.AddScriptToExecuteOnDocumentCreatedAsync(build_host_referrer_policy_js())
+                        except Exception:
+                            pass
+                        try:
+                            core.AddScriptToExecuteOnDocumentCreatedAsync(
+                                build_host_webrtc_mask_js(enabled=bool(fingerprint_guard_enabled[0]))
+                            )
+                        except Exception:
+                            pass
+                        try:
+                            if typography_store is not None and initial_url:
+                                _typo_js = typography_store.build_js_for_origin(_site_origin(initial_url))
+                                if _typo_js:
+                                    core.AddScriptToExecuteOnDocumentCreatedAsync(_typo_js)
                         except Exception:
                             pass
                         try:
@@ -6860,6 +7671,20 @@ def _run_unified_win32_host_sta(
                     verify_integrity_interactive()
                 elif cid == "privacy_summary":
                     open_privacy_summary_dialog()
+                elif cid == "domain_switcher":
+                    open_domain_switcher_dialog()
+                elif cid == "unified_search":
+                    open_unified_search_dialog()
+                elif cid == "profiles_manager":
+                    open_profiles_manager_dialog()
+                elif cid == "cold_start_report":
+                    open_cold_start_dialog()
+                elif cid == "crash_dumps":
+                    open_crash_dumps_dialog()
+                elif cid == "page_transforms":
+                    open_page_transforms_dialog()
+                elif cid == "export_profile":
+                    export_portable_profile_interactive()
                 elif cid and cid.startswith("ws_"):
                     switch_workspace(cid[3:])
 
@@ -7040,6 +7865,136 @@ def _run_unified_win32_host_sta(
         burn_count = len(getattr(burn_registry, "registered", ())) if burn_registry is not None else 0
         report = render_privacy_toggles_report(host_prefs, ephemeral=False, burn_targets=burn_count)
         MessageBox.Show(report["text"], "XENO Privacy & Shield Summary", MessageBoxButtons.OK, MessageBoxIcon.Information)
+
+    def open_domain_switcher_dialog(_s: Any = None, _e: Any = None) -> None:
+        d = _dialog_form("XENO Quick Domain Switcher (Ctrl+Shift+G)", 680, 420)
+        qbox = TextBox()
+        qbox.Dock = DockStyle.Top
+        qbox.BackColor = c_bar
+        qbox.ForeColor = c_text
+        qbox.Font = f_mono
+        out = TextBox()
+        out.Multiline = True
+        out.ReadOnly = True
+        out.Dock = DockStyle.Fill
+        out.ScrollBars = ScrollBars.Vertical
+        out.BackColor = c_bg
+        out.ForeColor = c_text
+        out.Font = f_mono
+
+        def _refresh_groups(_s2: Any = None, _e2: Any = None) -> None:
+            flat = [
+                {"ws_id": wid, "idx": i, "title": str(t.get("title") or ""), "url": str(t.get("url") or "")}
+                for wid, tl in workspace_tabs.items()
+                for i, t in enumerate(tl)
+            ]
+            out.Text = render_domain_switcher_report(flat, query=str(qbox.Text or ""))
+
+        qbox.TextChanged += _refresh_groups
+        d.Controls.Add(out)
+        d.Controls.Add(qbox)
+        d.Shown += _refresh_groups
+        d.ShowDialog(form)
+
+    def open_unified_search_dialog(_s: Any = None, _e: Any = None) -> None:
+        d = _dialog_form("XENO Unified Knowledge Search", 720, 460)
+        qbox = TextBox()
+        qbox.Dock = DockStyle.Top
+        qbox.BackColor = c_bar
+        qbox.ForeColor = c_text
+        qbox.Font = f_mono
+        out = TextBox()
+        out.Multiline = True
+        out.ReadOnly = True
+        out.Dock = DockStyle.Fill
+        out.ScrollBars = ScrollBars.Vertical
+        out.BackColor = c_bg
+        out.ForeColor = c_text
+        out.Font = f_mono
+
+        def _run_search(_s2: Any = None, _e2: Any = None) -> None:
+            q = str(qbox.Text or "").strip()
+            bms = load_workspace_bookmarks(profile_dir, current_ws[0])
+            rlist = reading_list_store.list_items() if reading_list_store is not None and hasattr(reading_list_store, "list_items") else []
+            notes_map = domain_notes_store.list_notes() if domain_notes_store is not None and hasattr(domain_notes_store, "list_notes") else {}
+            hist = daily.list_history(limit=200) if daily is not None and hasattr(daily, "list_history") else []
+            hits = search_unified_knowledge(q, bookmarks=bms, reading_list=rlist, notes=notes_map, history=hist)
+            out.Text = render_unified_search_report(q, hits)["text"]
+
+        qbox.TextChanged += _run_search
+        d.Controls.Add(out)
+        d.Controls.Add(qbox)
+        d.Shown += _run_search
+        d.ShowDialog(form)
+
+    def open_profiles_manager_dialog(_s: Any = None, _e: Any = None) -> None:
+        profs = profile_mgr.list_profiles() if profile_mgr is not None else []
+        rep = render_profiles_summary_report(
+            profs,
+            active_profile=profile_name,
+            root_dir=str(getattr(profile_mgr, "root_dir", "") or ""),
+        )
+        MessageBox.Show(rep["text"], "XENO Profiles Manager", MessageBoxButtons.OK, MessageBoxIcon.Information)
+
+    def open_cold_start_dialog(_s: Any = None, _e: Any = None) -> None:
+        summary = cold_start_profiler.summary() if cold_start_profiler is not None else {"total_ms": 0.0, "phases": {}}
+        rep = render_cold_start_report(summary)
+        MessageBox.Show(rep["text"], "XENO Cold-Start Profiler", MessageBoxButtons.OK, MessageBoxIcon.Information)
+
+    def open_crash_dumps_dialog(_s: Any = None, _e: Any = None) -> None:
+        dumps = crash_ring.list_reports() if crash_ring is not None else []
+        ddir = os.path.join(profile_dir, "crashes")
+        rep = render_crash_dumps_report(dumps, dump_dir=ddir, max_files=10)
+        MessageBox.Show(rep["text"], "XENO Crash Reports Ring-Buffer", MessageBoxButtons.OK, MessageBoxIcon.Information)
+
+    def open_page_transforms_dialog(_s: Any = None, _e: Any = None) -> None:
+        transforms = get_safe_page_transforms()
+        if not transforms:
+            MessageBox.Show("No safe page transforms available.", "XENO Page Transforms", MessageBoxButtons.OK, MessageBoxIcon.Information)
+            return
+        d = _dialog_form("XENO Safe Page Transforms", 420, 320)
+        lb = ListBox()
+        lb.Dock = DockStyle.Fill
+        lb.BackColor = c_bg
+        lb.ForeColor = c_text
+        lb.Font = f_mono
+        names = list(transforms.keys())
+        for n in names:
+            lb.Items.Add(n)
+        if lb.Items.Count > 0:
+            lb.SelectedIndex = 0
+        btn = make_btn("Apply Transform", 140, fg=c_emerald, height=30)
+        btn.Dock = DockStyle.Bottom
+
+        def _apply_tr(_s2: Any = None, _e2: Any = None) -> None:
+            sel = lb.SelectedIndex
+            if 0 <= sel < len(names):
+                core = _active_core()
+                if core is not None:
+                    try:
+                        core.ExecuteScriptAsync(build_safe_page_transform_js(names[sel]))
+                    except Exception:
+                        pass
+                d.Close()
+
+        btn.Click += _apply_tr
+        lb.DoubleClick += _apply_tr
+        d.Controls.Add(lb)
+        d.Controls.Add(btn)
+        d.ShowDialog(form)
+
+    def export_portable_profile_interactive(_s: Any = None, _e: Any = None) -> None:
+        try:
+            out_zip = os.path.join(profile_dir, f"xeno_profile_export_{int(time.time())}.zip")
+            res = export_host_portable_profile(profile_dir, out_zip, include_vault=False)
+            MessageBox.Show(
+                f"Exported portable profile to:\n{out_zip}\nFiles: {res.get('file_count', 0)}",
+                "XENO Export Portable Profile",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information,
+            )
+        except Exception as exc:
+            MessageBox.Show(str(exc), "XENO Export Portable Profile", MessageBoxButtons.OK, MessageBoxIcon.Warning)
 
     def export_diagnostics_interactive(_s: Any = None, _e: Any = None) -> None:
         if _diag_export_zip is None:
@@ -7761,13 +8716,18 @@ def _run_unified_win32_host_sta(
             dups = _pf_find_duplicate_tabs(all_tab_dicts) if _pf_find_duplicate_tabs is not None else []
             dup_count = sum(max(0, len(g) - 1) for g in dups)
             gui_res = collect_gui_resources()
+            mem_budget = collect_memory_budget(tab_count=len(all_tab_dicts))
             if gui_res.get("supported"):
                 gui_txt = f"   ·   GDI: {gui_res['gdi_objects']}   ·   USER: {gui_res['user_objects']}"
             else:
                 gui_txt = "   ·   GDI/USER: n/a"
+            budget_txt = (
+                f"   ·   Budget: {mem_budget.get('rss_mb', 0.0):.1f}/{mem_budget.get('budget_mb', 150.0):.0f} MB"
+                f" [{'OK' if mem_budget.get('within_budget', True) else 'OVER'}]"
+            )
             lbl_mem.Text = (
                 f"Tabs: {len(all_tab_dicts)}   ·   Est. RAM: {total_mb:.1f} MB   ·   "
-                f"Duplicate tabs: {dup_count}{gui_txt}"
+                f"Duplicate tabs: {dup_count}{gui_txt}{budget_txt}"
             )
 
         def _dedupe(_s2: Any = None, _e2: Any = None) -> None:
@@ -10775,6 +11735,8 @@ def _run_unified_win32_host_sta(
             open_reading_list_dialog()
         elif action == "domain_notes":
             open_domain_notes_dialog()
+        elif action == "domain_switcher":
+            open_domain_switcher_dialog()
         elif action == "task_manager":
             open_task_manager_dialog()
         elif action == "screenshot":
@@ -10900,7 +11862,7 @@ def _run_unified_win32_host_sta(
             auto_sleep_timer.Dispose()
         except Exception:
             pass
-        for _tmr_fixed in (_refresh_timer, find_timer):
+        for _tmr_fixed in (_refresh_timer, find_timer, heartbeat_timer):
             try:
                 _tmr_fixed.Stop()
                 _tmr_fixed.Dispose()
@@ -11018,6 +11980,18 @@ def _run_unified_win32_host_sta(
             _save_all_sessions(clean_exit=False)
         except Exception:
             pass
+        if cold_start_profiler is not None:
+            try:
+                cold_start_profiler.mark("shown")
+            except Exception:
+                pass
+        if ui_watchdog is not None:
+            try:
+                ui_watchdog.start()
+                ui_watchdog.beat()
+                heartbeat_timer.Start()
+            except Exception:
+                pass
         # DPI/window settling can happen after Shown: re-run the header layout a couple of times.
         for delay in (150, 600):
             _t = Timer()
@@ -11040,13 +12014,74 @@ def _run_unified_win32_host_sta(
             _t.Start()
             layout_timers.append(_t)
 
+    heartbeat_timer = Timer()
+    heartbeat_timer.Interval = 150
+
+    def _on_heartbeat_tick(_s: Any = None, _e: Any = None) -> None:
+        if ui_watchdog is not None:
+            try:
+                ui_watchdog.beat()
+            except Exception:
+                pass
+
+    heartbeat_timer.Tick += _on_heartbeat_tick
+
+    def _on_dpi_changed(_s: Any, e: Any) -> None:
+        nonlocal dpi_scale
+        try:
+            new_dpi = int(getattr(e, "DeviceDpiNew", 0) or getattr(form, "DeviceDpi", 96) or 96)
+            metrics = compute_dpi_rescale_metrics(dpi_scale, new_dpi)
+            if not metrics["changed"]:
+                return
+            dpi_scale = float(metrics["new_scale"])
+            form.MinimumSize = Size(metrics["min_width"], metrics["min_height"])
+            _sync_top_panel_height()
+            _resize_url_box()
+            refresh_sidebar_tabs()
+        except Exception:
+            pass
+
+    def _on_session_ending(_s: Any, _e: Any) -> None:
+        perform_session_end_drain(
+            save_sessions_fn=lambda: _save_all_sessions(clean_exit=True),
+            save_prefs_fn=lambda: save_host_prefs(profile_dir, host_prefs),
+            burn_registry=burn_registry,
+            watchdog=ui_watchdog,
+            favicon_pool=preview_favicon_pool,
+            logger=json_logger,
+            done_flag=session_end_drained,
+        )
+
+    _sys_events_cls: Any = None
+    try:
+        from Microsoft.Win32 import SystemEvents as _SysEvents
+        _SysEvents.SessionEnding += _on_session_ending
+        _sys_events_cls = _SysEvents
+    except Exception:
+        pass
+    try:
+        form.DpiChanged += _on_dpi_changed
+    except Exception:
+        pass
+
     def _on_closed(_s: Any, _e: Any) -> None:
+        if _sys_events_cls is not None:
+            try:
+                _sys_events_cls.SessionEnding -= _on_session_ending
+            except Exception:
+                pass
         if history_sqlite_holder[0] is not None:
             try:
                 history_sqlite_holder[0].close()
             except Exception:
                 pass
             history_sqlite_holder[0] = None
+        perform_session_end_drain(
+            watchdog=ui_watchdog,
+            favicon_pool=preview_favicon_pool,
+            logger=json_logger,
+            done_flag=session_end_drained,
+        )
         if burn_registry is not None:
             try:
                 burn_registry.burn()

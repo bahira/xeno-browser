@@ -103,7 +103,9 @@
     "xeno_diagnostics_export.py",
     "xeno_offline_reader.py",
     "xeno_privacy_v9.py",
-    "xeno_host_dialogs.py"
+    "xeno_host_dialogs.py",
+    "xeno_telemetry_v10.py",
+    "xeno_ux_v10.py"
   ],
   "v8_tests": [
     "tests/test_adblock_v2.py",
@@ -130,6 +132,13 @@
     "tests/test_host_dialogs_and_ci.py",
     "tests/test_xl_v9_engine.py",
     "tests/test_v9_integration.py",
+    "tests/test_parity_contract.py"
+  ],
+  "v10_tests": [
+    "tests/test_v10_reliability_and_mcp.py",
+    "tests/test_v10_privacy_and_ux.py",
+    "tests/test_v10_ci_budgets_and_golden.py",
+    "tests/test_v10_integration.py",
     "tests/test_parity_contract.py"
   ]
 }
