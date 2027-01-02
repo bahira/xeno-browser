@@ -23,7 +23,7 @@ import socket
 import ssl
 import urllib.parse
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 HONEST_TOR_WARNING = (
     "Tor provides onion routing and anti-leak protection (not full anonymity). "
@@ -576,3 +576,257 @@ def detect_warp(probe_ports: Sequence[int] = (40000,)) -> Dict[str, Any]:
         "cli_path": cli_path,
         "warning": "Cloudflare WARP is a VPN proxy (not Tor anonymity); cloudflared is NOT a VPN.",
     }
+
+
+# ---------------------------------------------------------------------------
+# Tor Live ControlPort Client, Tracking Parameter Stripper & GPC Headers
+# ---------------------------------------------------------------------------
+
+GLOBAL_PRIVACY_CONTROL_HEADER: Tuple[str, str] = ("Sec-GPC", "1")
+
+TRACKING_PARAM_PREFIXES: Tuple[str, ...] = ("utm_",)
+TRACKING_PARAM_EXACT: FrozenSet[str] = frozenset({
+    "fbclid",
+    "gclid",
+    "dclid",
+    "msclkid",
+    "mc_eid",
+    "yclid",
+    "igshid",
+    "si",
+    "ref_src",
+    "_hsenc",
+    "_hsmi",
+    "spm",
+})
+
+_MAX_CONTROL_REPLY_LINES = 5000
+_MAX_CONTROL_REPLY_BYTES = 1024 * 1024
+
+
+def build_privacy_headers(enable_gpc: bool = True, *, enable_dnt: bool = False) -> Dict[str, str]:
+    """Return privacy opt-out HTTP request headers (Global Privacy Control / DNT)."""
+    headers: Dict[str, str] = {}
+    if enable_gpc:
+        key, val = GLOBAL_PRIVACY_CONTROL_HEADER
+        headers[key] = val
+    if enable_dnt:
+        headers["DNT"] = "1"
+    return headers
+
+
+def is_valid_onion_host(host: str) -> bool:
+    """Return True if ``host`` is a valid strict v3 ``.onion`` hostname."""
+    if not isinstance(host, str):
+        return False
+    raw = host.strip().lower().rstrip(".")
+    if not raw or _CTRL_OR_WS_RE.search(raw) or "/" in raw or ":" in raw:
+        return False
+    if not raw.endswith(".onion"):
+        return False
+    label = raw[:-6].rsplit(".", 1)[-1]
+    return bool(_ONION_V3_LABEL_RE.match(label))
+
+
+def strip_tracking_params(url: str) -> Tuple[str, List[str]]:
+    """Strip known marketing/tracking query parameters from an HTTP(S) URL.
+
+    Returns ``(cleaned_url, stripped_param_names)``. Safe on malformed or non-HTTP URLs.
+    """
+    if not isinstance(url, str):
+        return "", []
+    if not url or _CTRL_LINE_RE.search(url):
+        return url, []
+    try:
+        split = urllib.parse.urlsplit(url)
+    except ValueError:
+        return url, []
+    if split.scheme.lower() not in ("http", "https") or not split.query:
+        return url, []
+
+    pairs = urllib.parse.parse_qsl(split.query, keep_blank_values=True)
+    kept: List[Tuple[str, str]] = []
+    removed: List[str] = []
+    for key, val in pairs:
+        low_key = key.lower()
+        if low_key in TRACKING_PARAM_EXACT or low_key.startswith(TRACKING_PARAM_PREFIXES):
+            removed.append(key)
+        else:
+            kept.append((key, val))
+
+    if not removed:
+        return url, []
+
+    new_query = urllib.parse.urlencode(kept, doseq=False)
+    cleaned = urllib.parse.urlunsplit((split.scheme, split.netloc, split.path, new_query, split.fragment))
+    return cleaned, removed
+
+
+class TorControlError(RuntimeError):
+    """Raised on Tor ControlPort connection, protocol, or authentication errors."""
+
+
+class TorControlClient:
+    """Pure-Python TCP client for Tor's ControlPort (e.g., ``127.0.0.1:9051``)."""
+
+    def __init__(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 9051,
+        *,
+        timeout: float = 5.0,
+        password: Optional[str] = None,
+        cookie_path: Optional[str] = None,
+    ) -> None:
+        clean_host = _reject_ctrl_line(host, "host").strip()
+        if not clean_host:
+            raise ValueError("Tor ControlPort host must be non-empty")
+        self.host = clean_host
+        self.port = _validate_port(port, "port", allow_zero=False)
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+            raise ValueError("timeout must be a positive number")
+        self.timeout = float(timeout)
+        if password is not None:
+            _reject_ctrl_line(password, "password")
+        self._password = password
+        self._cookie_path = cookie_path
+        self._sock: Optional[socket.socket] = None
+        self._buf = bytearray()
+
+    @property
+    def is_connected(self) -> bool:
+        return self._sock is not None
+
+    def connect(self) -> None:
+        if self._sock is not None:
+            return
+        try:
+            sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
+            sock.settimeout(self.timeout)
+            self._sock = sock
+            self._buf.clear()
+        except OSError as exc:
+            raise TorControlError(f"Failed to connect to Tor ControlPort {self.host}:{self.port}: {exc}") from exc
+
+    def close(self) -> None:
+        sock = self._sock
+        self._sock = None
+        self._buf.clear()
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def __enter__(self) -> "TorControlClient":
+        self.connect()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def _readline(self) -> str:
+        assert self._sock is not None
+        while True:
+            nl = self._buf.find(b"\n")
+            if nl != -1:
+                raw_line = bytes(self._buf[: nl + 1])
+                del self._buf[: nl + 1]
+                return raw_line.rstrip(b"\r\n").decode("utf-8", errors="replace")
+            if len(self._buf) > _MAX_CONTROL_REPLY_BYTES:
+                raise TorControlError("Tor ControlPort response exceeded maximum size")
+            try:
+                chunk = self._sock.recv(4096)
+            except OSError as exc:
+                raise TorControlError(f"Tor ControlPort read failed: {exc}") from exc
+            if not chunk:
+                raise TorControlError("Tor ControlPort closed connection unexpectedly")
+            self._buf.extend(chunk)
+
+    def _send_command(self, command: str) -> List[str]:
+        clean_cmd = _reject_ctrl_line(command, "command").strip()
+        if not clean_cmd:
+            raise ValueError("ControlPort command must be non-empty")
+        if self._sock is None:
+            self.connect()
+        assert self._sock is not None
+        try:
+            self._sock.sendall((clean_cmd + "\r\n").encode("utf-8"))
+        except OSError as exc:
+            raise TorControlError(f"Tor ControlPort write failed: {exc}") from exc
+
+        lines: List[str] = []
+        in_data_block = False
+        total_bytes = 0
+        while True:
+            line = self._readline()
+            total_bytes += len(line)
+            if len(lines) >= _MAX_CONTROL_REPLY_LINES or total_bytes > _MAX_CONTROL_REPLY_BYTES:
+                raise TorControlError("Tor ControlPort reply exceeded safety limit")
+            lines.append(line)
+            if in_data_block:
+                if line == ".":
+                    in_data_block = False
+                continue
+            if len(line) >= 4 and line[:3].isdigit():
+                sep = line[3]
+                if sep == " ":
+                    break
+                if sep == "+":
+                    in_data_block = True
+                    continue
+                if sep == "-":
+                    continue
+            # Single malformed line fallback
+            break
+        return lines
+
+    @staticmethod
+    def _ensure_ok(lines: Sequence[str], action: str) -> None:
+        if not lines or not lines[-1].startswith("250 "):
+            detail = lines[-1] if lines else "<empty reply>"
+            raise TorControlError(f"Tor ControlPort {action} failed: {detail}")
+
+    def authenticate(
+        self,
+        password: Optional[str] = None,
+        cookie_path: Optional[str] = None,
+    ) -> bool:
+        cpath = cookie_path if cookie_path is not None else self._cookie_path
+        pwd = password if password is not None else self._password
+
+        if cpath:
+            try:
+                with open(cpath, "rb") as fh:
+                    cookie_bytes = fh.read(33)
+            except OSError as exc:
+                raise TorControlError(f"Failed to read Tor control cookie: {exc}") from exc
+            cmd = format_control_auth_command(cookie_bytes).rstrip("\r\n")
+        elif pwd is not None:
+            _reject_ctrl_line(pwd, "password")
+            escaped = pwd.replace("\\", "\\\\").replace('"', '\\"')
+            cmd = f'AUTHENTICATE "{escaped}"'
+        else:
+            cmd = "AUTHENTICATE"
+
+        lines = self._send_command(cmd)
+        self._ensure_ok(lines, "AUTHENTICATE")
+        return True
+
+    def signal_newnym(self) -> bool:
+        lines = self._send_command("SIGNAL NEWNYM")
+        self._ensure_ok(lines, "SIGNAL NEWNYM")
+        return True
+
+    def get_bootstrap_status(self) -> Dict[str, Any]:
+        lines = self._send_command("GETINFO status/bootstrap-phase")
+        self._ensure_ok(lines, "GETINFO status/bootstrap-phase")
+        for line in lines:
+            if "BOOTSTRAP" in line or "status/bootstrap-phase=" in line:
+                return parse_bootstrap_phase(line)
+        return parse_bootstrap_phase("")
+
+    def get_circuit_status(self) -> List[Dict[str, Any]]:
+        lines = self._send_command("GETINFO circuit-status")
+        self._ensure_ok(lines, "GETINFO circuit-status")
+        return parse_circuit_status(lines)
