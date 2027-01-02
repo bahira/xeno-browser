@@ -80,6 +80,7 @@ int xw2_create_tab_ex(
     xw2_audio_cb on_audio,
     xw2_str_cb on_status,
     xw2_perm_cb on_permission,
+    xw2_str_cb on_favicon,
     void *ctx
 );
 void xw2_tab_set_bounds(void *ctrl_ptr, int x, int y, int w, int h);
@@ -98,6 +99,7 @@ int xw2_tab_capture_png(void *wv_ptr, const wchar_t *path);
 void xw2_tab_set_muted(void *wv_ptr, int muted);
 void xw2_tab_is_playing_audio(void *wv_ptr, int *is_playing);
 void xw2_tab_exec_script(void *wv_ptr, const wchar_t *js);
+void xw2_tab_add_doc_script(void *wv_ptr, const wchar_t *js);
 void xw2_tab_open_devtools(void *wv_ptr);
 void xw2_tab_close(void *ctrl_ptr, void *wv_ptr);
 void xw2_env_release(void *env_ptr);

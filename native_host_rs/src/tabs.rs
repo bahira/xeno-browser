@@ -19,6 +19,80 @@ pub struct Tab {
     pub crash_timestamps: Vec<u64>,
     pub can_go_back: bool,
     pub can_go_forward: bool,
+    pub favicon_uri: String,
+}
+
+const FAVICON_URI_MAX_LEN: usize = 2048;
+
+const FAVICON_PALETTE: [u32; 8] = [
+    0x7DC9F2, // Brass (BGR: #F2C97D)
+    0xF8BD38, // Cyan (#38BDF8)
+    0x99D334, // Emerald (#34D399)
+    0x5E3FF4, // Rose (#F43F5E)
+    0xFA8BA7, // Violet (#A78BFA)
+    0x24BFFB, // Amber (#FBBF24)
+    0xA6B814, // Teal (#14B8A6)
+    0xF16663, // Indigo (#6366F1)
+];
+
+/// Validates a WebView2 `FaviconUri` string before storing it on tab state.
+/// Allows only `https://`, `http://`, and `data:image/` URIs without control characters.
+pub fn sanitize_favicon_uri(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > FAVICON_URI_MAX_LEN {
+        return None;
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.starts_with("https://")
+        || low.starts_with("http://")
+        || low.starts_with("data:image/png;")
+        || low.starts_with("data:image/jpeg;")
+        || low.starts_with("data:image/jpg;")
+        || low.starts_with("data:image/webp;")
+        || low.starts_with("data:image/x-icon;")
+        || low.starts_with("data:image/vnd.microsoft.icon;")
+        || low.starts_with("data:image/gif;")
+    {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Returns a crisp uppercase monogram character for a tab's 14x14 favicon pill fallback.
+pub fn favicon_monogram(title: &str, url: &str) -> char {
+    if let Some(host) = crate::store::extract_host(url) {
+        let bare = host.strip_prefix("www.").unwrap_or(&host);
+        if let Some(ch) = bare.chars().find(|c| c.is_ascii_alphanumeric()) {
+            return ch.to_ascii_uppercase();
+        }
+    }
+    if let Some(ch) = title.chars().find(|c| c.is_ascii_alphanumeric()) {
+        return ch.to_ascii_uppercase();
+    }
+    'X'
+}
+
+/// Deterministic Win32 COLORREF (0x00BBGGRR) for a tab's rounded favicon pill.
+pub fn favicon_pill_color(url: &str, title: &str, favicon_uri: &str) -> u32 {
+    let seed = crate::store::extract_host(url)
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| {
+            if !favicon_uri.is_empty() {
+                favicon_uri.to_owned()
+            } else {
+                title.to_owned()
+            }
+        });
+    let mut hash: u32 = 0x811C_9DC5;
+    for b in seed.bytes() {
+        hash ^= u32::from(b.to_ascii_lowercase());
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    FAVICON_PALETTE[(hash as usize) % FAVICON_PALETTE.len()]
 }
 
 /// Returns `true` when an auto-reload after a renderer crash is allowed
@@ -157,6 +231,7 @@ impl TabStrip {
                 crash_timestamps: Vec::new(),
                 can_go_back: false,
                 can_go_forward: false,
+                favicon_uri: String::new(),
             },
         );
         if switch {
@@ -201,6 +276,12 @@ impl TabStrip {
         if let Some(tab) = self.tabs.get_mut(idx) {
             tab.can_go_back = can_back;
             tab.can_go_forward = can_fwd;
+        }
+    }
+
+    pub fn set_favicon_uri(&mut self, idx: usize, uri: &str) {
+        if let Some(tab) = self.tabs.get_mut(idx) {
+            tab.favicon_uri = sanitize_favicon_uri(uri).unwrap_or_default();
         }
     }
 
@@ -800,5 +881,50 @@ mod tests {
         assert_eq!(strip.tabs()[0].id, pin_id);
         assert_eq!(strip.active_tab().unwrap().id, act_id);
         assert_eq!(strip.duplicate_count(), 0);
+    }
+
+    #[test]
+    fn sanitize_favicon_uri_allows_http_https_and_safe_image_data() {
+        assert_eq!(
+            sanitize_favicon_uri("https://github.com/favicon.ico"),
+            Some("https://github.com/favicon.ico".to_owned())
+        );
+        assert_eq!(
+            sanitize_favicon_uri("http://localhost:8080/icon.png"),
+            Some("http://localhost:8080/icon.png".to_owned())
+        );
+        assert!(sanitize_favicon_uri("data:image/png;base64,iVBOR").is_some());
+        assert!(sanitize_favicon_uri("javascript:alert(1)").is_none());
+        assert!(sanitize_favicon_uri("file:///C:/Windows/win.ini").is_none());
+        assert!(sanitize_favicon_uri("https://example.com/a\n.ico").is_none());
+        assert!(sanitize_favicon_uri("data:text/html,<script>").is_none());
+        assert!(sanitize_favicon_uri(&"a".repeat(FAVICON_URI_MAX_LEN + 1)).is_none());
+        assert!(sanitize_favicon_uri("").is_none());
+    }
+
+    #[test]
+    fn favicon_monogram_strips_www_and_falls_back_cleanly() {
+        assert_eq!(favicon_monogram("Ignored", "https://www.github.com/foo"), 'G');
+        assert_eq!(favicon_monogram("Docs", "https://developer.mozilla.org"), 'D');
+        assert_eq!(favicon_monogram("New Tab", "xeno://newtab"), 'N');
+        assert_eq!(favicon_monogram("***", "about:blank"), 'X');
+    }
+
+    #[test]
+    fn favicon_pill_color_is_deterministic_per_host() {
+        let c1 = favicon_pill_color("https://github.com/a", "A", "");
+        let c2 = favicon_pill_color("https://GITHUB.com/b", "B", "");
+        assert_eq!(c1, c2);
+        assert!(FAVICON_PALETTE.contains(&c1));
+    }
+
+    #[test]
+    fn set_favicon_uri_stores_valid_and_clears_invalid() {
+        let mut strip = TabStrip::new();
+        strip.add_tab("GitHub", "https://github.com", false, false, true);
+        strip.set_favicon_uri(0, "https://github.com/favicon.ico");
+        assert_eq!(strip.tabs()[0].favicon_uri, "https://github.com/favicon.ico");
+        strip.set_favicon_uri(0, "javascript:alert(1)");
+        assert!(strip.tabs()[0].favicon_uri.is_empty());
     }
 }

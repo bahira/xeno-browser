@@ -400,6 +400,7 @@ typedef struct {
     xw2_audio_cb on_audio;
     xw2_str_cb on_status;
     xw2_perm_cb on_permission;
+    xw2_str_cb on_favicon;
 } xw2_tab_sink;
 
 typedef struct {
@@ -1097,6 +1098,76 @@ static ICoreWebView2PermissionRequestedEventHandlerVtbl g_perm_vtbl = {
     perm_qi, perm_addref, perm_release, perm_invoke,
 };
 
+/* ---------------- FaviconChanged handler (ICoreWebView2_15) ---------------- */
+
+typedef struct {
+    ICoreWebView2FaviconChangedEventHandler iface;
+    LONG ref;
+    xw2_tab_sink sink;
+} xw2_favicon_handler;
+
+static HRESULT STDMETHODCALLTYPE fav_qi(
+    ICoreWebView2FaviconChangedEventHandler *self,
+    REFIID riid,
+    void **ppv
+) {
+    if (!ppv) return E_POINTER;
+    *ppv = NULL;
+    if (IsEqualIID(riid, &IID_IUnknown)) {
+        *ppv = self;
+        self->lpVtbl->AddRef(self);
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE fav_addref(ICoreWebView2FaviconChangedEventHandler *self) {
+    return (ULONG)InterlockedIncrement(&((xw2_favicon_handler *)self)->ref);
+}
+
+static ULONG STDMETHODCALLTYPE fav_release(ICoreWebView2FaviconChangedEventHandler *self) {
+    xw2_favicon_handler *h = (xw2_favicon_handler *)self;
+    LONG r = InterlockedDecrement(&h->ref);
+    if (r == 0) free(h);
+    return (ULONG)r;
+}
+
+static void xw2_emit_favicon_uri(ICoreWebView2_15 *wv15, const xw2_tab_sink *sink) {
+    if (!wv15 || !sink || !sink->on_favicon) return;
+    LPWSTR wuri = NULL;
+    if (SUCCEEDED(ICoreWebView2_15_get_FaviconUri(wv15, &wuri))) {
+        char *u8 = NULL;
+        size_t len = 0u;
+        if (wuri && wuri[0] != L'\0' && xw2_utf16_to_utf8(wuri, &u8, &len) && u8) {
+            sink->on_favicon(sink->ctx, sink->tab_id, (const uint8_t *)u8, len);
+            free(u8);
+        } else {
+            sink->on_favicon(sink->ctx, sink->tab_id, (const uint8_t *)"", 0u);
+        }
+        if (wuri) CoTaskMemFree(wuri);
+    }
+}
+
+static HRESULT STDMETHODCALLTYPE fav_invoke(
+    ICoreWebView2FaviconChangedEventHandler *self,
+    ICoreWebView2 *sender,
+    IUnknown *args
+) {
+    (void)args;
+    xw2_favicon_handler *h = (xw2_favicon_handler *)self;
+    if (!sender || !h->sink.on_favicon) return S_OK;
+    ICoreWebView2_15 *wv15 = NULL;
+    if (SUCCEEDED(ICoreWebView2_QueryInterface(sender, &IID_ICoreWebView2_15, (void **)&wv15)) && wv15) {
+        xw2_emit_favicon_uri(wv15, &h->sink);
+        ICoreWebView2_15_Release(wv15);
+    }
+    return S_OK;
+}
+
+static ICoreWebView2FaviconChangedEventHandlerVtbl g_favicon_vtbl = {
+    fav_qi, fav_addref, fav_release, fav_invoke,
+};
+
 /* ---------------- Controller completed handler ---------------- */
 
 typedef struct {
@@ -1273,6 +1344,22 @@ static HRESULT STDMETHODCALLTYPE ctrl_invoke(
             }
         }
 
+        if (h->sink.on_favicon) {
+            ICoreWebView2_15 *wv15 = NULL;
+            if (SUCCEEDED(ICoreWebView2_QueryInterface(wv, &IID_ICoreWebView2_15, (void **)&wv15)) && wv15) {
+                xw2_favicon_handler *fh = (xw2_favicon_handler *)calloc(1, sizeof(*fh));
+                if (fh) {
+                    fh->iface.lpVtbl = &g_favicon_vtbl;
+                    fh->ref = 1;
+                    fh->sink = h->sink;
+                    ICoreWebView2_15_add_FaviconChanged(wv15, &fh->iface, &tok);
+                    fh->iface.lpVtbl->Release(&fh->iface);
+                }
+                xw2_emit_favicon_uri(wv15, &h->sink);
+                ICoreWebView2_15_Release(wv15);
+            }
+        }
+
         for (size_t i = 0u; i < sizeof(XW2_AD_PATTERNS) / sizeof(XW2_AD_PATTERNS[0]); i++) {
             ICoreWebView2_AddWebResourceRequestedFilter(
                 wv, XW2_AD_PATTERNS[i], COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
@@ -1389,6 +1476,7 @@ int xw2_create_tab_ex(
     xw2_audio_cb on_audio,
     xw2_str_cb on_status,
     xw2_perm_cb on_permission,
+    xw2_str_cb on_favicon,
     void *ctx
 ) {
     if (!env_ptr || !hwnd_ptr) return -1;
@@ -1411,6 +1499,7 @@ int xw2_create_tab_ex(
     ch->sink.on_audio = on_audio;
     ch->sink.on_status = on_status;
     ch->sink.on_permission = on_permission;
+    ch->sink.on_favicon = on_favicon;
     ch->bounds.left = x;
     ch->bounds.top = y;
     ch->bounds.right = x + (w > 1 ? w : 1);
@@ -1470,7 +1559,7 @@ int xw2_create_tab(
     return xw2_create_tab_ex(
         env_ptr, hwnd_ptr, tab_id, initial_url, x, y, w, h, visible, 0,
         on_ready, on_title, on_source, on_new_win, on_blocked, on_loading,
-        NULL, NULL, NULL, NULL, NULL, ctx
+        NULL, NULL, NULL, NULL, NULL, NULL, ctx
     );
 }
 
@@ -1628,6 +1717,11 @@ void xw2_tab_is_playing_audio(void *wv_ptr, int *is_playing) {
 void xw2_tab_exec_script(void *wv_ptr, const wchar_t *js) {
     if (!wv_ptr || !js || js[0] == L'\0') return;
     ICoreWebView2_ExecuteScript((ICoreWebView2 *)wv_ptr, js, NULL);
+}
+
+void xw2_tab_add_doc_script(void *wv_ptr, const wchar_t *js) {
+    if (!wv_ptr || !js || js[0] == L'\0') return;
+    ICoreWebView2_AddScriptToExecuteOnDocumentCreated((ICoreWebView2 *)wv_ptr, js, NULL);
 }
 
 void xw2_tab_open_devtools(void *wv_ptr) {

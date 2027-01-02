@@ -11,6 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const DEFAULT_SEARCH_ENGINE: &str = "https://www.google.com/search?q={q}";
 pub const DEFAULT_HOMEPAGE: &str = "xeno://newtab";
 pub const DEFAULT_AUTO_SLEEP_MINUTES: u32 = 15;
+pub const DEFAULT_COOKIE_AUTO_REJECT: bool = true;
+pub const DEFAULT_FINGERPRINT_GUARD: bool = false;
 pub const DEFAULT_NEVER_SLEEP_HOSTS: [&str; 5] = [
     "localhost",
     "127.0.0.1",
@@ -60,6 +62,8 @@ pub struct ShellSettings {
     pub search_engine: String,
     pub homepage: String,
     pub auto_sleep_minutes: u32,
+    pub cookie_auto_reject: bool,
+    pub fingerprint_guard: bool,
 }
 
 impl Default for ShellSettings {
@@ -68,7 +72,17 @@ impl Default for ShellSettings {
             search_engine: DEFAULT_SEARCH_ENGINE.to_owned(),
             homepage: DEFAULT_HOMEPAGE.to_owned(),
             auto_sleep_minutes: DEFAULT_AUTO_SLEEP_MINUTES,
+            cookie_auto_reject: DEFAULT_COOKIE_AUTO_REJECT,
+            fingerprint_guard: DEFAULT_FINGERPRINT_GUARD,
         }
+    }
+}
+
+fn parse_setting_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
     }
 }
 
@@ -1046,6 +1060,16 @@ impl ShellStore {
                             settings.auto_sleep_minutes = m.clamp(0, 240);
                         }
                     }
+                    "cookie_auto_reject" => {
+                        if let Some(b) = parse_setting_bool(&val) {
+                            settings.cookie_auto_reject = b;
+                        }
+                    }
+                    "fingerprint_guard" => {
+                        if let Some(b) = parse_setting_bool(&val) {
+                            settings.fingerprint_guard = b;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1055,10 +1079,12 @@ impl ShellStore {
 
     pub fn save_settings(&self) {
         let buf = format!(
-            "search_engine\t{}\nhomepage\t{}\nauto_sleep_minutes\t{}\n",
+            "search_engine\t{}\nhomepage\t{}\nauto_sleep_minutes\t{}\ncookie_auto_reject\t{}\nfingerprint_guard\t{}\n",
             esc_field(&self.settings.search_engine),
             esc_field(&self.settings.homepage),
             self.settings.auto_sleep_minutes,
+            u8::from(self.settings.cookie_auto_reject),
+            u8::from(self.settings.fingerprint_guard),
         );
         let _ = atomic_write(&self.root.join("settings.tsv"), &buf);
     }
@@ -1468,5 +1494,48 @@ mod tests {
         assert_eq!(permission_kind_label(4), "Notifications");
         assert_eq!(permission_kind_label(15), "Loopback Network");
         assert_eq!(permission_kind_label(999), "Unknown Permission");
+    }
+
+    #[test]
+    fn settings_privacy_toggles_default_and_backwards_compat() {
+        let dir = std::env::temp_dir().join(format!("xeno_rs_store_v9_legacy_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("settings.tsv"),
+            "search_engine\thttps://duckduckgo.com/?q={q}\nhomepage\thttps://example.com\nauto_sleep_minutes\t20\n",
+        )
+        .unwrap();
+        let s = ShellStore::load(dir.clone());
+        assert!(s.settings.cookie_auto_reject);
+        assert!(!s.settings.fingerprint_guard);
+        assert_eq!(s.settings.auto_sleep_minutes, 20);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_privacy_toggles_roundtrip_and_reject_garbage_bools() {
+        let dir = std::env::temp_dir().join(format!("xeno_rs_store_v9_priv_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut s = ShellStore::load(dir.clone());
+        assert!(s.settings.cookie_auto_reject);
+        assert!(!s.settings.fingerprint_guard);
+        s.settings.cookie_auto_reject = false;
+        s.settings.fingerprint_guard = true;
+        s.save_settings();
+
+        let s2 = ShellStore::load(dir.clone());
+        assert!(!s2.settings.cookie_auto_reject);
+        assert!(s2.settings.fingerprint_guard);
+
+        fs::write(
+            dir.join("settings.tsv"),
+            "cookie_auto_reject\tmaybe\nfingerprint_guard\tinvalid\n",
+        )
+        .unwrap();
+        let s3 = ShellStore::load(dir.clone());
+        assert!(s3.settings.cookie_auto_reject);
+        assert!(!s3.settings.fingerprint_guard);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

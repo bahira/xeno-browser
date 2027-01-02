@@ -1,5 +1,5 @@
 //! Native Win32 Obsidian Dark Multi-Workspace, Multi-Tab WebView2 Browser Shell.
-//! Full v8.2.0 daily-driver mastery in pure Rust + C99 COM + 7 static C99 kernels (zero Python, zero GIL).
+//! Full v9.0.0 daily-driver mastery in pure Rust + C99 COM + 7 static C99 kernels (zero Python, zero GIL).
 
 use std::collections::HashMap;
 use std::env;
@@ -16,7 +16,7 @@ use crate::store::{
     extract_host, now_unix_secs, origin_key, permission_kind_label, Bookmark, HistoryEntry,
     SessionTab, ShellStore,
 };
-use crate::tabs::{TabHit, TabStrip};
+use crate::tabs::{favicon_monogram, favicon_pill_color, TabHit, TabStrip};
 #[cfg(feature_webview2)]
 use crate::webview2::{self, TabCreateCallbacks, WebViewEnv, WebViewTab};
 
@@ -136,6 +136,9 @@ const MB_ICONQUESTION: u32 = 0x0020;
 const MB_DEFBUTTON2: u32 = 0x0100;
 const IDYES: i32 = 6;
 const IDNO: i32 = 7;
+const PS_SOLID: i32 = 0;
+const GR_GDIOBJECTS: u32 = 0;
+const GR_USEROBJECTS: u32 = 1;
 const FW_NORMAL: i32 = 400;
 const DEFAULT_CHARSET: u32 = 1;
 
@@ -401,6 +404,18 @@ extern "system" {
     fn FillRect(hdc: *mut c_void, rect: *const Rect, brush: *mut c_void) -> i32;
     fn DrawTextW(hdc: *mut c_void, text: *const u16, count: i32, rect: *mut Rect, fmt: u32) -> i32;
     fn CreateSolidBrush(color: u32) -> *mut c_void;
+    fn CreatePen(style: i32, width: i32, color: u32) -> *mut c_void;
+    fn RoundRect(
+        hdc: *mut c_void,
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+        width: i32,
+        height: i32,
+    ) -> i32;
+    fn GetCurrentProcess() -> *mut c_void;
+    fn GetGuiResources(h_process: *mut c_void, ui_flags: u32) -> u32;
     fn CreateCompatibleDC(hdc: *mut c_void) -> *mut c_void;
     fn CreateCompatibleBitmap(hdc: *mut c_void, w: i32, h: i32) -> *mut c_void;
     fn SelectObject(hdc: *mut c_void, obj: *mut c_void) -> *mut c_void;
@@ -1132,6 +1147,87 @@ fn build_force_dark_js(enable: bool) -> &'static str {
     }
 }
 
+/// Strictly clicks Reject / Decline / Refuse / Only Necessary cookie-banner buttons.
+/// Never clicks positive consent controls. Idempotent via window flags.
+pub fn build_cookie_auto_reject_js(enable: bool) -> &'static str {
+    if !enable {
+        return "(() => { try { window.__xenoCookieRejectOn = false; if (window.__xenoCookieRejectObs) { window.__xenoCookieRejectObs.disconnect(); window.__xenoCookieRejectObs = null; } } catch(_) {} })()";
+    }
+    "(() => { try { \
+window.__xenoCookieRejectOn = true; \
+if (window.__xenoCookieRejectInstalled) return; \
+window.__xenoCookieRejectInstalled = true; \
+const SELECTORS = ['#onetrust-reject-all-handler','.ot-pc-refuse-all-handler','#CybotCookiebotDialogBodyButtonDecline','[data-testid=\"reject-all\"]','[data-cookiebanner=\"reject_button\"]','[data-role=\"reject\"]']; \
+const EXACT_REJECT = /^(reject|reject all|reject non-essential|reject optional|reject cookies|decline|decline all|decline cookies|refuse|refuse all|refuse non-essential|only necessary|necessary only|essential only|only essential|strictly necessary only|use necessary only|tout refuser|refuser|refuser tout|continuer sans|uniquement n[e\\u00e9]cessaires|seulement n[e\\u00e9]cessaires|alle ablehnen|ablehnen|nur notwendige|nur erforderliche|rechazar|rechazar todo|solo necesarias|[u\\u00fa]nicamente necesarias|rifiuta|rifiuta tutto|solo necessari)$/i; \
+const BANNER_HINT = /(cookie|consent|gdpr|onetrust|cookiebot|didomi|cmp|privacy|banner)/i; \
+let clicks = 0; let timer = null; \
+const isVisible = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); if (r.width <= 0 || r.height <= 0) return false; const st = getComputedStyle(el); return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0'; }; \
+const inBanner = (el) => { let cur = el; for (let i = 0; i < 8 && cur; i++) { const idc = ((cur.id || '') + ' ' + (typeof cur.className === 'string' ? cur.className : '') + ' ' + (cur.getAttribute && cur.getAttribute('role') || '')).toLowerCase(); if (BANNER_HINT.test(idc)) return true; cur = cur.parentElement; } return false; }; \
+const scan = () => { \
+if (!window.__xenoCookieRejectOn || clicks >= 5) return; \
+for (const sel of SELECTORS) { const el = document.querySelector(sel); if (el && isVisible(el)) { clicks++; el.click(); return; } } \
+const cands = document.querySelectorAll('button, [role=\"button\"], input[type=\"button\"], a'); \
+for (let i = 0; i < cands.length && i < 200; i++) { \
+const el = cands[i]; if (!isVisible(el) || !inBanner(el)) continue; \
+const raw = ((el.innerText || el.value || el.getAttribute('aria-label') || '')).replace(/\\s+/g, ' ').trim(); \
+if (raw && raw.length <= 48 && EXACT_REJECT.test(raw)) { clicks++; el.click(); return; } \
+} }; \
+const schedule = () => { if (!window.__xenoCookieRejectOn || timer) return; timer = setTimeout(() => { timer = null; scan(); }, 250); }; \
+scan(); \
+if (document.documentElement) { const obs = new MutationObserver(schedule); obs.observe(document.documentElement, { childList: true, subtree: true }); window.__xenoCookieRejectObs = obs; setTimeout(() => { if (window.__xenoCookieRejectObs === obs) { obs.disconnect(); window.__xenoCookieRejectObs = null; } }, 15000); } \
+} catch(_) {} })()"
+}
+
+/// Optional deterministic fingerprint normalization script. Returns empty string when disabled.
+pub fn build_fingerprint_guard_js(enable: bool) -> &'static str {
+    if !enable {
+        return "";
+    }
+    "(() => { try { \
+if (window.__xenoFpGuardInstalled) return; \
+window.__xenoFpGuardInstalled = true; \
+const seedStr = (location && location.origin) || 'xeno'; \
+let seed = 2166136261 >>> 0; \
+for (let i = 0; i < seedStr.length; i++) { seed ^= seedStr.charCodeAt(i); seed = Math.imul(seed, 16777619) >>> 0; } \
+const noise = (n) => (((seed ^ (n * 2654435761)) >>> 0) % 3) - 1; \
+try { Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => 4, configurable: true }); } catch(_) {} \
+try { Object.defineProperty(navigator, 'deviceMemory', { get: () => 4, configurable: true }); } catch(_) {} \
+if (typeof CanvasRenderingContext2D !== 'undefined' && CanvasRenderingContext2D.prototype.getImageData) { \
+const orig = CanvasRenderingContext2D.prototype.getImageData; \
+CanvasRenderingContext2D.prototype.getImageData = function() { \
+const img = orig.apply(this, arguments); \
+try { const d = img && img.data; if (d && d.length >= 16) { for (let i = 2; i < Math.min(d.length, 64); i += 16) { d[i] = Math.max(0, Math.min(255, d[i] + noise(i))); } } } catch(_) {} \
+return img; }; } \
+if (typeof WebGLRenderingContext !== 'undefined' && WebGLRenderingContext.prototype.getParameter) { \
+const origGl = WebGLRenderingContext.prototype.getParameter; \
+WebGLRenderingContext.prototype.getParameter = function(p) { \
+if (p === 0x9245) return 'Generic Vendor'; \
+if (p === 0x9246) return 'Generic Renderer'; \
+return origGl.apply(this, arguments); }; } \
+if (typeof AudioBuffer !== 'undefined' && AudioBuffer.prototype.getChannelData) { \
+const origAud = AudioBuffer.prototype.getChannelData; \
+AudioBuffer.prototype.getChannelData = function() { \
+const buf = origAud.apply(this, arguments); \
+try { if (buf && buf.length > 0 && !this.__xenoAudNoised) { this.__xenoAudNoised = true; buf[0] = buf[0] + noise(7) * 1e-7; } } catch(_) {} \
+return buf; }; } \
+} catch(_) {} })()"
+}
+
+/// Returns `(gdi_objects, user_objects)` owned by the current process via Win32 `GetGuiResources`.
+pub fn get_gui_resources() -> (u32, u32) {
+    #[cfg(windows)]
+    unsafe {
+        let proc_h = GetCurrentProcess();
+        let gdi = GetGuiResources(proc_h, GR_GDIOBJECTS);
+        let usr = GetGuiResources(proc_h, GR_USEROBJECTS);
+        (gdi, usr)
+    }
+    #[cfg(not(windows))]
+    {
+        (0, 0)
+    }
+}
+
 fn wrap_userscript_js(src: &str) -> String {
     format!("(() => {{ try {{\n{src}\n}} catch(e) {{ console.error('[xeno-us]', e); }} }})();")
 }
@@ -1383,6 +1479,17 @@ pub fn build_proxy_browser_args(proxy: &str) -> String {
     format!("--proxy-server={proxy} --force-webrtc-ip-handling-policy=disable_non_proxied_udp")
 }
 
+pub fn build_browser_args(proxy: Option<&str>, ephemeral: bool) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(p) = proxy.filter(|s| !s.trim().is_empty()) {
+        parts.push(build_proxy_browser_args(p));
+    }
+    if ephemeral {
+        parts.push("--disable-sync --no-first-run --disable-background-networking".to_owned());
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModalKind {
     History,
@@ -1442,6 +1549,7 @@ struct ShellState {
     show_bookmarks: bool,
     show_find: bool,
     fullscreen: bool,
+    ephemeral: bool,
     saved_style: isize,
     saved_rect: Rect,
     hover_tab: Option<usize>,
@@ -1538,6 +1646,7 @@ impl ShellState {
             show_bookmarks: true,
             show_find: false,
             fullscreen: false,
+            ephemeral: false,
             saved_style: 0,
             saved_rect: Rect::default(),
             hover_tab: None,
@@ -1769,7 +1878,8 @@ impl ShellState {
             "status" => {
                 let total_tabs: usize = self.strips.iter().map(|s| s.tabs().len()).sum();
                 format!(
-                    r#"{{"ok":true,"version":"8.2.0","ws":"{}","tabs":{total_tabs},"blocked":{}}}"#,
+                    r#"{{"ok":true,"version":"{}","ws":"{}","tabs":{total_tabs},"blocked":{}}}"#,
+                    crate::SHELL_VERSION_NUM,
                     ipc::json_escape(self.ws_id()),
                     self.blocked_count
                 )
@@ -2163,6 +2273,7 @@ impl ShellState {
 
     fn open_new_tab(&mut self, url: &str, in_private: bool, adjacent: bool) {
         self.hide_omni();
+        let in_private = in_private || self.ephemeral;
         let norm = normalize_url_with_engine(url, &self.store.settings.search_engine);
         let title = if norm == "xeno://newtab" {
             if in_private {
@@ -2231,6 +2342,9 @@ impl ShellState {
     }
 
     fn save_session(&self) {
+        if self.ephemeral {
+            return;
+        }
         let mut items = Vec::new();
         for (wi, (ws_id, _, _)) in WORKSPACES.iter().enumerate() {
             let st = &self.strips[wi];
@@ -2261,7 +2375,7 @@ impl ShellState {
             .iter()
             .flat_map(|s| s.tabs())
             .find(|t| t.id == tab_id)
-            .map(|t| (t.url.clone(), t.in_private))
+            .map(|t| (t.url.clone(), t.in_private || self.ephemeral))
         else {
             return;
         };
@@ -2300,6 +2414,7 @@ impl ShellState {
                     on_audio: cb_audio,
                     on_status: cb_status,
                     on_permission: cb_permission,
+                    on_favicon: cb_favicon,
                 },
                 ctx,
             )
@@ -3013,7 +3128,7 @@ impl ShellState {
         let (title, mw, mh) = match kind {
             ModalKind::History => ("XENO — History (Ctrl+H)", 640, 420),
             ModalKind::Downloads => ("XENO — Downloads (Ctrl+J)", 640, 380),
-            ModalKind::Settings => ("XENO — Settings (Ctrl+,)", 540, 270),
+            ModalKind::Settings => ("XENO — Settings (Ctrl+,)", 540, 346),
             ModalKind::Shortcuts => ("XENO — Keyboard Shortcuts (Ctrl+/)", 560, 470),
             ModalKind::ClosedTabs => ("XENO — Recently Closed Tabs (Ctrl+Shift+H)", 640, 400),
             ModalKind::TaskManager => ("XENO — Tab Task Manager (Shift+Esc)", 700, 420),
@@ -3210,6 +3325,37 @@ impl ShellState {
                         h_inst,
                         ptr::null_mut(),
                     );
+                    let priv_checks: [(&str, bool); 2] = [
+                        (
+                            "Auto-reject cookie banners (strict reject/decline only)",
+                            self.store.settings.cookie_auto_reject,
+                        ),
+                        (
+                            "Fingerprint guard (canvas/WebGL/audio normalization)",
+                            self.store.settings.fingerprint_guard,
+                        ),
+                    ];
+                    for (i, (label, checked)) in priv_checks.iter().enumerate() {
+                        let lw = to_wide_nul(label);
+                        let cb = CreateWindowExW(
+                            0,
+                            btn_cls.as_ptr(),
+                            lw.as_ptr(),
+                            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                            16,
+                            196 + (i as i32) * 28,
+                            mw - 48,
+                            24,
+                            dlg,
+                            ptr::null_mut(),
+                            h_inst,
+                            ptr::null_mut(),
+                        );
+                        if *checked && !cb.is_null() {
+                            SendMessageW(cb, BM_SETCHECK, BST_CHECKED, 0);
+                        }
+                        self.modal_checks[i] = cb;
+                    }
                     make_btn("Save", MID_SAVE, 16, mh - 74, 92);
                     make_btn("Close", MID_CLOSE, mw - 118, mh - 74, 88);
                     SetFocus(self.modal_s1);
@@ -3774,6 +3920,12 @@ extern "C" fn cb_tab_ready(
                 tab_obj.exec_script(build_force_dark_js(true));
             }
         }
+        if state.store.settings.cookie_auto_reject {
+            tab_obj.add_doc_script(build_cookie_auto_reject_js(true));
+        }
+        if state.store.settings.fingerprint_guard {
+            tab_obj.add_doc_script(build_fingerprint_guard_js(true));
+        }
         if muted {
             tab_obj.set_muted(true);
         }
@@ -3807,7 +3959,7 @@ extern "C" fn cb_title(ctx: *mut c_void, tab_id: u64, utf8: *const u8, len: usiz
             let t = &state.strips[wi].tabs()[ti];
             (t.url.clone(), t.in_private)
         };
-        if !in_private && (url.starts_with("http://") || url.starts_with("https://")) {
+        if !in_private && !state.ephemeral && (url.starts_with("http://") || url.starts_with("https://")) {
             state.store.record_visit(&title, &url);
         }
         if wi == state.ws_idx {
@@ -3896,6 +4048,12 @@ extern "C" fn cb_loading(ctx: *mut c_void, tab_id: u64, is_loading: i32) {
                     if should_dark {
                         wvt.exec_script(build_force_dark_js(true));
                     }
+                    if state.store.settings.cookie_auto_reject {
+                        wvt.exec_script(build_cookie_auto_reject_js(true));
+                    }
+                    if state.store.settings.fingerprint_guard {
+                        wvt.exec_script(build_fingerprint_guard_js(true));
+                    }
                     let scripts = load_userscripts(state.store.root_dir());
                     for (_name, code) in scripts {
                         wvt.exec_script(&wrap_userscript_js(&code));
@@ -3963,7 +4121,7 @@ extern "C" fn cb_download(
     let in_private = state
         .find_tab_mut(tab_id)
         .is_some_and(|(wi, ti)| state.strips[wi].tabs()[ti].in_private);
-    if !in_private {
+    if !in_private && !state.ephemeral {
         state.store.record_download(&uri, &path);
     }
     let display = if !path.is_empty() {
@@ -4058,14 +4216,14 @@ extern "C" fn cb_permission(
     };
     match ans {
         IDYES => {
-            if !in_private {
+            if !in_private && !state.ephemeral {
                 state.store.set_permission(&uri, kind, 1);
             }
             state.set_status_notice(&format!("Allowed {label} for {orig}"));
             1
         }
         IDNO => {
-            if !in_private {
+            if !in_private && !state.ephemeral {
                 state.store.set_permission(&uri, kind, 2);
             }
             state.set_status_notice(&format!("Denied {label} for {orig}"));
@@ -4074,6 +4232,26 @@ extern "C" fn cb_permission(
         _ => {
             state.set_status_notice(&format!("Denied {label} once for {orig}"));
             2
+        }
+    }
+}
+
+#[cfg(feature_webview2)]
+extern "C" fn cb_favicon(ctx: *mut c_void, tab_id: u64, utf8: *const u8, len: usize) {
+    if ctx.is_null() {
+        return;
+    }
+    let state = unsafe { &mut *(ctx.cast::<ShellState>()) };
+    let uri = if utf8.is_null() || len == 0 {
+        String::new()
+    } else {
+        String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(utf8, len) }).into_owned()
+    };
+    if let Some((wi, ti)) = state.find_tab_mut(tab_id) {
+        let prev = state.strips[wi].tabs()[ti].favicon_uri.clone();
+        state.strips[wi].set_favicon_uri(ti, &uri);
+        if wi == state.ws_idx && state.strips[wi].tabs()[ti].favicon_uri != prev {
+            invalidate_tab_bar(state.hwnd, state.width);
         }
     }
 }
@@ -4648,6 +4826,12 @@ unsafe extern "system" fn modal_proc(
                                 .parse::<u32>()
                                 .unwrap_or(state.store.settings.auto_sleep_minutes)
                                 .clamp(0, 240);
+                            let car = !state.modal_checks[0].is_null()
+                                && (SendMessageW(state.modal_checks[0], BM_GETCHECK, 0, 0) as usize
+                                    == BST_CHECKED);
+                            let fpg = !state.modal_checks[1].is_null()
+                                && (SendMessageW(state.modal_checks[1], BM_GETCHECK, 0, 0) as usize
+                                    == BST_CHECKED);
                             if !se.is_empty() {
                                 state.store.settings.search_engine = se;
                             }
@@ -4655,7 +4839,16 @@ unsafe extern "system" fn modal_proc(
                                 state.store.settings.homepage = hp;
                             }
                             state.store.settings.auto_sleep_minutes = sl;
+                            state.store.settings.cookie_auto_reject = car;
+                            state.store.settings.fingerprint_guard = fpg;
                             state.store.save_settings();
+                            #[cfg(feature_webview2)]
+                            {
+                                let car_js = build_cookie_auto_reject_js(car);
+                                for wvt in state.wv_tabs.values() {
+                                    wvt.exec_script(car_js);
+                                }
+                            }
                             state.close_modal();
                             state.set_status_notice("Settings saved");
                         }
@@ -4762,9 +4955,11 @@ unsafe fn paint_shell(hwnd: *mut c_void, state: &mut ShellState) {
     let mem_dc = CreateCompatibleDC(hdc);
     let bmp = CreateCompatibleBitmap(hdc, cw, chrome_h);
     let old_obj = SelectObject(mem_dc, bmp);
-    if !state.ui_font.is_null() {
-        SelectObject(mem_dc, state.ui_font);
-    }
+    let old_font = if !state.ui_font.is_null() {
+        SelectObject(mem_dc, state.ui_font)
+    } else {
+        ptr::null_mut()
+    };
 
     let br_bg = CreateSolidBrush(rgb(6, 7, 10));
     let br_nav = CreateSolidBrush(rgb(13, 16, 23));
@@ -4886,18 +5081,60 @@ unsafe fn paint_shell(hwnd: *mut c_void, state: &mut ShellState) {
         } else {
             rgb(175, 182, 198)
         };
-        if tab.pinned {
-            let pl = if tab.in_private {
-                "P"
-            } else if tab.is_playing_audio {
-                "♪"
-            } else if tab.muted {
-                "M"
-            } else {
-                "PIN"
-            };
-            draw_wide_text(mem_dc, pl, tab_rc, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        let pill_py = 6 + ((tab_h - 8) - 14).max(0) / 2;
+        let pill_col = favicon_pill_color(&tab.url, &tab.title, &tab.favicon_uri);
+        let pill_border = if !tab.favicon_uri.is_empty() {
+            rgb(243, 239, 230)
         } else {
+            pill_col
+        };
+        let draw_favicon_pill = |hdc_t: *mut c_void, px: i32| {
+            let pill_br = CreateSolidBrush(pill_col);
+            let pill_pen = CreatePen(PS_SOLID, 1, pill_border);
+            let old_br = SelectObject(hdc_t, pill_br);
+            let old_pen = SelectObject(hdc_t, pill_pen);
+            RoundRect(hdc_t, px, pill_py, px + 14, pill_py + 14, 5, 5);
+            SelectObject(hdc_t, old_br);
+            SelectObject(hdc_t, old_pen);
+            DeleteObject(pill_br);
+            DeleteObject(pill_pen);
+            let mono = favicon_monogram(&tab.title, &tab.url);
+            let mut mbuf = [0_u8; 4];
+            let mstr = mono.encode_utf8(&mut mbuf);
+            let prc = Rect {
+                left: px,
+                top: pill_py,
+                right: px + 14,
+                bottom: pill_py + 14,
+            };
+            draw_wide_text(
+                hdc_t,
+                mstr,
+                prc,
+                rgb(10, 12, 18),
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+        };
+        if tab.pinned {
+            if tab.in_private || tab.is_playing_audio || tab.muted {
+                let pl = if tab.in_private {
+                    "P"
+                } else if tab.is_playing_audio {
+                    "♪"
+                } else {
+                    "M"
+                };
+                draw_wide_text(mem_dc, pl, tab_rc, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            } else {
+                draw_favicon_pill(mem_dc, x + (*w - 14) / 2);
+            }
+        } else {
+            let text_left = if *w >= 64 {
+                draw_favicon_pill(mem_dc, x + 8);
+                x + 26
+            } else {
+                x + 10
+            };
             let mut prefix = String::new();
             if tab.in_private {
                 prefix.push_str("[P] ");
@@ -4912,9 +5149,9 @@ unsafe fn paint_shell(hwnd: *mut c_void, state: &mut ShellState) {
             }
             let label = format!("{prefix}{}", tab.title);
             let tr = Rect {
-                left: x + 10,
+                left: text_left,
                 top: 6,
-                right: (x + *w - if can_close { 24 } else { 8 }).max(x + 12),
+                right: (x + *w - if can_close { 24 } else { 8 }).max(text_left + 2),
                 bottom: tab_h - 2,
             };
             draw_wide_text(
@@ -5297,6 +5534,9 @@ unsafe fn paint_shell(hwnd: *mut c_void, state: &mut ShellState) {
         );
     }
 
+    if !old_font.is_null() {
+        SelectObject(mem_dc, old_font);
+    }
     SelectObject(mem_dc, old_obj);
     DeleteObject(bmp);
     DeleteDC(mem_dc);
@@ -5845,6 +6085,7 @@ unsafe extern "system" fn wnd_proc(
 
 unsafe fn create_host_window(
     smoke_mode: bool,
+    ephemeral: bool,
     profile_dir: PathBuf,
     initial_tabs: Vec<(&str, &str, bool, bool)>,
 ) -> Result<(*mut c_void, Box<ShellState>), &'static str> {
@@ -5911,7 +6152,12 @@ unsafe fn create_host_window(
     };
     let _ = RegisterClassW(&rwc);
 
-    let title = to_wide_nul("XENO-Browser Native Rust + WebView2 (v8.2.0)");
+    let title_str = if ephemeral {
+        format!("XENO-Browser Native Rust + WebView2 ({}) [Ephemeral]", crate::SHELL_VERSION)
+    } else {
+        format!("XENO-Browser Native Rust + WebView2 ({})", crate::SHELL_VERSION)
+    };
+    let title = to_wide_nul(&title_str);
     let (x, y, w, h) = if smoke_mode {
         (-32000, -32000, 1080, 680)
     } else {
@@ -6080,9 +6326,15 @@ pub fn run_shell(
     portable: bool,
     open_url: Option<&str>,
     proxy_server: Option<&str>,
+    ephemeral: bool,
+    ephemeral_dir: Option<&Path>,
 ) -> Result<(), &'static str> {
     let profile_dir = if smoke_mode {
         env::temp_dir().join(format!("xeno_rs_gui_smoke_{}", std::process::id()))
+    } else if ephemeral {
+        ephemeral_dir
+            .map(Path::to_path_buf)
+            .ok_or("ephemeral mode requires an isolated temp profile dir")?
     } else {
         default_profile_dir(portable)
     };
@@ -6098,7 +6350,20 @@ pub fn run_shell(
         ("MDN Docs", "https://developer.mozilla.org", false, false),
     ];
     unsafe {
-        let (hwnd, mut state) = create_host_window(smoke_mode, profile_dir.clone(), tabs)?;
+        let (hwnd, mut state) =
+            create_host_window(smoke_mode, ephemeral, profile_dir.clone(), tabs)?;
+        if ephemeral {
+            state.ephemeral = true;
+            // Rebuild initial workspace strips with in_private=true for ephemeral burn-on-close mode.
+            let mut priv_strips = [TabStrip::new(), TabStrip::new(), TabStrip::new()];
+            for (priv_strip, src_strip) in priv_strips.iter_mut().zip(state.strips.iter()) {
+                let active_idx = src_strip.active_idx();
+                for (ti, t) in src_strip.tabs().iter().enumerate() {
+                    priv_strip.add_tab_ex(&t.title, &t.url, t.pinned, false, ti == active_idx, true);
+                }
+            }
+            state.strips = priv_strips;
+        }
         if smoke_mode {
             let active_id = state.strip().active_tab().map(|t| t.id).unwrap_or(0);
             let avail = state.tab_bar_avail_w();
@@ -6145,11 +6410,32 @@ pub fn run_shell(
             .0 == "https://example.com/p?a=1";
             let reader_ok = build_reader_html("Doc", "https://example.com", "Note", 5, false)
                 .contains("xl_layout_paint_doc");
+            // Warm up once so Windows initializes lazy GDI font/glyph caches, then verify zero leaks across 10 repaints.
+            InvalidateRect(hwnd, ptr::null(), 0);
+            paint_shell(hwnd, &mut state);
+            let (gdi_before, usr_before) = get_gui_resources();
+            for _ in 0..10 {
+                InvalidateRect(hwnd, ptr::null(), 0);
+                paint_shell(hwnd, &mut state);
+            }
+            let (gdi_after, usr_after) = get_gui_resources();
+            let gdi_ok = gdi_after <= gdi_before && usr_after <= usr_before;
+            let priv_defaults_ok = state.store.settings.cookie_auto_reject
+                && !state.store.settings.fingerprint_guard;
 
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             drop(state);
             DestroyWindow(hwnd);
             let _ = fs::remove_dir_all(&profile_dir);
+            if !gdi_ok {
+                eprintln!(
+                    "smoke gdi delta: gdi {gdi_before} -> {gdi_after}, user {usr_before} -> {usr_after}"
+                );
+                return Err("smoke GDI/USER handle leak detected");
+            }
+            if !priv_defaults_ok {
+                return Err("smoke privacy defaults mismatch");
+            }
             if !stayed_on_active
                 || !width_locked
                 || !width_unlocked
@@ -6172,34 +6458,38 @@ pub fn run_shell(
             return Ok(());
         }
 
-        let saved = state.store.load_session();
-        if !saved.is_empty() {
-            for (wi, (ws_id, _, _)) in WORKSPACES.iter().enumerate() {
-                let ws_saved: Vec<&SessionTab> =
-                    saved.iter().filter(|t| t.ws_id == *ws_id).collect();
-                if !ws_saved.is_empty() {
-                    let mut restored = TabStrip::new();
-                    for t in ws_saved {
-                        restored.add_tab(&t.title, &t.url, t.pinned, false, t.active);
+        if !ephemeral {
+            let saved = state.store.load_session();
+            if !saved.is_empty() {
+                for (wi, (ws_id, _, _)) in WORKSPACES.iter().enumerate() {
+                    let ws_saved: Vec<&SessionTab> =
+                        saved.iter().filter(|t| t.ws_id == *ws_id).collect();
+                    if !ws_saved.is_empty() {
+                        let mut restored = TabStrip::new();
+                        for t in ws_saved {
+                            restored.add_tab(&t.title, &t.url, t.pinned, false, t.active);
+                        }
+                        state.strips[wi] = restored;
                     }
-                    state.strips[wi] = restored;
                 }
+                state.sync_url_bar();
             }
-            state.sync_url_bar();
         }
         if let Some(u) = open_url {
             if !u.trim().is_empty() {
-                state.open_new_tab(u, false, true);
+                state.open_new_tab(u, ephemeral, true);
             }
         }
 
-        state.ipc_rx = Some(ipc::start_pipe_server("default", hwnd));
+        if !ephemeral {
+            state.ipc_rx = Some(ipc::start_pipe_server("default", hwnd));
+        }
 
         #[cfg(feature_webview2)]
         {
             let _ = fs::create_dir_all(&profile_dir);
             let _ = webview2::init_runtime();
-            let browser_args = proxy_server.map(build_proxy_browser_args);
+            let browser_args = build_browser_args(proxy_server, ephemeral);
             let ctx = (&mut *state as *mut ShellState).cast::<c_void>();
             let _ = webview2::create_env_with_args(
                 &profile_dir.to_string_lossy(),
@@ -6235,7 +6525,7 @@ pub fn run_webview2_smoke() -> Result<(String, f64), &'static str> {
 
     let t0 = Instant::now();
     let res = unsafe {
-        let (hwnd, mut state) = create_host_window(true, temp_prof.clone(), tabs)?;
+        let (hwnd, mut state) = create_host_window(true, false, temp_prof.clone(), tabs)?;
         state.smoke_target_title = Some("XENO_WV2_OK".to_owned());
 
         webview2::init_runtime().map_err(|_| "WebView2Loader init failed")?;
@@ -6604,5 +6894,57 @@ mod tests {
         let args = build_proxy_browser_args("socks5h://127.0.0.1:9050");
         assert!(args.contains("--proxy-server=socks5h://127.0.0.1:9050"));
         assert!(args.contains("--force-webrtc-ip-handling-policy=disable_non_proxied_udp"));
+    }
+
+    #[test]
+    fn build_browser_args_combines_proxy_and_ephemeral() {
+        assert_eq!(build_browser_args(None, false), None);
+        let eph = build_browser_args(None, true).unwrap();
+        assert!(eph.contains("--disable-sync"));
+        assert!(eph.contains("--no-first-run"));
+        let both = build_browser_args(Some("socks5h://127.0.0.1:9050"), true).unwrap();
+        assert!(both.contains("--proxy-server=socks5h://127.0.0.1:9050"));
+        assert!(both.contains("--disable-sync"));
+    }
+
+    #[test]
+    fn cookie_auto_reject_js_strictly_targets_reject_never_positive() {
+        let on = build_cookie_auto_reject_js(true);
+        let low = on.to_ascii_lowercase();
+        assert!(low.contains("reject"));
+        assert!(low.contains("decline"));
+        assert!(low.contains("refuse"));
+        assert!(low.contains("only necessary"));
+        assert!(low.contains("tout refuser"));
+        assert!(low.contains("alle ablehnen"));
+        assert!(low.contains("rechazar"));
+        assert!(!low.contains("accept"));
+        assert!(!low.contains("allow"));
+        assert!(!low.contains("agree"));
+        assert!(!low.contains("accepter"));
+        assert!(!low.contains("akzeptieren"));
+        assert!(!low.contains("aceptar"));
+
+        let off = build_cookie_auto_reject_js(false);
+        assert!(off.contains("__xenoCookieRejectOn = false"));
+        assert!(off.contains("disconnect()"));
+    }
+
+    #[test]
+    fn fingerprint_guard_js_empty_when_disabled_and_idempotent_when_enabled() {
+        assert_eq!(build_fingerprint_guard_js(false), "");
+        let on = build_fingerprint_guard_js(true);
+        assert!(on.contains("__xenoFpGuardInstalled"));
+        assert!(on.contains("hardwareConcurrency"));
+        assert!(on.contains("getImageData"));
+        assert!(on.contains("WebGLRenderingContext"));
+        assert!(on.contains("AudioBuffer"));
+    }
+
+    #[test]
+    fn get_gui_resources_returns_without_panic() {
+        let (gdi, usr) = get_gui_resources();
+        // On Windows CLI test runner values are valid u32 counts (>= 0).
+        let _ = (gdi, usr);
     }
 }

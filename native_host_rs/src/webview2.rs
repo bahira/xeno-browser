@@ -59,6 +59,7 @@ extern "C" {
         on_audio: AudioCb,
         on_status: StrCb,
         on_permission: PermCb,
+        on_favicon: StrCb,
         ctx: *mut c_void,
     ) -> i32;
     fn xw2_tab_set_bounds(ctrl_ptr: *mut c_void, x: i32, y: i32, w: i32, h: i32);
@@ -77,6 +78,7 @@ extern "C" {
     fn xw2_tab_set_muted(wv_ptr: *mut c_void, muted: i32);
     fn xw2_tab_is_playing_audio(wv_ptr: *mut c_void, is_playing: *mut i32);
     fn xw2_tab_exec_script(wv_ptr: *mut c_void, js: *const u16);
+    fn xw2_tab_add_doc_script(wv_ptr: *mut c_void, js: *const u16);
     fn xw2_tab_open_devtools(wv_ptr: *mut c_void);
     fn xw2_tab_close(ctrl_ptr: *mut c_void, wv_ptr: *mut c_void);
     fn xw2_env_release(env_ptr: *mut c_void);
@@ -131,6 +133,7 @@ pub struct TabCreateCallbacks {
     pub on_audio: AudioCb,
     pub on_status: StrCb,
     pub on_permission: PermCb,
+    pub on_favicon: StrCb,
 }
 
 pub struct WebViewEnv {
@@ -183,6 +186,7 @@ impl WebViewEnv {
                 cbs.on_audio,
                 cbs.on_status,
                 cbs.on_permission,
+                cbs.on_favicon,
                 ctx,
             )
         };
@@ -291,6 +295,14 @@ impl WebViewTab {
     pub fn exec_script(&self, js: &str) {
         let wide = to_wide_nul(js);
         unsafe { xw2_tab_exec_script(self.wv, wide.as_ptr()) };
+    }
+
+    pub fn add_doc_script(&self, js: &str) {
+        if js.is_empty() {
+            return;
+        }
+        let wide = to_wide_nul(js);
+        unsafe { xw2_tab_add_doc_script(self.wv, wide.as_ptr()) };
     }
 
     pub fn open_devtools(&self) {

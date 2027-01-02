@@ -8,7 +8,153 @@ mod win32_shell;
 
 use std::env;
 use std::fs;
-use std::time::Instant;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+pub const SHELL_VERSION: &str = "v9.0.0";
+pub const SHELL_VERSION_NUM: &str = "9.0.0";
+const EPHEMERAL_DIR_PREFIX: &str = "xeno_ephemeral_";
+static EPHEMERAL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Creates a uniquely named isolated profile directory under `base` for `--ephemeral` mode.
+pub fn create_ephemeral_profile_dir_in(base: &Path) -> Result<PathBuf, String> {
+    if !base.is_dir() {
+        fs::create_dir_all(base)
+            .map_err(|e| format!("failed to prepare ephemeral base dir: {e}"))?;
+    }
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    for _ in 0..8 {
+        let seq = EPHEMERAL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = base.join(format!("{EPHEMERAL_DIR_PREFIX}{pid}_{nanos}_{seq}"));
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("failed to create ephemeral dir: {e}")),
+        }
+    }
+    Err("could not allocate unique ephemeral profile directory".to_owned())
+}
+
+pub fn create_ephemeral_profile_dir() -> Result<PathBuf, String> {
+    create_ephemeral_profile_dir_in(&env::temp_dir())
+}
+
+/// Validates that an ephemeral directory is safe to delete on process exit.
+/// Refuses roots, parent traversal (`..`), symlinks/reparse points, missing prefix,
+/// or paths outside `allowed_base`.
+pub fn validate_ephemeral_cleanup_path(path: &Path, allowed_base: &Path) -> Result<PathBuf, String> {
+    if path.as_os_str().is_empty() || path.parent().is_none() {
+        return Err("refusing unsafe empty or root ephemeral path".to_owned());
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err("refusing ephemeral path containing parent traversal".to_owned());
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "refusing ephemeral path with invalid folder name".to_owned())?;
+    if !file_name.starts_with(EPHEMERAL_DIR_PREFIX) {
+        return Err("refusing ephemeral path without xeno_ephemeral_ prefix".to_owned());
+    }
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("ephemeral path metadata check failed: {e}"))?;
+    if is_reparse_or_symlink(&meta) {
+        return Err("refusing symlink or reparse-point ephemeral path".to_owned());
+    }
+    if !meta.is_dir() {
+        return Err("refusing non-directory ephemeral path".to_owned());
+    }
+    let canon_base = fs::canonicalize(allowed_base)
+        .map_err(|e| format!("failed to canonicalize ephemeral base: {e}"))?;
+    let canon_path = fs::canonicalize(path)
+        .map_err(|e| format!("failed to canonicalize ephemeral path: {e}"))?;
+    if canon_path == canon_base || !canon_path.starts_with(&canon_base) {
+        return Err("refusing ephemeral path outside allowed temp base".to_owned());
+    }
+    Ok(canon_path)
+}
+
+fn remove_dir_contents_no_follow(dir: &Path, depth: u32) -> std::io::Result<()> {
+    if depth > 64 {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let p = entry.path();
+        let meta = match fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if is_reparse_or_symlink(&meta) {
+            // Unlink the symlink/junction entry itself without traversing into its target.
+            if meta.is_dir() {
+                let _ = fs::remove_dir(&p);
+            } else {
+                let _ = fs::remove_file(&p);
+            }
+        } else if meta.is_dir() {
+            let _ = remove_dir_contents_no_follow(&p, depth + 1);
+            let _ = fs::remove_dir(&p);
+        } else {
+            let _ = fs::remove_file(&p);
+        }
+    }
+    Ok(())
+}
+
+pub fn cleanup_ephemeral_profile_dir(path: &Path, allowed_base: &Path) -> Result<(), String> {
+    let safe = validate_ephemeral_cleanup_path(path, allowed_base)?;
+    let _ = remove_dir_contents_no_follow(&safe, 0);
+    fs::remove_dir(&safe).map_err(|e| format!("failed to remove ephemeral dir: {e}"))
+}
+
+struct EphemeralDirGuard {
+    base: PathBuf,
+    path: PathBuf,
+}
+
+impl EphemeralDirGuard {
+    fn create() -> Result<Self, String> {
+        let base = env::temp_dir();
+        let path = create_ephemeral_profile_dir_in(&base)?;
+        Ok(Self { base, path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for EphemeralDirGuard {
+    fn drop(&mut self) {
+        let _ = cleanup_ephemeral_profile_dir(&self.path, &self.base);
+    }
+}
 
 fn find_webview2_loader() -> Option<std::path::PathBuf> {
     let mut cands = Vec::new();
@@ -54,10 +200,16 @@ fn run_doctor_report(profile_dir: &std::path::Path) -> Result<String, Box<dyn st
         .map(|m| m.len())
         .unwrap_or(0);
 
+    let (gdi_objects, user_objects) = win32_shell::get_gui_resources();
+
     let report = format!(
-        "doctor.exe_bytes={exe_bytes}\n\
+        "doctor.version={SHELL_VERSION}\n\
+         doctor.exe_bytes={exe_bytes}\n\
          doctor.webview2_loader={}\n\
          doctor.c99_kernels={}\n\
+         doctor.gdi_objects={gdi_objects}\n\
+         doctor.user_objects={user_objects}\n\
+         doctor.smoke_gui_available=OK\n\
          doctor.profile_dir={}\n\
          doctor.profile_writable={}\n\
          doctor.store_primary_files={primary_ok}\n\
@@ -152,8 +304,8 @@ fn run_self_check_quiet() -> Result<u64, Box<dyn std::error::Error>> {
 fn run_self_check() -> Result<(), Box<dyn std::error::Error>> {
     let exe_kb = run_self_check_quiet()?;
     println!(
-        "RUST_SELF_CHECK=PASS (exe={} KB, 7x C99 static kernels OK, TabStrip+Store OK)",
-        exe_kb
+        "RUST_SELF_CHECK=PASS (version={}, exe={} KB, 7x C99 static kernels OK, TabStrip+Store OK)",
+        SHELL_VERSION, exe_kb
     );
     Ok(())
 }
@@ -322,7 +474,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("--doctor") => run_doctor(),
         Some("--bench") => run_bench(),
         Some("--smoke-gui") => {
-            win32_shell::run_shell(true, false, None, None)?;
+            win32_shell::run_shell(true, false, None, None, false, None)?;
             println!("RUST_GUI_SMOKE=PASS");
             Ok(())
         }
@@ -361,16 +513,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => {
             let portable = args.iter().any(|a| a == "--portable");
             let new_window = args.iter().any(|a| a == "--new-window");
+            let ephemeral = args.iter().any(|a| a == "--ephemeral");
             let proxy_server = parse_proxy_arg(&args)?;
             let open_url = find_open_url(&args);
-            if !new_window && proxy_server.is_none() {
+            if !new_window && !ephemeral && proxy_server.is_none() {
                 if let Some(u) = open_url {
                     if ipc::forward_to_running_xeno("default", u) {
                         return Ok(());
                     }
                 }
             }
-            win32_shell::run_shell(false, portable, open_url, proxy_server.as_deref())?;
+            if ephemeral {
+                let guard = EphemeralDirGuard::create()?;
+                let res = win32_shell::run_shell(
+                    false,
+                    false,
+                    open_url,
+                    proxy_server.as_deref(),
+                    true,
+                    Some(guard.path()),
+                );
+                drop(guard);
+                res?;
+            } else {
+                win32_shell::run_shell(
+                    false,
+                    portable,
+                    open_url,
+                    proxy_server.as_deref(),
+                    false,
+                    None,
+                )?;
+            }
             Ok(())
         }
     }
@@ -393,9 +567,61 @@ mod tests {
         let report = run_doctor_report(&dir);
         let _ = fs::remove_dir_all(&dir);
         let text = report.unwrap();
+        assert!(text.contains("doctor.version=v9.0.0"));
         assert!(text.contains("doctor.c99_kernels=OK (7/7)"));
+        assert!(text.contains("doctor.gdi_objects="));
+        assert!(text.contains("doctor.user_objects="));
+        assert!(text.contains("doctor.smoke_gui_available=OK"));
         assert!(text.contains("doctor.profile_writable=OK"));
         assert!(text.contains("RUST_DOCTOR=PASS"));
+    }
+
+    #[test]
+    fn shell_version_is_v9_0_0() {
+        assert_eq!(SHELL_VERSION, "v9.0.0");
+        assert_eq!(SHELL_VERSION_NUM, "9.0.0");
+    }
+
+    #[test]
+    fn ephemeral_dir_creates_unique_dirs_and_cleans_up_safely() {
+        let base = env::temp_dir().join(format!("xeno_rs_eph_base_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let d1 = create_ephemeral_profile_dir_in(&base).unwrap();
+        let d2 = create_ephemeral_profile_dir_in(&base).unwrap();
+        assert_ne!(d1, d2);
+        assert!(d1.is_dir() && d2.is_dir());
+        fs::write(d1.join("cache.dat"), b"temp").unwrap();
+        cleanup_ephemeral_profile_dir(&d1, &base).unwrap();
+        assert!(!d1.exists());
+        cleanup_ephemeral_profile_dir(&d2, &base).unwrap();
+        assert!(!d2.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validate_ephemeral_cleanup_refuses_unsafe_paths() {
+        let base = env::temp_dir().join(format!("xeno_rs_eph_safe_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let wrong_prefix = base.join("normal_user_data");
+        fs::create_dir_all(&wrong_prefix).unwrap();
+        assert!(validate_ephemeral_cleanup_path(&wrong_prefix, &base).is_err());
+
+        let traversal = base.join("xeno_ephemeral_1").join("..").join("xeno_ephemeral_2");
+        assert!(validate_ephemeral_cleanup_path(&traversal, &base).is_err());
+        assert!(validate_ephemeral_cleanup_path(&base, &base).is_err());
+
+        let root_path = Path::new("C:\\");
+        assert!(validate_ephemeral_cleanup_path(root_path, &base).is_err());
+
+        let other_base = env::temp_dir().join(format!("xeno_rs_eph_other_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&other_base);
+        let outside = create_ephemeral_profile_dir_in(&other_base).unwrap();
+        assert!(validate_ephemeral_cleanup_path(&outside, &base).is_err());
+        let _ = fs::remove_dir_all(&other_base);
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
