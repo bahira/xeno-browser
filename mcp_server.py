@@ -18,15 +18,20 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import html
 import json
 import os
+import queue
+import secrets
 import sys
 import tempfile
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, List, Optional
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Dict, List, Optional, Tuple
 
 SERVER_NAME = "xeno-browser-mcp"
 SERVER_TITLE = "XENO Browser MCP"
@@ -813,6 +818,271 @@ class McpServer:
         except Exception as exc:  # never kill the stdio loop on a dispatch bug
             msg_id = msg.get("id") if isinstance(msg, dict) else None
             return self._error(msg_id, -32603, f"Internal error: {type(exc).__name__}: {exc}")
+
+
+MAX_SSE_BODY_BYTES = 2 * 1024 * 1024
+
+
+class McpHttpSseServer:
+    """Loopback-only HTTP/SSE JSON-RPC transport for MCP protected by Bearer auth.
+
+    Strictly binds to 127.0.0.1 and authenticates every request with
+    ``Authorization: Bearer <token>`` verified via ``hmac.compare_digest``.
+    """
+
+    def __init__(
+        self,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        auth_token: str,
+        mcp_server: Optional[McpServer] = None,
+        keepalive_interval_s: float = 15.0,
+    ) -> None:
+        if host != "127.0.0.1":
+            raise ValueError("McpHttpSseServer must bind strictly to 127.0.0.1")
+        if not isinstance(auth_token, str) or not auth_token.strip():
+            raise ValueError("McpHttpSseServer requires a non-empty auth_token")
+        if isinstance(port, bool) or not (0 <= int(port) <= 65535):
+            raise ValueError(f"Invalid port: {port!r}")
+        self.host = "127.0.0.1"
+        self._requested_port = int(port)
+        self._auth_token = auth_token
+        self.mcp_server = mcp_server if mcp_server is not None else McpServer(api=None)
+        self._keepalive_interval_s = max(0.2, float(keepalive_interval_s))
+        self._sessions: Dict[str, queue.Queue[Optional[str]]] = {}
+        self._sessions_lock = threading.Lock()
+        self._stopping = threading.Event()
+        self._httpd: Optional[ThreadingHTTPServer] = None
+        self._thread: Optional[threading.Thread] = None
+
+    @property
+    def port(self) -> int:
+        if self._httpd is not None:
+            return int(self._httpd.server_address[1])
+        return self._requested_port
+
+    @property
+    def url(self) -> str:
+        return f"http://{self.host}:{self.port}"
+
+    def _redact(self, text: str) -> str:
+        return text.replace(self._auth_token, "***") if self._auth_token else text
+
+    def _verify_bearer(self, header_value: Optional[str]) -> bool:
+        if not header_value:
+            return False
+        parts = header_value.strip().split(" ", 1)
+        if len(parts) != 2 or parts[0].lower() != "bearer":
+            return False
+        presented = parts[1].strip()
+        if not presented:
+            return False
+        return hmac.compare_digest(presented.encode("utf-8"), self._auth_token.encode("utf-8"))
+
+    def _verify_host_and_origin(self, host_hdr: Optional[str], origin_hdr: Optional[str]) -> bool:
+        if host_hdr:
+            allowed_hosts = {self.host, f"{self.host}:{self.port}"}
+            if host_hdr.strip().lower() not in allowed_hosts:
+                return False
+        if origin_hdr:
+            parsed = urllib.parse.urlsplit(origin_hdr.strip())
+            if parsed.scheme.lower() not in ("http", "https") or (parsed.hostname or "").lower() not in (
+                "127.0.0.1",
+                "localhost",
+            ):
+                return False
+        return True
+
+    def _register_session(self) -> Tuple[str, queue.Queue[Optional[str]]]:
+        sid = secrets.token_hex(16)
+        q: queue.Queue[Optional[str]] = queue.Queue(maxsize=128)
+        with self._sessions_lock:
+            self._sessions[sid] = q
+        return sid, q
+
+    def _drop_session(self, sid: str) -> None:
+        with self._sessions_lock:
+            self._sessions.pop(sid, None)
+
+    def _enqueue_session(self, sid: str, payload: str) -> Tuple[bool, bool]:
+        """Return (found, enqueued)."""
+        with self._sessions_lock:
+            q = self._sessions.get(sid)
+        if q is None:
+            return False, False
+        try:
+            q.put_nowait(payload)
+            return True, True
+        except queue.Full:
+            return True, False
+
+    def _make_handler(self) -> type[BaseHTTPRequestHandler]:
+        outer = self
+
+        class _McpSseHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                pass
+
+            def _send_json(self, code: int, payload: Dict[str, Any], extra_headers: Optional[Dict[str, str]] = None) -> None:
+                raw = outer._redact(json.dumps(payload, ensure_ascii=False)).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Connection", "close")
+                for hk, hv in (extra_headers or {}).items():
+                    self.send_header(hk, hv)
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _authorize(self) -> bool:
+                if not outer._verify_host_and_origin(self.headers.get("Host"), self.headers.get("Origin")):
+                    self._send_json(403, {"error": "forbidden host or origin"})
+                    return False
+                if not outer._verify_bearer(self.headers.get("Authorization")):
+                    self._send_json(
+                        401,
+                        {"error": "unauthorized"},
+                        extra_headers={"WWW-Authenticate": 'Bearer realm="xeno-mcp"'},
+                    )
+                    return False
+                return True
+
+            def do_GET(self) -> None:
+                if not self._authorize():
+                    return
+                parsed = urllib.parse.urlsplit(self.path)
+                if parsed.path == "/health":
+                    self._send_json(200, {"status": "ok", "transport": "http-sse", "tools": len(TOOLS)})
+                    return
+                if parsed.path != "/sse":
+                    self._send_json(404, {"error": "not found"})
+                    return
+                sid, q = outer._register_session()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache, no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                try:
+                    self.wfile.write(f"event: endpoint\ndata: /message?session_id={sid}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                    elapsed = 0.0
+                    while not outer._stopping.is_set():
+                        try:
+                            item = q.get(timeout=0.25)
+                            elapsed = 0.0
+                        except queue.Empty:
+                            elapsed += 0.25
+                            if elapsed >= outer._keepalive_interval_s:
+                                self.wfile.write(b": keepalive\n\n")
+                                self.wfile.flush()
+                                elapsed = 0.0
+                            continue
+                        if item is None:
+                            break
+                        safe_item = outer._redact(item)
+                        self.wfile.write(f"event: message\ndata: {safe_item}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    pass
+                finally:
+                    outer._drop_session(sid)
+
+            def do_POST(self) -> None:
+                if not self._authorize():
+                    return
+                parsed = urllib.parse.urlsplit(self.path)
+                if parsed.path != "/message":
+                    self._send_json(404, {"error": "not found"})
+                    return
+                raw_len = self.headers.get("Content-Length")
+                try:
+                    length = int(raw_len) if raw_len is not None else 0
+                except ValueError:
+                    self._send_json(400, {"error": "invalid Content-Length"})
+                    return
+                if length < 0 or length > MAX_SSE_BODY_BYTES:
+                    self._send_json(413, {"error": "payload too large"})
+                    return
+                raw_body = self.rfile.read(length) if length > 0 else b""
+                try:
+                    msg = json.loads(raw_body.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    self._send_json(400, outer.mcp_server._error(None, -32700, "Parse error"))
+                    return
+                try:
+                    resp = outer.mcp_server.handle(msg)
+                except Exception as exc:
+                    msg_id = msg.get("id") if isinstance(msg, dict) else None
+                    resp = outer.mcp_server._error(msg_id, -32603, f"Internal error: {type(exc).__name__}: {exc}")
+
+                qs = urllib.parse.parse_qs(parsed.query)
+                sid_list = qs.get("session_id")
+                if sid_list:
+                    sid = sid_list[0]
+                    if resp is None:
+                        self._send_json(202, {"accepted": True})
+                        return
+                    found, enqueued = outer._enqueue_session(sid, json.dumps(resp, ensure_ascii=False))
+                    if not found:
+                        self._send_json(404, {"error": "unknown session_id"})
+                        return
+                    if not enqueued:
+                        self._send_json(503, {"error": "session queue full"})
+                        return
+                    self._send_json(202, {"accepted": True, "session_id": sid})
+                    return
+                if resp is None:
+                    self._send_json(202, {"accepted": True})
+                    return
+                self._send_json(200, resp)
+
+        return _McpSseHandler
+
+    def start(self) -> str:
+        if self._httpd is not None:
+            return self.url
+        self._stopping.clear()
+        httpd = ThreadingHTTPServer((self.host, self._requested_port), self._make_handler())
+        httpd.daemon_threads = True
+        self._httpd = httpd
+        t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        self._thread = t
+        t.start()
+        return self.url
+
+    def stop(self) -> None:
+        self._stopping.set()
+        with self._sessions_lock:
+            queues = list(self._sessions.values())
+            self._sessions.clear()
+        for q in queues:
+            try:
+                q.put_nowait(None)
+            except queue.Full:
+                pass
+        httpd = self._httpd
+        thread = self._thread
+        self._httpd = None
+        self._thread = None
+        if httpd is not None:
+            httpd.shutdown()
+            httpd.server_close()
+        if thread is not None:
+            thread.join(timeout=3.0)
+
+    def __enter__(self) -> McpHttpSseServer:
+        self.start()
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.stop()
 
 
 def _self_check() -> int:
