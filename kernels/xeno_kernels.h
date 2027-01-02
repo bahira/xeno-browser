@@ -64,7 +64,39 @@ XENO_KERNEL_API size_t xl_dom_dump(const uint8_t *html, size_t n, uint8_t *out, 
 
 XENO_KERNEL_API size_t xl_dom_node_count(const uint8_t *html, size_t n);
 
+XENO_KERNEL_API size_t xl_dom_extract_meta(
+    const uint8_t *html,
+    size_t n,
+    uint8_t *out,
+    size_t out_cap
+);
+
+XENO_KERNEL_API size_t xl_dom_query_selector_all(
+    const uint8_t *html,
+    size_t n,
+    const uint8_t *sel,
+    size_t sel_n,
+    uint32_t *offsets_out,
+    size_t cap
+);
+
 /* kernels/xl_css.c */
+XENO_KERNEL_API size_t xl_css_filter_media(
+    const uint8_t *css,
+    size_t n,
+    float viewport_w,
+    int prefers_dark,
+    uint8_t *out,
+    size_t out_cap
+);
+
+XENO_KERNEL_API int xl_css_match_pseudo(
+    const uint8_t *pseudo,
+    size_t pseudo_n,
+    size_t child_idx,
+    size_t sibling_count
+);
+
 XENO_KERNEL_API size_t xl_css_rule_count(const uint8_t *css, size_t n);
 
 XENO_KERNEL_API size_t xl_css_parse_rules(const uint8_t *css, size_t n, uint8_t *out, size_t out_cap);

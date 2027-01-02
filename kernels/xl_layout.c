@@ -61,6 +61,15 @@
 #define XLL_LIST_UL     1u
 #define XLL_LIST_OL     2u
 
+#define XLL_POS_STATIC   0u
+#define XLL_POS_RELATIVE 1u
+#define XLL_POS_ABSOLUTE 2u
+
+#define XLL_POS_SET_TOP    1u
+#define XLL_POS_SET_RIGHT  2u
+#define XLL_POS_SET_BOTTOM 4u
+#define XLL_POS_SET_LEFT   8u
+
 typedef struct {
     float x, y, w, h;
     float pl, pr, pt, pb;
@@ -69,8 +78,10 @@ typedef struct {
     float border_radius;
     float min_w, max_w;
     float mt, mb, ml, mr;
+    float pos_top, pos_right, pos_bottom, pos_left;
     float flex_grow;
     float font_size;
+    int32_t z_index;
     uint32_t bg_rgba;
     uint32_t border_rgba;
     uint32_t fg_rgba;
@@ -86,6 +97,11 @@ typedef struct {
     uint8_t text_align;
     uint8_t text_deco;
     uint8_t marker_kind;
+    uint8_t position;
+    uint8_t pos_set;
+    uint8_t overflow_hidden;
+    uint8_t is_table_row;
+    uint8_t is_img;
     size_t parent_idx;
     size_t first_child;
     size_t last_child;
@@ -112,8 +128,16 @@ typedef struct {
     uint8_t text_deco;
     uint8_t list_kind;
     uint8_t marker_kind;
+    uint8_t position;
+    uint8_t pos_set;
+    uint8_t overflow_hidden;
+    uint8_t is_table_row;
+    uint8_t is_img;
+    uint8_t has_z_index;
     uint16_t list_counter;
     uint16_t marker_num;
+    int32_t z_index;
+    float pos_top, pos_right, pos_bottom, pos_left;
     float width_px;      /* <0 means auto */
     float width_pct;     /* >=0 means % of parent content width */
     float min_w_px;      /* <0 means unset */
@@ -424,6 +448,14 @@ static void xll_apply_defaults(xll_frame *f) {
     f->list_counter = 0u;
     f->marker_kind = XLL_LIST_NONE;
     f->marker_num = 0u;
+    f->position = XLL_POS_STATIC;
+    f->pos_set = 0u;
+    f->pos_top = f->pos_right = f->pos_bottom = f->pos_left = 0.0f;
+    f->z_index = 0;
+    f->has_z_index = 0u;
+    f->overflow_hidden = 0u;
+    f->is_table_row = 0u;
+    f->is_img = 0u;
 
     if (xll_eq_ci(f->tag, f->tag_n, "h1")) {
         f->font_size = 32.0f; f->mt = 14.0f; f->mb = 14.0f; f->bg_rgba = 0xFF241E12u;
@@ -448,7 +480,33 @@ static void xll_apply_defaults(xll_frame *f) {
     } else if (xll_eq_ci(f->tag, f->tag_n, "hr")) {
         f->mt = 8.0f; f->mb = 8.0f; f->height_px = 2.0f; f->bg_rgba = 0xFF2B3142u; f->has_bg = 1u;
     } else if (xll_eq_ci(f->tag, f->tag_n, "img")) {
-        f->height_px = 64.0f; f->bg_rgba = 0xFF1D2A38u;
+        f->width_px = 120.0f;
+        f->height_px = 60.0f;
+        f->pt = 4.0f; f->pr = 4.0f; f->pb = 4.0f; f->pl = 4.0f;
+        f->border_box = 1u;
+        f->bg_rgba = 0xFF1D2A38u;
+        f->border_w = 1.0f; f->bt = f->br = f->bb = f->bl = 1.0f;
+        f->border_rgba = 0xFF334155u;
+        f->has_border = 1u;
+        f->is_img = 1u;
+    } else if (xll_eq_ci(f->tag, f->tag_n, "table")) {
+        f->mt = 8.0f; f->mb = 8.0f; f->bg_rgba = 0xFF0E131Cu;
+    } else if (xll_eq_ci(f->tag, f->tag_n, "thead") || xll_eq_ci(f->tag, f->tag_n, "tbody") ||
+               xll_eq_ci(f->tag, f->tag_n, "tfoot")) {
+        f->display = XLL_DISP_BLOCK;
+    } else if (xll_eq_ci(f->tag, f->tag_n, "tr")) {
+        f->display = XLL_DISP_FLEX;
+        f->flex_dir = XLL_FLEX_ROW;
+        f->align_items = XLL_AI_STRETCH;
+        f->is_table_row = 1u;
+    } else if (xll_eq_ci(f->tag, f->tag_n, "td")) {
+        f->pt = 6.0f; f->pr = 8.0f; f->pb = 6.0f; f->pl = 8.0f;
+        f->border_box = 1u;
+        f->bg_rgba = 0xFF141822u;
+    } else if (xll_eq_ci(f->tag, f->tag_n, "th")) {
+        f->pt = 6.0f; f->pr = 8.0f; f->pb = 6.0f; f->pl = 8.0f;
+        f->border_box = 1u;
+        f->bg_rgba = 0xFF1F2937u;
     } else if (xll_eq_ci(f->tag, f->tag_n, "body")) {
         f->pt = 16.0f; f->pr = 24.0f; f->pb = 16.0f; f->pl = 24.0f; f->bg_rgba = 0xFF06070Au;
     } else if (xll_eq_ci(f->tag, f->tag_n, "article") || xll_eq_ci(f->tag, f->tag_n, "section")) {
@@ -494,9 +552,55 @@ static void xll_apply_css_decls(xll_frame *f, const char *decls, size_t n) {
 
         if (xll_eq_ci(prop, pn, "display")) {
             if (xll_eq_ci(val, vn, "none")) f->display = XLL_DISP_NONE;
-            else if (xll_eq_ci(val, vn, "block")) f->display = XLL_DISP_BLOCK;
-            else if (xll_eq_ci(val, vn, "flex")) f->display = XLL_DISP_FLEX;
+            else if (xll_eq_ci(val, vn, "block") || xll_eq_ci(val, vn, "table") ||
+                     xll_eq_ci(val, vn, "table-cell")) f->display = XLL_DISP_BLOCK;
+            else if (xll_eq_ci(val, vn, "table-row")) {
+                f->display = XLL_DISP_FLEX;
+                f->flex_dir = XLL_FLEX_ROW;
+                f->align_items = XLL_AI_STRETCH;
+                f->is_table_row = 1u;
+            } else if (xll_eq_ci(val, vn, "flex")) f->display = XLL_DISP_FLEX;
             else if (xll_eq_ci(val, vn, "inline") || xll_eq_ci(val, vn, "inline-block")) f->display = XLL_DISP_INLINE;
+        } else if (xll_eq_ci(prop, pn, "overflow") || xll_eq_ci(prop, pn, "overflow-x") ||
+                   xll_eq_ci(prop, pn, "overflow-y")) {
+            if (xll_eq_ci(val, vn, "hidden") || xll_eq_ci(val, vn, "clip")) f->overflow_hidden = 1u;
+            else if (xll_eq_ci(val, vn, "visible")) f->overflow_hidden = 0u;
+        } else if (xll_eq_ci(prop, pn, "position")) {
+            if (xll_eq_ci(val, vn, "relative")) f->position = XLL_POS_RELATIVE;
+            else if (xll_eq_ci(val, vn, "absolute")) f->position = XLL_POS_ABSOLUTE;
+            else if (xll_eq_ci(val, vn, "static")) f->position = XLL_POS_STATIC;
+        } else if (xll_eq_ci(prop, pn, "top")) {
+            if (xll_parse_length(val, vn, &lv, &pct) && !pct) { f->pos_top = lv; f->pos_set |= XLL_POS_SET_TOP; }
+        } else if (xll_eq_ci(prop, pn, "right")) {
+            if (xll_parse_length(val, vn, &lv, &pct) && !pct) { f->pos_right = lv; f->pos_set |= XLL_POS_SET_RIGHT; }
+        } else if (xll_eq_ci(prop, pn, "bottom")) {
+            if (xll_parse_length(val, vn, &lv, &pct) && !pct) { f->pos_bottom = lv; f->pos_set |= XLL_POS_SET_BOTTOM; }
+        } else if (xll_eq_ci(prop, pn, "left")) {
+            if (xll_parse_length(val, vn, &lv, &pct) && !pct) { f->pos_left = lv; f->pos_set |= XLL_POS_SET_LEFT; }
+        } else if (xll_eq_ci(prop, pn, "z-index")) {
+            if (xll_eq_ci(val, vn, "auto")) {
+                f->z_index = 0;
+                f->has_z_index = 0u;
+            } else {
+                size_t zp = 0u;
+                int zneg = 0;
+                if (zp < vn && val[zp] == '-') { zneg = 1; zp++; }
+                else if (zp < vn && val[zp] == '+') { zp++; }
+                int64_t zv = 0;
+                int zgot = 0;
+                while (zp < vn && val[zp] >= '0' && val[zp] <= '9') {
+                    if (zv < 1000000) zv = zv * 10 + (int64_t)(val[zp] - '0');
+                    zp++;
+                    zgot = 1;
+                }
+                if (zgot) {
+                    if (zneg) zv = -zv;
+                    if (zv > 1000000) zv = 1000000;
+                    if (zv < -1000000) zv = -1000000;
+                    f->z_index = (int32_t)zv;
+                    f->has_z_index = 1u;
+                }
+            }
         } else if (xll_eq_ci(prop, pn, "flex-direction")) {
             if (xll_eq_ci(val, vn, "column") || xll_eq_ci(val, vn, "column-reverse")) f->flex_dir = XLL_FLEX_COL;
             else if (xll_eq_ci(val, vn, "row") || xll_eq_ci(val, vn, "row-reverse")) f->flex_dir = XLL_FLEX_ROW;
@@ -637,6 +741,8 @@ static void xll_extract_attr(
     size_t i = 0u;
     while (i < attrs_n) {
         while (i < attrs_n && xll_is_space((uint8_t)attrs[i])) i++;
+        if (i >= attrs_n) break;
+        if (attrs[i] == '>') { i++; continue; }
         size_t ns = i;
         while (i < attrs_n && attrs[i] != '=' && attrs[i] != '>' && !xll_is_space((uint8_t)attrs[i])) i++;
         size_t nn = i - ns;
@@ -656,6 +762,9 @@ static void xll_extract_attr(
                 while (i < attrs_n && !xll_is_space((uint8_t)attrs[i])) i++;
                 vn = i - vs;
             }
+        } else if (nn == 0u) {
+            i++;
+            continue;
         }
         if (nn > 0u && xll_eq_ci(attrs + ns, nn, name)) {
             size_t copy = (vn < dst_cap - 1u) ? vn : (dst_cap - 1u);
@@ -803,8 +912,13 @@ static size_t xll_emit_box(xll_emit_ctx *ec, const xll_frame *f, size_t parent_i
         m->mb = f->mb;
         m->ml = f->ml;
         m->mr = f->mr;
+        m->pos_top = f->pos_top;
+        m->pos_right = f->pos_right;
+        m->pos_bottom = f->pos_bottom;
+        m->pos_left = f->pos_left;
         m->flex_grow = f->flex_grow;
         m->font_size = f->font_size;
+        m->z_index = f->z_index;
         m->bg_rgba = eff_bg;
         m->border_rgba = eff_border;
         m->fg_rgba = eff_fg;
@@ -820,6 +934,11 @@ static size_t xll_emit_box(xll_emit_ctx *ec, const xll_frame *f, size_t parent_i
         m->text_deco = f->text_deco;
         m->marker_kind = f->marker_kind;
         m->marker_num = f->marker_num;
+        m->position = f->position;
+        m->pos_set = f->pos_set;
+        m->overflow_hidden = f->overflow_hidden;
+        m->is_table_row = f->is_table_row;
+        m->is_img = f->is_img;
         m->parent_idx = parent_idx;
         m->first_child = SIZE_MAX;
         m->last_child = SIZE_MAX;
@@ -886,11 +1005,11 @@ static void xll_layout_flex_container(xll_frame *f, xll_emit_ctx *ec, float *inn
     if (!ec->meta || f->out_idx >= ec->meta_cap) return;
     xll_box_meta *pm = &ec->meta[f->out_idx];
 
-    /* Gather direct non-none flex items into a bounded temporary array */
+    /* Gather direct non-none, non-absolute flex/table-row items into a bounded temporary array */
     size_t n_children = 0u;
     size_t ch = pm->first_child;
     while (ch != SIZE_MAX && ch < ec->meta_cap && n_children < XLL_MAX_BOXES) {
-        if (ec->meta[ch].display != XLL_DISP_NONE) n_children++;
+        if (ec->meta[ch].display != XLL_DISP_NONE && ec->meta[ch].position != XLL_POS_ABSOLUTE) n_children++;
         ch = ec->meta[ch].next_sibling;
     }
     if (n_children == 0u) return;
@@ -900,7 +1019,7 @@ static void xll_layout_flex_container(xll_frame *f, xll_emit_ctx *ec, float *inn
     size_t ni = 0u;
     ch = pm->first_child;
     while (ch != SIZE_MAX && ch < ec->meta_cap && ni < n_children) {
-        if (ec->meta[ch].display != XLL_DISP_NONE) items[ni++] = ch;
+        if (ec->meta[ch].display != XLL_DISP_NONE && ec->meta[ch].position != XLL_POS_ABSOLUTE) items[ni++] = ch;
         ch = ec->meta[ch].next_sibling;
     }
     n_children = ni;
@@ -988,7 +1107,8 @@ static void xll_layout_flex_container(xll_frame *f, xll_emit_ctx *ec, float *inn
                 if (n_auto > 0u) {
                     float rem = avail - fixed_main - line_gap_total;
                     auto_w = rem / (float)n_auto;
-                    if (auto_w < 16.0f) auto_w = 16.0f;
+                    float min_auto = f->is_table_row ? 0.0f : 16.0f;
+                    if (auto_w < min_auto) auto_w = min_auto;
                 }
                 for (size_t k = line_start; k < line_end; k++) {
                     xll_box_meta *cm = &ec->meta[items[k]];
@@ -1162,7 +1282,7 @@ static void xll_finalize_box(xll_frame *f, xll_frame *parent, xll_emit_ctx *ec) 
         if (f->out_idx != SIZE_MAX) {
             xll_write_box_geom(ec, f->out_idx, f->x, f->y, f->w, f->h);
         }
-        if (parent) {
+        if (parent && f->position != XLL_POS_ABSOLUTE) {
             parent->cur_y = f->y + f->h;
             parent->prev_mb = f->mb;
             parent->has_prev_mb = 1;
@@ -1181,17 +1301,24 @@ static void xll_finalize_box(xll_frame *f, xll_frame *parent, xll_emit_ctx *ec) 
             line_h = f->border_box ? ((f->height_px > chrome_y) ? f->height_px : chrome_y) : (f->height_px + chrome_y);
         }
 
-        if (parent->line_x > 0.0f && parent->line_x + box_w > parent->content_w) {
-            parent->cur_y += parent->line_h;
-            parent->line_x = 0.0f;
-            parent->line_h = 0.0f;
+        if (f->position != XLL_POS_ABSOLUTE) {
+            if (parent->line_x > 0.0f && parent->line_x + box_w > parent->content_w) {
+                parent->cur_y += parent->line_h;
+                parent->line_x = 0.0f;
+                parent->line_h = 0.0f;
+            }
+            f->x = parent->content_x + parent->line_x + f->ml;
+            f->y = parent->cur_y;
+            f->w = (box_w > parent->content_w) ? parent->content_w : box_w;
+            f->h = line_h;
+            parent->line_x += f->w + f->ml + f->mr;
+            if (f->h > parent->line_h) parent->line_h = f->h;
+        } else {
+            f->x = parent->content_x + f->ml;
+            f->y = parent->cur_y;
+            f->w = box_w;
+            f->h = line_h;
         }
-        f->x = parent->content_x + parent->line_x + f->ml;
-        f->y = parent->cur_y;
-        f->w = (box_w > parent->content_w) ? parent->content_w : box_w;
-        f->h = line_h;
-        parent->line_x += f->w + f->ml + f->mr;
-        if (f->h > parent->line_h) parent->line_h = f->h;
 
         if (f->out_idx != SIZE_MAX) {
             xll_write_box_geom(ec, f->out_idx, f->x, f->y, f->w, f->h);
@@ -1444,12 +1571,33 @@ static size_t xll_layout_internal(
             f->is_void = (uint8_t)(self_close || xll_is_void_tag(f->tag, f->tag_n));
             f->hidden = (uint8_t)(par->hidden || xll_is_non_rendered_tag(f->tag, f->tag_n));
 
+            char img_alt[XLL_MAX_BOX_TEXT + 1];
+            size_t img_alt_n = 0u;
+            img_alt[0] = '\0';
+
             if (!f->hidden) {
                 xll_extract_attr((const char *)(html + attrs_s), attrs_e - attrs_s, "id", f->id, XLL_MAX_ID, &f->id_n);
                 xll_extract_attr((const char *)(html + attrs_s), attrs_e - attrs_s, "class", f->cls, XLL_MAX_CLASS, &f->cls_n);
                 xll_apply_defaults(f);
                 f->text_align = par->text_align;
                 f->vis_hidden = par->vis_hidden;
+
+                /* Honor HTML width/height/alt attributes on <img> before CSS overrides */
+                if (f->is_img) {
+                    char attr_v[64];
+                    size_t attr_vn = 0u;
+                    float lv = 0.0f;
+                    int pct = 0;
+                    xll_extract_attr((const char *)(html + attrs_s), attrs_e - attrs_s, "width", attr_v, sizeof(attr_v), &attr_vn);
+                    if (attr_vn > 0u && xll_parse_length(attr_v, attr_vn, &lv, &pct) && !pct && lv >= 0.0f) {
+                        f->width_px = lv;
+                    }
+                    xll_extract_attr((const char *)(html + attrs_s), attrs_e - attrs_s, "height", attr_v, sizeof(attr_v), &attr_vn);
+                    if (attr_vn > 0u && xll_parse_length(attr_v, attr_vn, &lv, &pct) && !pct && lv >= 0.0f) {
+                        f->height_px = lv;
+                    }
+                    xll_extract_attr((const char *)(html + attrs_s), attrs_e - attrs_s, "alt", img_alt, sizeof(img_alt), &img_alt_n);
+                }
 
                 /* Build ancestor path string (e.g. "html>body>div.card>section") */
                 char anc_buf[512];
@@ -1529,6 +1677,9 @@ static size_t xll_layout_internal(
                 }
 
                 f->eff_opacity = par->eff_opacity * f->opacity;
+                if (!f->has_z_index && par->z_index != 0) {
+                    f->z_index = par->z_index;
+                }
 
                 /* Attach ul/ol list markers to direct <li> items */
                 if (xll_eq_ci(f->tag, f->tag_n, "li") && par->list_kind != XLL_LIST_NONE) {
@@ -1554,12 +1705,12 @@ static size_t xll_layout_internal(
                 }
 
                 if (f->display == XLL_DISP_BLOCK || f->display == XLL_DISP_FLEX) {
-                    if (par->line_h > 0.0f) {
+                    if (f->position != XLL_POS_ABSOLUTE && par->line_h > 0.0f) {
                         par->cur_y += par->line_h;
                         par->line_x = 0.0f;
                         par->line_h = 0.0f;
                     }
-                    float gap = (par->display == XLL_DISP_FLEX)
+                    float gap = (par->display == XLL_DISP_FLEX || f->position == XLL_POS_ABSOLUTE)
                         ? f->mt
                         : (par->has_prev_mb ? xll_collapse_pair(par->prev_mb, f->mt) : f->mt);
                     f->x = par->content_x + f->ml;
@@ -1595,6 +1746,9 @@ static size_t xll_layout_internal(
                     f->out_idx = xll_emit_box(&ec, f, par->out_idx, f->x, f->y, f->w, 0.0f);
                 } else {
                     f->out_idx = xll_emit_box(&ec, f, par->out_idx, par->content_x, par->cur_y, 0.0f, 0.0f);
+                }
+                if (f->is_img && img_alt_n > 0u && f->out_idx != SIZE_MAX) {
+                    xll_capture_text(&ec, f->out_idx, (const uint8_t *)img_alt, img_alt_n);
                 }
             }
 
@@ -1634,6 +1788,50 @@ static size_t xll_layout_internal(
     while (sp > 1u) {
         xll_finalize_box(&stack[sp - 1u], &stack[sp - 2u], &ec);
         sp--;
+    }
+
+    /* Post-layout pass: apply position: relative and position: absolute offsets (v8.2 #53) */
+    size_t n_meta = (ec.count < ec.meta_cap) ? ec.count : ec.meta_cap;
+    for (size_t bi = 0u; bi < n_meta; bi++) {
+        xll_box_meta *m = &ec.meta[bi];
+        if (m->position == XLL_POS_RELATIVE) {
+            float dx = (m->pos_set & XLL_POS_SET_LEFT) ? m->pos_left
+                     : ((m->pos_set & XLL_POS_SET_RIGHT) ? -m->pos_right : 0.0f);
+            float dy = (m->pos_set & XLL_POS_SET_TOP) ? m->pos_top
+                     : ((m->pos_set & XLL_POS_SET_BOTTOM) ? -m->pos_bottom : 0.0f);
+            if (dx != 0.0f || dy != 0.0f) {
+                xll_shift_subtree(&ec, bi, dx, dy);
+            }
+        } else if (m->position == XLL_POS_ABSOLUTE) {
+            float cb_x = 0.0f, cb_y = 0.0f, cb_w = viewport_w, cb_h = view_h;
+            size_t anc = m->parent_idx;
+            size_t depth = 0u;
+            while (anc != SIZE_MAX && anc < n_meta && depth < XLL_MAX_DEPTH) {
+                const xll_box_meta *am = &ec.meta[anc];
+                if (am->position == XLL_POS_RELATIVE || am->position == XLL_POS_ABSOLUTE) {
+                    cb_x = am->x;
+                    cb_y = am->y;
+                    cb_w = am->w;
+                    cb_h = am->h;
+                    break;
+                }
+                anc = am->parent_idx;
+                depth++;
+            }
+            if (!m->has_explicit_w &&
+                (m->pos_set & XLL_POS_SET_LEFT) && (m->pos_set & XLL_POS_SET_RIGHT)) {
+                float nw = cb_w - m->pos_left - m->pos_right;
+                if (nw < 0.0f) nw = 0.0f;
+                xll_write_box_geom(&ec, bi, m->x, m->y, nw, m->h);
+            }
+            float nx = m->x;
+            float ny = m->y;
+            if (m->pos_set & XLL_POS_SET_LEFT) nx = cb_x + m->pos_left;
+            else if (m->pos_set & XLL_POS_SET_RIGHT) nx = cb_x + cb_w - m->w - m->pos_right;
+            if (m->pos_set & XLL_POS_SET_TOP) ny = cb_y + m->pos_top;
+            else if (m->pos_set & XLL_POS_SET_BOTTOM) ny = cb_y + cb_h - m->h - m->pos_bottom;
+            xll_shift_subtree(&ec, bi, nx - m->x, ny - m->y);
+        }
     }
 
     free(stack);
@@ -1681,6 +1879,59 @@ static uint32_t xll_auto_text_color(uint32_t bg_rgba) {
     return (luma > 165u) ? 0xFF111827u : 0xFFE8ECF4u;
 }
 
+/* Iterative stable bottom-up merge sort by z_index ascending (v8.2 #54) */
+static void xll_stable_sort_zindex(const xll_box_meta *meta, size_t *order, size_t *tmp, size_t n) {
+    for (size_t width = 1u; width < n; width *= 2u) {
+        for (size_t left = 0u; left < n; left += 2u * width) {
+            size_t mid = left + width;
+            if (mid > n) mid = n;
+            size_t right = left + 2u * width;
+            if (right > n) right = n;
+            size_t i = left, j = mid, k = left;
+            while (i < mid && j < right) {
+                /* <= preserves document order for equal z_index (stable) */
+                if (meta[order[i]].z_index <= meta[order[j]].z_index) {
+                    tmp[k++] = order[i++];
+                } else {
+                    tmp[k++] = order[j++];
+                }
+            }
+            while (i < mid) tmp[k++] = order[i++];
+            while (j < right) tmp[k++] = order[j++];
+        }
+        memcpy(order, tmp, n * sizeof(size_t));
+    }
+}
+
+static int xll_paint_rect_c(
+    uint8_t *fb, uint32_t fb_w, uint32_t fb_h,
+    float x, float y, float w, float h, uint32_t rgba,
+    int is_clipped, float cx0, float cy0, float cx1, float cy1
+) {
+    if (is_clipped) {
+        return xl_paint_boxes_clipped(
+            fb, fb_w, fb_h, &x, &y, &w, &h, &rgba, 1u,
+            cx0, cy0, cx1 - cx0, cy1 - cy0
+        );
+    }
+    return xl_paint_boxes(fb, fb_w, fb_h, &x, &y, &w, &h, &rgba, 1u);
+}
+
+static size_t xll_paint_text_c(
+    uint8_t *fb, uint32_t fb_w, uint32_t fb_h,
+    float x, float y, const uint8_t *text, size_t len,
+    uint32_t rgba, uint32_t scale,
+    int is_clipped, float cx0, float cy0, float cx1, float cy1
+) {
+    if (is_clipped) {
+        return xl_paint_text_clipped(
+            fb, fb_w, fb_h, x, y, text, len, rgba, scale,
+            cx0, cy0, cx1 - cx0, cy1 - cy0
+        );
+    }
+    return xl_paint_text(fb, fb_w, fb_h, x, y, text, len, rgba, scale);
+}
+
 XENO_KERNEL_API int xl_layout_paint_doc(
     const uint8_t *html,
     size_t html_n,
@@ -1723,16 +1974,62 @@ XENO_KERNEL_API int xl_layout_paint_doc(
     );
     if (total > cap) total = cap;
 
+    /* Build stable painter's order (sorted by z-index ascending if any box has z_index != 0) */
+    size_t *order = NULL;
+    int need_zsort = 0;
+    for (size_t i = 0u; i < total; i++) {
+        if (vis[i] && meta[i].z_index != 0) {
+            need_zsort = 1;
+            break;
+        }
+    }
+    if (need_zsort && total > 1u) {
+        order = (size_t *)malloc(total * sizeof(size_t));
+        size_t *tmp = (size_t *)malloc(total * sizeof(size_t));
+        if (order && tmp) {
+            for (size_t i = 0u; i < total; i++) order[i] = i;
+            xll_stable_sort_zindex(meta, order, tmp, total);
+        } else {
+            free(order);
+            order = NULL;
+        }
+        free(tmp);
+    }
+
     size_t nv = 0u;
     int painted = 0;
 
-    for (size_t i = 0u; i < total; i++) {
+    for (size_t oi = 0u; oi < total; oi++) {
+        size_t i = order ? order[oi] : oi;
         if (!vis[i]) continue;
         nv++;
 
         const xll_box_meta *m = &meta[i];
         /* visibility: hidden reserves layout space (counted above) but skips painting */
         if (m->vis_hidden) continue;
+
+        /* Compute hierarchical overflow: hidden clip rect from strict ancestors (v8.2 #52) */
+        float cx0 = 0.0f, cy0 = 0.0f, cx1 = (float)fb_w, cy1 = (float)fb_h;
+        int is_clipped = 0;
+        size_t anc = m->parent_idx;
+        size_t depth = 0u;
+        while (anc != SIZE_MAX && anc < total && depth < XLL_MAX_DEPTH) {
+            const xll_box_meta *am = &meta[anc];
+            if (am->overflow_hidden) {
+                float ax0 = am->x;
+                float ay0 = am->y - scroll_y;
+                float ax1 = ax0 + am->w;
+                float ay1 = ay0 + am->h;
+                if (ax0 > cx0) cx0 = ax0;
+                if (ay0 > cy0) cy0 = ay0;
+                if (ax1 < cx1) cx1 = ax1;
+                if (ay1 < cy1) cy1 = ay1;
+                is_clipped = 1;
+            }
+            anc = am->parent_idx;
+            depth++;
+        }
+        if (cx0 >= cx1 || cy0 >= cy1) continue;
 
         float bx = xs[i];
         float by = ys[i] - scroll_y;
@@ -1741,73 +2038,88 @@ XENO_KERNEL_API int xl_layout_paint_doc(
         uint32_t bg = cs[i];
         int drew_box = 0;
 
-        /* 1. Background fill (rounded rect or sharp rect) */
+        /* 1. Background fill (rounded rect or sharp rect, clipped to ancestor overflow: hidden) */
         if (((bg >> 24) & 0xFFu) > 0u) {
-            if (m->border_radius > 0.0f) {
+            if (m->border_radius > 0.0f &&
+                (!is_clipped || (bx >= cx0 && by >= cy0 && bx + bw <= cx1 && by + bh <= cy1))) {
                 drew_box |= xl_paint_rounded_rect(fb, fb_w, fb_h, bx, by, bw, bh, m->border_radius, bg);
             } else {
-                drew_box |= xl_paint_boxes(fb, fb_w, fb_h, &bx, &by, &bw, &bh, &bg, 1u);
+                drew_box |= xll_paint_rect_c(fb, fb_w, fb_h, bx, by, bw, bh, bg, is_clipped, cx0, cy0, cx1, cy1);
             }
         }
 
-        /* 2. Borders (uniform fast path or per-side decomposition) */
+        /* 2. Borders (uniform fast path when unclipped, or per-side clipped decomposition) */
         if (m->has_border && ((m->border_rgba >> 24) & 0xFFu) > 0u) {
-            if (m->bt > 0.0f && m->bt == m->br && m->br == m->bb && m->bb == m->bl) {
+            if (!is_clipped && m->bt > 0.0f && m->bt == m->br && m->br == m->bb && m->bb == m->bl) {
                 drew_box |= xl_paint_border(fb, fb_w, fb_h, bx, by, bw, bh, m->bt, m->border_rgba);
             } else {
                 uint32_t bcol = m->border_rgba;
                 if (m->bt > 0.0f) {
                     float ry = by, rh = (m->bt < bh) ? m->bt : bh;
-                    drew_box |= xl_paint_boxes(fb, fb_w, fb_h, &bx, &ry, &bw, &rh, &bcol, 1u);
+                    drew_box |= xll_paint_rect_c(fb, fb_w, fb_h, bx, ry, bw, rh, bcol, is_clipped, cx0, cy0, cx1, cy1);
                 }
                 if (m->bb > 0.0f && bh > m->bt) {
                     float rh = (m->bb < bh - m->bt) ? m->bb : (bh - m->bt);
                     float ry = by + bh - rh;
-                    drew_box |= xl_paint_boxes(fb, fb_w, fb_h, &bx, &ry, &bw, &rh, &bcol, 1u);
+                    drew_box |= xll_paint_rect_c(fb, fb_w, fb_h, bx, ry, bw, rh, bcol, is_clipped, cx0, cy0, cx1, cy1);
                 }
                 float mid_h = bh - m->bt - m->bb;
                 if (mid_h > 0.0f) {
                     float mid_y = by + m->bt;
                     if (m->bl > 0.0f) {
                         float rw = (m->bl < bw) ? m->bl : bw;
-                        drew_box |= xl_paint_boxes(fb, fb_w, fb_h, &bx, &mid_y, &rw, &mid_h, &bcol, 1u);
+                        drew_box |= xll_paint_rect_c(fb, fb_w, fb_h, bx, mid_y, rw, mid_h, bcol, is_clipped, cx0, cy0, cx1, cy1);
                     }
                     if (m->br > 0.0f && bw > m->bl) {
                         float rw = (m->br < bw - m->bl) ? m->br : (bw - m->bl);
                         float rx = bx + bw - rw;
-                        drew_box |= xl_paint_boxes(fb, fb_w, fb_h, &rx, &mid_y, &rw, &mid_h, &bcol, 1u);
+                        drew_box |= xll_paint_rect_c(fb, fb_w, fb_h, rx, mid_y, rw, mid_h, bcol, is_clipped, cx0, cy0, cx1, cy1);
                     }
                 }
             }
         }
 
-        /* 2b. <ul>/<ol> list item bullet or number marker */
-        if (m->marker_kind == XLL_LIST_UL && bw > 8.0f && bh > 4.0f) {
-            uint32_t mcol = m->has_fg ? m->fg_rgba : xll_auto_text_color(bg);
-            float mx = bx + m->bl + 6.0f;
-            float my = by + m->pt + m->bt + 2.0f;
-            float mw = 4.0f, mh = 4.0f;
-            drew_box |= xl_paint_boxes(fb, fb_w, fb_h, &mx, &my, &mw, &mh, &mcol, 1u);
-        } else if (m->marker_kind == XLL_LIST_OL && bw > 16.0f && bh > 6.0f) {
-            uint32_t mcol = m->has_fg ? m->fg_rgba : xll_auto_text_color(bg);
-            char mbuf[8];
-            size_t mlen = 0u;
-            uint32_t num = m->marker_num ? m->marker_num : 1u;
-            char rev[8];
-            size_t rlen = 0u;
-            while (num > 0u && rlen < 6u) {
-                rev[rlen++] = (char)('0' + (num % 10u));
-                num /= 10u;
-            }
-            for (size_t rk = 0u; rk < rlen; rk++) mbuf[mlen++] = rev[rlen - 1u - rk];
-            mbuf[mlen++] = '.';
-            float mx = bx + m->bl + 2.0f;
-            float my = by + m->pt + m->bt;
-            (void)xl_paint_text(fb, fb_w, fb_h, mx, my, (const uint8_t *)mbuf, mlen, mcol, 1u);
+        /* Self clip for box's own text/markers if this box itself has overflow: hidden */
+        float tx0 = cx0, ty0 = cy0, tx1 = cx1, ty1 = cy1;
+        int self_clipped = is_clipped;
+        if (m->overflow_hidden) {
+            if (bx > tx0) tx0 = bx;
+            if (by > ty0) ty0 = by;
+            if (bx + bw < tx1) tx1 = bx + bw;
+            if (by + bh < ty1) ty1 = by + bh;
+            self_clipped = 1;
         }
 
-        /* 3. Text glyphs (with word wrap, text-align, underline) */
-        if (m->text_len > 0u && bw > 2.0f && bh > 2.0f &&
+        /* 2b. <ul>/<ol> list item bullet or number marker */
+        if (tx0 < tx1 && ty0 < ty1) {
+            if (m->marker_kind == XLL_LIST_UL && bw > 8.0f && bh > 4.0f) {
+                uint32_t mcol = m->has_fg ? m->fg_rgba : xll_auto_text_color(bg);
+                float mx = bx + m->bl + 6.0f;
+                float my = by + m->pt + m->bt + 2.0f;
+                float mw = 4.0f, mh = 4.0f;
+                drew_box |= xll_paint_rect_c(fb, fb_w, fb_h, mx, my, mw, mh, mcol, self_clipped, tx0, ty0, tx1, ty1);
+            } else if (m->marker_kind == XLL_LIST_OL && bw > 16.0f && bh > 6.0f) {
+                uint32_t mcol = m->has_fg ? m->fg_rgba : xll_auto_text_color(bg);
+                char mbuf[8];
+                size_t mlen = 0u;
+                uint32_t num = m->marker_num ? m->marker_num : 1u;
+                char rev[8];
+                size_t rlen = 0u;
+                while (num > 0u && rlen < 6u) {
+                    rev[rlen++] = (char)('0' + (num % 10u));
+                    num /= 10u;
+                }
+                for (size_t rk = 0u; rk < rlen; rk++) mbuf[mlen++] = rev[rlen - 1u - rk];
+                mbuf[mlen++] = '.';
+                float mx = bx + m->bl + 2.0f;
+                float my = by + m->pt + m->bt;
+                (void)xll_paint_text_c(fb, fb_w, fb_h, mx, my, (const uint8_t *)mbuf, mlen, mcol, 1u, self_clipped, tx0, ty0, tx1, ty1);
+            }
+        }
+
+        /* 3. Text glyphs (with word wrap, text-align, underline, clipping) */
+        if (tx0 < tx1 && ty0 < ty1 &&
+            m->text_len > 0u && bw > 2.0f && bh > 2.0f &&
             (size_t)m->text_off + (size_t)m->text_len <= XLL_TEXT_POOL_CAP) {
             uint32_t scale = 1u;
             if (m->font_size >= 40.0f) scale = 3u;
@@ -1844,11 +2156,11 @@ XENO_KERNEL_API int xl_layout_paint_doc(
                     } else if (m->text_align == XLL_ALIGN_RIGHT && avail_w > line_w) {
                         lx = tx + (avail_w - line_w);
                     }
-                    (void)xl_paint_text(fb, fb_w, fb_h, lx, ty, tptr + pos, take, fg, scale);
+                    (void)xll_paint_text_c(fb, fb_w, fb_h, lx, ty, tptr + pos, take, fg, scale, self_clipped, tx0, ty0, tx1, ty1);
                     if ((m->text_deco & XLL_TD_UNDERLINE) != 0u && line_w > 0.0f) {
                         float uy = ty + (float)(8u * scale);
                         float uh = (float)scale;
-                        (void)xl_paint_boxes(fb, fb_w, fb_h, &lx, &uy, &line_w, &uh, &fg, 1u);
+                        (void)xll_paint_rect_c(fb, fb_w, fb_h, lx, uy, line_w, uh, fg, self_clipped, tx0, ty0, tx1, ty1);
                     }
                     pos += take;
                     while (pos < tlen && tptr[pos] == ' ') pos++;
@@ -1862,6 +2174,7 @@ XENO_KERNEL_API int xl_layout_paint_doc(
 
     if (visible_out) *visible_out = nv;
 
+    free(order);
     free(xs); free(ys); free(ws); free(hs); free(cs); free(vis);
     free(meta); free(text_pool);
     return painted;

@@ -1795,6 +1795,7 @@ static int xc_match_attr_selector(
     while (i < attrs_n) {
         while (i < attrs_n && xc_is_space(attrs[i])) i++;
         if (i >= attrs_n) break;
+        if (attrs[i] == '>') { i++; continue; }
         size_t ns = i;
         while (i < attrs_n && attrs[i] != '=' && attrs[i] != '>' && !xc_is_space(attrs[i])) i++;
         size_t nn = i - ns;
@@ -1817,6 +1818,9 @@ static int xc_match_attr_selector(
                 av = attrs + vs;
                 avn = i - vs;
             }
+        } else if (nn == 0u) {
+            i++;
+            continue;
         }
         if (nn > 0u && xc_eq_ci(attrs + ns, nn, want_name, want_nlen)) {
             if (op == 0u) return 1;
@@ -2257,4 +2261,312 @@ XENO_KERNEL_API size_t xl_css_match_style_ex(
         css, css_n, tag, tag_n, elem_id, id_n, classes, cls_n,
         ancestor_path, anc_n, attrs, attrs_n, 1, out, out_cap
     );
+}
+
+/* =========================================================================
+ * v8.2 #108 — Iterative @media query filter (zero recursion, zero malloc)
+ * Evaluates max-width, min-width, prefers-color-scheme, screen/all/print.
+ * ========================================================================= */
+
+static int xc_parse_media_px(const uint8_t *s, size_t n, float *px_out) {
+    size_t off = 0u, len = n;
+    xc_trim(s, &off, &len);
+    if (len == 0u) return 0;
+    s += off;
+    n = len;
+    size_t pos = 0u;
+    double dv = 0.0;
+    if (!xc_parse_number(s, n, &pos, &dv)) return 0;
+    if (dv < 0.0 || dv > 1e9) return 0;
+    size_t uoff = pos, ulen = n - pos;
+    xc_trim(s, &uoff, &ulen);
+    if (ulen == 0u || xc_eq_ci_s(s + uoff, ulen, "px")) {
+        *px_out = (float)dv;
+        return 1;
+    }
+    if (xc_eq_ci_s(s + uoff, ulen, "rem") || xc_eq_ci_s(s + uoff, ulen, "em")) {
+        *px_out = (float)(dv * 16.0);
+        return 1;
+    }
+    return 0;
+}
+
+static int xc_eval_media_feature(const uint8_t *feat, size_t fn, float viewport_w, int prefers_dark) {
+    size_t off = 0u, len = fn;
+    xc_trim(feat, &off, &len);
+    if (len == 0u) return 0;
+    const uint8_t *s = feat + off;
+    const uint8_t *colon = (const uint8_t *)memchr(s, ':', len);
+    if (!colon) return 0;
+    size_t ko = 0u, kl = (size_t)(colon - s);
+    xc_trim(s, &ko, &kl);
+    size_t vo = (size_t)(colon - s) + 1u, vl = len - vo;
+    xc_trim(s, &vo, &vl);
+    if (kl == 0u || vl == 0u) return 0;
+
+    if (xc_eq_ci_s(s + ko, kl, "max-width")) {
+        float px = 0.0f;
+        if (!xc_parse_media_px(s + vo, vl, &px)) return 0;
+        return (xc_is_finite_f(viewport_w) && viewport_w >= 0.0f && viewport_w <= px) ? 1 : 0;
+    }
+    if (xc_eq_ci_s(s + ko, kl, "min-width")) {
+        float px = 0.0f;
+        if (!xc_parse_media_px(s + vo, vl, &px)) return 0;
+        return (xc_is_finite_f(viewport_w) && viewport_w >= 0.0f && viewport_w >= px) ? 1 : 0;
+    }
+    if (xc_eq_ci_s(s + ko, kl, "prefers-color-scheme")) {
+        if (xc_eq_ci_s(s + vo, vl, "dark")) return prefers_dark ? 1 : 0;
+        if (xc_eq_ci_s(s + vo, vl, "light")) return prefers_dark ? 0 : 1;
+        return 0;
+    }
+    return 0;
+}
+
+static int xc_eval_media_branch(const uint8_t *q, size_t qn, float viewport_w, int prefers_dark) {
+    size_t off = 0u, len = qn;
+    xc_trim(q, &off, &len);
+    if (len == 0u) return 1;
+    const uint8_t *s = q + off;
+    size_t i = 0u;
+    int negate = 0;
+
+    /* Check leading "only" or "not" */
+    if (len >= 5u && xc_eq_ci_s(s, 4u, "only") && xc_is_space(s[4])) {
+        i = 4u;
+        while (i < len && xc_is_space(s[i])) i++;
+    } else if (len >= 4u && xc_eq_ci_s(s, 3u, "not") && xc_is_space(s[3])) {
+        negate = 1;
+        i = 3u;
+        while (i < len && xc_is_space(s[i])) i++;
+    }
+
+    int all_ok = 1;
+    int saw_term = 0;
+    while (i < len) {
+        while (i < len && xc_is_space(s[i])) i++;
+        if (i >= len) break;
+        if (s[i] == '(') {
+            size_t fs = i + 1u;
+            int pd = 1;
+            i++;
+            while (i < len && pd > 0) {
+                if (s[i] == '(') pd++;
+                else if (s[i] == ')') pd--;
+                i++;
+            }
+            if (pd != 0) { all_ok = 0; break; }
+            size_t fl = (i - 1u) - fs;
+            if (!xc_eval_media_feature(s + fs, fl, viewport_w, prefers_dark)) all_ok = 0;
+            saw_term = 1;
+        } else {
+            size_t ws = i;
+            while (i < len && !xc_is_space(s[i]) && s[i] != '(') i++;
+            size_t wl = i - ws;
+            if (wl == 0u) { i++; continue; }
+            if (xc_eq_ci_s(s + ws, wl, "and")) {
+                continue;
+            }
+            saw_term = 1;
+            if (xc_eq_ci_s(s + ws, wl, "all") || xc_eq_ci_s(s + ws, wl, "screen")) {
+                /* matches */
+            } else {
+                all_ok = 0;
+            }
+        }
+    }
+    if (!saw_term) all_ok = 0;
+    return negate ? !all_ok : all_ok;
+}
+
+static int xc_eval_media_query(const uint8_t *q, size_t qn, float viewport_w, int prefers_dark) {
+    size_t off = 0u, len = qn;
+    xc_trim(q, &off, &len);
+    if (len == 0u) return 1;
+    const uint8_t *s = q + off;
+    size_t i = 0u;
+    int pd = 0;
+    size_t bs = 0u;
+    while (i <= len) {
+        if (i == len || (s[i] == ',' && pd == 0)) {
+            if (xc_eval_media_branch(s + bs, i - bs, viewport_w, prefers_dark)) return 1;
+            bs = i + 1u;
+        } else if (s[i] == '(') {
+            pd++;
+        } else if (s[i] == ')' && pd > 0) {
+            pd--;
+        }
+        i++;
+    }
+    return 0;
+}
+
+static int xc_is_media_at_rule(const uint8_t *s, size_t n, const uint8_t **cond_out, size_t *cond_len_out) {
+    size_t i = 0u;
+    while (i < n) {
+        while (i < n && xc_is_space(s[i])) i++;
+        if (i + 1u < n && s[i] == '/' && s[i + 1u] == '*') {
+            i += 2u;
+            while (i + 1u < n && !(s[i] == '*' && s[i + 1u] == '/')) i++;
+            i = (i + 1u < n) ? (i + 2u) : n;
+            continue;
+        }
+        break;
+    }
+    size_t len = n - i;
+    while (len > 0u && xc_is_space(s[i + len - 1u])) len--;
+    if (len < 6u) return 0;
+    const uint8_t *p = s + i;
+    if (p[0] != '@' || !xc_eq_ci_s(p + 1u, 5u, "media")) return 0;
+    if (len > 6u && !xc_is_space(p[6]) && p[6] != '(') return 0;
+    *cond_out = p + 6u;
+    *cond_len_out = len - 6u;
+    return 1;
+}
+
+static int xc_out_append(uint8_t *out, size_t out_cap, size_t *out_n, const uint8_t *src, size_t len) {
+    if (len == 0u) return 1;
+    if (len > out_cap || *out_n > out_cap - len) return 0;
+    memcpy(out + *out_n, src, len);
+    *out_n += len;
+    return 1;
+}
+
+XENO_KERNEL_API size_t xl_css_filter_media(
+    const uint8_t *css,
+    size_t n,
+    float viewport_w,
+    int prefers_dark,
+    uint8_t *out,
+    size_t out_cap
+) {
+    if (!css || !out || n == 0u || out_cap == 0u || n > XC_MAX_INPUT) return 0u;
+
+    uint8_t active_stk[XC_MAX_DEPTH];
+    uint8_t is_media_stk[XC_MAX_DEPTH];
+    size_t sp = 0u;
+    int cur_active = 1;
+    size_t out_n = 0u;
+    size_t i = 0u;
+
+    while (i < n) {
+        size_t start = i;
+        uint8_t quote = 0u;
+        uint8_t delim = 0u;
+
+        while (i < n) {
+            uint8_t c = css[i];
+            if (quote != 0u) {
+                if (c == '\\' && i + 1u < n) { i += 2u; continue; }
+                if (c == quote) quote = 0u;
+                i++;
+                continue;
+            }
+            if (c == '/' && i + 1u < n && css[i + 1u] == '*') {
+                i += 2u;
+                while (i + 1u < n && !(css[i] == '*' && css[i + 1u] == '/')) i++;
+                i = (i + 1u < n) ? (i + 2u) : n;
+                continue;
+            }
+            if (c == '"' || c == '\'') { quote = c; i++; continue; }
+            if (c == '{' || c == '}' || c == ';') { delim = c; break; }
+            i++;
+        }
+
+        size_t seg_len = i - start;
+        if (delim == '{') {
+            const uint8_t *cond = NULL;
+            size_t cond_n = 0u;
+            if (xc_is_media_at_rule(css + start, seg_len, &cond, &cond_n)) {
+                int cond_ok = cur_active ? xc_eval_media_query(cond, cond_n, viewport_w, prefers_dark) : 0;
+                if (sp >= XC_MAX_DEPTH) return 0u;
+                is_media_stk[sp] = 1u;
+                active_stk[sp] = (uint8_t)cond_ok;
+                sp++;
+                cur_active = cond_ok;
+            } else {
+                if (cur_active) {
+                    if (!xc_out_append(out, out_cap, &out_n, css + start, seg_len + 1u)) return 0u;
+                }
+                if (sp >= XC_MAX_DEPTH) return 0u;
+                is_media_stk[sp] = 0u;
+                active_stk[sp] = (uint8_t)cur_active;
+                sp++;
+            }
+            i++;
+        } else if (delim == '}') {
+            if (cur_active && seg_len > 0u) {
+                if (!xc_out_append(out, out_cap, &out_n, css + start, seg_len)) return 0u;
+            }
+            if (sp > 0u) {
+                sp--;
+                int was_media = (int)is_media_stk[sp];
+                cur_active = (sp > 0u) ? (int)active_stk[sp - 1u] : 1;
+                if (!was_media && cur_active) {
+                    uint8_t cb = '}';
+                    if (!xc_out_append(out, out_cap, &out_n, &cb, 1u)) return 0u;
+                }
+            }
+            i++;
+        } else if (delim == ';') {
+            if (cur_active) {
+                if (!xc_out_append(out, out_cap, &out_n, css + start, seg_len + 1u)) return 0u;
+            }
+            i++;
+        } else {
+            if (cur_active && seg_len > 0u) {
+                if (!xc_out_append(out, out_cap, &out_n, css + start, seg_len)) return 0u;
+            }
+            break;
+        }
+    }
+    return out_n;
+}
+
+/* =========================================================================
+ * v8.2 #107 — Structural pseudo-class matcher (1-based CSS semantics)
+ * Matches: first-child, last-child, only-child, nth-child(odd|even|N)
+ * ========================================================================= */
+
+XENO_KERNEL_API int xl_css_match_pseudo(
+    const uint8_t *pseudo,
+    size_t pseudo_n,
+    size_t child_idx,
+    size_t sibling_count
+) {
+    if (!pseudo || pseudo_n == 0u || sibling_count == 0u || child_idx >= sibling_count) {
+        return 0;
+    }
+    size_t off = 0u, len = pseudo_n;
+    xc_trim(pseudo, &off, &len);
+    if (len == 0u) return 0;
+    const uint8_t *p = pseudo + off;
+    if (p[0] == ':') {
+        p++;
+        len--;
+        if (len == 0u) return 0;
+    }
+
+    size_t pos_1 = child_idx + 1u;
+    if (xc_eq_ci_s(p, len, "first-child")) return (child_idx == 0u) ? 1 : 0;
+    if (xc_eq_ci_s(p, len, "last-child")) return (pos_1 == sibling_count) ? 1 : 0;
+    if (xc_eq_ci_s(p, len, "only-child")) return (sibling_count == 1u && child_idx == 0u) ? 1 : 0;
+
+    if (len > 11u && xc_eq_ci_s(p, 10u, "nth-child(") && p[len - 1u] == ')') {
+        size_t ao = 10u, al = len - 11u;
+        xc_trim(p, &ao, &al);
+        if (al == 0u) return 0;
+        const uint8_t *arg = p + ao;
+        if (xc_eq_ci_s(arg, al, "odd")) return ((pos_1 % 2u) == 1u) ? 1 : 0;
+        if (xc_eq_ci_s(arg, al, "even")) return ((pos_1 % 2u) == 0u) ? 1 : 0;
+        size_t val = 0u;
+        for (size_t i = 0u; i < al; i++) {
+            uint8_t c = arg[i];
+            if (c < '0' || c > '9') return 0;
+            size_t d = (size_t)(c - '0');
+            if (val > (SIZE_MAX - d) / 10u) return 0;
+            val = val * 10u + d;
+        }
+        return (val > 0u && pos_1 == val) ? 1 : 0;
+    }
+    return 0;
 }

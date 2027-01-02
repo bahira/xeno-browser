@@ -373,6 +373,99 @@ int main(void) {
     g_sink += rm_sum;
     printf("BENCH|xl_url_rules_match|%.3f|%.0f ops/ms\n", t_rm, 150000.0 / (t_rm > 0.0 ? t_rm : 0.001));
 
+    /* 16. xl_dom_extract_meta (v8.2 #257) */
+    const char *meta_html =
+        "<html><head><title>XENO Browser &amp; XL Engine</title>"
+        "<meta name=\"description\" content=\"Ultra-fast ISO C99 browser kernel\">"
+        "<meta property=\"og:title\" content=\"XENO v8.2\">"
+        "<meta property=\"og:description\" content=\"OpenGraph metadata test\">"
+        "<link rel=\"canonical\" href=\"https://xeno.example/v82\">"
+        "<link rel=\"alternate\" type=\"application/rss+xml\" href=\"https://xeno.example/feed.xml\">"
+        "</head><body>"
+        "<a href=\"https://xeno.example/1\">One</a><a href=\"https://xeno.example/2\">Two</a>"
+        "<a href=\"https://xeno.example/3\">Three</a><a href=\"https://xeno.example/4\">Four</a>"
+        "<script>var x = '<a href=\"bad\">x</a>';</script>"
+        "</body></html>";
+    const size_t meta_n = strlen(meta_html);
+    uint8_t meta_out[4096];
+    t0 = now_ms();
+    size_t meta_sum = 0u;
+    for (int i = 0; i < 20000; i++) {
+        meta_sum += xl_dom_extract_meta((const uint8_t *)meta_html, meta_n, meta_out, sizeof(meta_out));
+    }
+    double t_meta = now_ms() - t0;
+    assert(meta_sum > 0u);
+    g_sink += meta_sum;
+    printf("BENCH|xl_dom_extract_meta|%.3f|%.0f ops/ms\n", t_meta, 20000.0 / (t_meta > 0.0 ? t_meta : 0.001));
+
+    /* 17. xl_dom_query_selector_all (v8.2 #255) */
+    const char *q_sel = "article.card";
+    const size_t q_sel_n = strlen(q_sel);
+    uint32_t q_offs[256];
+    t0 = now_ms();
+    size_t q_sum = 0u;
+    for (int i = 0; i < 2000; i++) {
+        q_sum += xl_dom_query_selector_all(html, hlen, (const uint8_t *)q_sel, q_sel_n, q_offs, 256u);
+    }
+    double t_q = now_ms() - t0;
+    assert(q_sum > 0u);
+    g_sink += q_sum;
+    printf("BENCH|xl_dom_query_selector_all|%.3f|%.1f MB/s\n", t_q, ((double)hlen * 2000.0 / (1024.0 * 1024.0)) / ((t_q > 0.0 ? t_q : 0.001) / 1000.0));
+
+    /* 18. xl_css_filter_media (v8.2 #108) */
+    const char *media_css =
+        "body { color: #e8ecf4; background: #0b0e14; }\n"
+        "@media (max-width: 600px) { .grid { display: block; } }\n"
+        "@media (min-width: 768px) { .grid { display: flex; } }\n"
+        "@media (prefers-color-scheme: dark) { body { background: #05070c; } }\n"
+        "@media (prefers-color-scheme: light) { body { background: #ffffff; } }\n"
+        "@media print { .nav { display: none; } }\n";
+    const size_t media_css_n = strlen(media_css);
+    uint8_t media_out[2048];
+    t0 = now_ms();
+    size_t med_sum = 0u;
+    for (int i = 0; i < 50000; i++) {
+        med_sum += xl_css_filter_media(
+            (const uint8_t *)media_css, media_css_n,
+            (i & 1) ? 1024.0f : 480.0f,
+            (i & 2) ? 1 : 0,
+            media_out, sizeof(media_out)
+        );
+    }
+    double t_medf = now_ms() - t0;
+    assert(med_sum > 0u);
+    g_sink += med_sum;
+    printf("BENCH|xl_css_filter_media|%.3f|%.0f ops/ms\n", t_medf, 50000.0 / (t_medf > 0.0 ? t_medf : 0.001));
+
+    /* 19. xl_layout_table_pos_z (v8.2 #52/#53/#54/#55/#56) */
+    const char *tpz_html =
+        "<style>body { background: #080b12; padding: 12px; }"
+        ".clip { width: 220px; height: 60px; overflow: hidden; background: #111827; }"
+        ".over { width: 320px; height: 100px; background: #1f2937; }"
+        ".stage { position: relative; width: 300px; height: 90px; background: #0f172a; }"
+        ".p1 { position: absolute; left: 10px; top: 10px; width: 120px; height: 50px; background: #ef4444; z-index: 2; }"
+        ".p2 { position: absolute; left: 40px; top: 20px; width: 120px; height: 50px; background: #3b82f6; z-index: 1; }"
+        "</style><body>"
+        "<div class='clip'><div class='over'>Clipped</div></div>"
+        "<div class='stage'><div class='p1'>Top</div><div class='p2'>Low</div></div>"
+        "<table><tr><th>A</th><th>B</th><th>C</th></tr><tr><td>1</td><td>2</td><td>3</td></tr></table>"
+        "<img width='160' height='48' alt='Logo'>"
+        "</body>";
+    size_t tpz_vis = 0u;
+    t0 = now_ms();
+    int tpz_sum = 0;
+    for (int i = 0; i < 60; i++) {
+        tpz_sum += xl_layout_paint_doc(
+            (const uint8_t *)tpz_html, strlen(tpz_html),
+            NULL, 0u,
+            fb, fb_w, fb_h, 0.0f, &tpz_vis
+        );
+    }
+    double t_tpz = now_ms() - t0;
+    assert(tpz_sum > 0 && tpz_vis > 0u);
+    g_sink += (size_t)tpz_sum + tpz_vis;
+    printf("BENCH|xl_layout_table_pos_z|%.3f|%.1f fps\n", t_tpz, 60.0 / ((t_tpz > 0.0 ? t_tpz : 0.001) / 1000.0));
+
     free(html); free(dom_out); free(css); free(css_out); free(fb);
     free(sh_out); free(m_in); free(m_out); free(m_dst);
     free(lh); free(lm); free(lyt); free(lyb); free(lvis);

@@ -728,3 +728,605 @@ XENO_KERNEL_API size_t xl_dom_dump(const uint8_t *html, size_t n, uint8_t *out, 
     xd_free(&ps);
     return written;
 }
+
+/* =========================================================================
+ * v8.2 #257 — Zero-malloc single-pass metadata & link extractor
+ * Emits KEY=VALUE\n lines: TITLE, DESC, OG_TITLE, OG_DESC, CANONICAL,
+ * FEED, LINK_COUNT, and up to 8 LINK=... entries.
+ * ========================================================================= */
+
+#define XD_META_VAL_CAP  512u
+#define XD_META_MAX_LINKS 8u
+
+static int xd_eq_ci_bytes(const uint8_t *a, size_t alen, const char *b) {
+    size_t blen = strlen(b);
+    if (alen != blen) return 0;
+    for (size_t i = 0u; i < alen; i++) {
+        if (xd_lower(a[i]) != xd_lower((uint8_t)b[i])) return 0;
+    }
+    return 1;
+}
+
+static int xd_contains_ci_bytes(const uint8_t *hay, size_t hlen, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0u) return 1;
+    if (hlen < nlen) return 0;
+    size_t limit = hlen - nlen;
+    for (size_t i = 0u; i <= limit; i++) {
+        size_t k = 0u;
+        while (k < nlen && xd_lower(hay[i + k]) == xd_lower((uint8_t)needle[k])) k++;
+        if (k == nlen) return 1;
+    }
+    return 0;
+}
+
+static int xd_has_token_ci(const uint8_t *s, size_t n, const char *tok) {
+    size_t i = 0u;
+    while (i < n) {
+        while (i < n && xd_is_space(s[i])) i++;
+        size_t start = i;
+        while (i < n && !xd_is_space(s[i])) i++;
+        if (i > start && xd_eq_ci_bytes(s + start, i - start, tok)) return 1;
+    }
+    return 0;
+}
+
+static size_t xd_decode_entity_stack(const uint8_t *src, size_t n, size_t i, uint8_t *out, size_t out_cap, size_t *out_len) {
+    *out_len = 0u;
+    size_t start = i + 1u;
+    if (start >= n || out_cap == 0u) return 0u;
+
+    if (src[start] == '#') {
+        size_t semi = start + 1u;
+        while (semi < n && semi - start < 12u && src[semi] != ';') semi++;
+        if (semi >= n || src[semi] != ';') return 0u;
+        uint32_t cp = 0u;
+        size_t k = start + 1u;
+        int hex = 0;
+        if (k < semi && (src[k] == 'x' || src[k] == 'X')) { hex = 1; k++; }
+        if (k >= semi) return 0u;
+        for (; k < semi; k++) {
+            uint8_t c = src[k];
+            uint32_t d;
+            if (c >= '0' && c <= '9') d = (uint32_t)(c - '0');
+            else if (hex && c >= 'a' && c <= 'f') d = (uint32_t)(c - 'a' + 10);
+            else if (hex && c >= 'A' && c <= 'F') d = (uint32_t)(c - 'A' + 10);
+            else return 0u;
+            cp = cp * (hex ? 16u : 10u) + d;
+            if (cp > 0x10FFFFu) return 0u;
+        }
+        if (cp == 0u || (cp >= 0xD800u && cp <= 0xDFFFu)) return 0u;
+        if (cp < 0x80u) {
+            if (out_cap < 1u) return 0u;
+            out[0] = (uint8_t)cp;
+            *out_len = 1u;
+        } else if (cp < 0x800u) {
+            if (out_cap < 2u) return 0u;
+            out[0] = (uint8_t)(0xC0u | (cp >> 6));
+            out[1] = (uint8_t)(0x80u | (cp & 0x3Fu));
+            *out_len = 2u;
+        } else if (cp < 0x10000u) {
+            if (out_cap < 3u) return 0u;
+            out[0] = (uint8_t)(0xE0u | (cp >> 12));
+            out[1] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+            out[2] = (uint8_t)(0x80u | (cp & 0x3Fu));
+            *out_len = 3u;
+        } else {
+            if (out_cap < 4u) return 0u;
+            out[0] = (uint8_t)(0xF0u | (cp >> 18));
+            out[1] = (uint8_t)(0x80u | ((cp >> 12) & 0x3Fu));
+            out[2] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+            out[3] = (uint8_t)(0x80u | (cp & 0x3Fu));
+            *out_len = 4u;
+        }
+        return semi - i + 1u;
+    }
+
+    size_t semi = start;
+    while (semi < n && semi - start < 10u && src[semi] != ';') semi++;
+    if (semi >= n || src[semi] != ';') return 0u;
+    size_t elen = semi - start;
+    const uint8_t *ep = src + start;
+    uint8_t ch = 0u;
+    if (elen == 3u && memcmp(ep, "amp", 3u) == 0) ch = '&';
+    else if (elen == 2u && memcmp(ep, "lt", 2u) == 0) ch = '<';
+    else if (elen == 2u && memcmp(ep, "gt", 2u) == 0) ch = '>';
+    else if (elen == 4u && memcmp(ep, "quot", 4u) == 0) ch = '"';
+    else if (elen == 4u && memcmp(ep, "apos", 4u) == 0) ch = '\'';
+    else if (elen == 4u && memcmp(ep, "nbsp", 4u) == 0) ch = ' ';
+    else return 0u;
+    out[0] = ch;
+    *out_len = 1u;
+    return semi - i + 1u;
+}
+
+static size_t xd_clean_meta_value(const uint8_t *src, size_t n, uint8_t *dst, size_t dst_cap) {
+    if (!src || !dst || dst_cap == 0u) return 0u;
+    size_t out_n = 0u;
+    int pending_space = 0;
+    size_t i = 0u;
+    while (i < n && out_n < dst_cap) {
+        uint8_t tmp[4];
+        size_t tlen = 0u;
+        if (src[i] == '&') {
+            size_t used = xd_decode_entity_stack(src, n, i, tmp, sizeof(tmp), &tlen);
+            if (used > 0u) {
+                i += used;
+            } else {
+                tmp[0] = src[i++];
+                tlen = 1u;
+            }
+        } else {
+            tmp[0] = src[i++];
+            tlen = 1u;
+        }
+        if (tlen == 1u && (xd_is_space(tmp[0]) || tmp[0] < 32u)) {
+            if (out_n > 0u && xd_is_space(tmp[0])) pending_space = 1;
+            continue;
+        }
+        if (pending_space) {
+            if (out_n + 1u > dst_cap) break;
+            dst[out_n++] = ' ';
+            pending_space = 0;
+        }
+        if (out_n + tlen > dst_cap) break;
+        memcpy(dst + out_n, tmp, tlen);
+        out_n += tlen;
+    }
+    while (out_n > 0u && dst[out_n - 1u] == ' ') out_n--;
+    return out_n;
+}
+
+static size_t xd_skip_raw_close(const uint8_t *html, size_t n, size_t pos, const char *tag) {
+    size_t tlen = strlen(tag);
+    for (size_t i = pos; i + 2u + tlen <= n; i++) {
+        if (html[i] != '<' || html[i + 1u] != '/') continue;
+        size_t k = 0u;
+        while (k < tlen && xd_lower(html[i + 2u + k]) == (uint8_t)tag[k]) k++;
+        if (k != tlen) continue;
+        size_t after = i + 2u + tlen;
+        if (after >= n) return i;
+        uint8_t c = html[after];
+        if (xd_is_space(c) || c == '>' || c == '/') return i;
+    }
+    return n;
+}
+
+static size_t xd_scan_tag_end(const uint8_t *html, size_t n, size_t start) {
+    size_t i = start;
+    uint8_t q = 0u;
+    while (i < n) {
+        uint8_t c = html[i];
+        if (q != 0u) {
+            if (c == q) q = 0u;
+        } else {
+            if (c == '"' || c == '\'') q = c;
+            else if (c == '>') return i;
+        }
+        i++;
+    }
+    return n;
+}
+
+static int xd_find_raw_attr(
+    const uint8_t *attrs, size_t attrs_n,
+    const char *want,
+    const uint8_t **val_out, size_t *val_len_out
+) {
+    *val_out = NULL;
+    *val_len_out = 0u;
+    size_t i = 0u;
+    while (i < attrs_n) {
+        while (i < attrs_n && xd_is_space(attrs[i])) i++;
+        if (i >= attrs_n) break;
+        if (attrs[i] == '/' && i + 1u >= attrs_n) break;
+        size_t ns = i;
+        while (i < attrs_n && !xd_is_space(attrs[i]) && attrs[i] != '=' &&
+               attrs[i] != '>' && !(attrs[i] == '/' && i + 1u >= attrs_n)) i++;
+        size_t nn = i - ns;
+        if (nn == 0u) { i++; continue; }
+        while (i < attrs_n && xd_is_space(attrs[i])) i++;
+        const uint8_t *vs = NULL;
+        size_t vn = 0u;
+        if (i < attrs_n && attrs[i] == '=') {
+            i++;
+            while (i < attrs_n && xd_is_space(attrs[i])) i++;
+            if (i < attrs_n && (attrs[i] == '"' || attrs[i] == '\'')) {
+                uint8_t q = attrs[i++];
+                vs = attrs + i;
+                while (i < attrs_n && attrs[i] != q) i++;
+                vn = (size_t)((attrs + i) - vs);
+                if (i < attrs_n) i++;
+            } else {
+                vs = attrs + i;
+                while (i < attrs_n && !xd_is_space(attrs[i]) && attrs[i] != '>') i++;
+                vn = (size_t)((attrs + i) - vs);
+            }
+        }
+        if (xd_eq_ci_bytes(attrs + ns, nn, want)) {
+            *val_out = vs;
+            *val_len_out = vn;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void xd_emit_kv(
+    uint8_t *out, size_t out_cap, size_t *pos,
+    const char *key, const uint8_t *val, size_t val_len
+) {
+    size_t klen = strlen(key);
+    if (klen > out_cap || *pos > out_cap - klen) return;
+    size_t rem = out_cap - *pos - klen;
+    if (rem < 2u || val_len > rem - 2u) return;
+    memcpy(out + *pos, key, klen);
+    *pos += klen;
+    out[(*pos)++] = '=';
+    if (val_len > 0u) {
+        memcpy(out + *pos, val, val_len);
+        *pos += val_len;
+    }
+    out[(*pos)++] = '\n';
+}
+
+XENO_KERNEL_API size_t xl_dom_extract_meta(
+    const uint8_t *html,
+    size_t n,
+    uint8_t *out,
+    size_t out_cap
+) {
+    if (!html || !out || n == 0u || out_cap == 0u) return 0u;
+
+    uint8_t title[XD_META_VAL_CAP];
+    uint8_t desc[XD_META_VAL_CAP];
+    uint8_t og_title[XD_META_VAL_CAP];
+    uint8_t og_desc[XD_META_VAL_CAP];
+    uint8_t canonical[XD_META_VAL_CAP];
+    uint8_t feed[XD_META_VAL_CAP];
+    uint8_t links[XD_META_MAX_LINKS][XD_META_VAL_CAP];
+    size_t title_n = 0u, desc_n = 0u, og_title_n = 0u, og_desc_n = 0u;
+    size_t canonical_n = 0u, feed_n = 0u;
+    size_t link_n[XD_META_MAX_LINKS];
+    size_t saved_links = 0u;
+    size_t link_count = 0u;
+
+    memset(link_n, 0, sizeof(link_n));
+
+    size_t i = 0u;
+    while (i < n) {
+        if (html[i] != '<') { i++; continue; }
+        if (i + 1u >= n) break;
+        uint8_t c1 = html[i + 1u];
+        if (c1 == '!') {
+            if (i + 3u < n && html[i + 2u] == '-' && html[i + 3u] == '-') {
+                i += 4u;
+                while (i + 2u < n && !(html[i] == '-' && html[i + 1u] == '-' && html[i + 2u] == '>')) i++;
+                i = (i + 2u < n) ? (i + 3u) : n;
+            } else {
+                i += 2u;
+                while (i < n && html[i] != '>') i++;
+                if (i < n) i++;
+            }
+            continue;
+        }
+        if (c1 == '?') {
+            i += 2u;
+            while (i < n && html[i] != '>') i++;
+            if (i < n) i++;
+            continue;
+        }
+        if (c1 == '/') {
+            i += 2u;
+            while (i < n && html[i] != '>') i++;
+            if (i < n) i++;
+            continue;
+        }
+        if (!xd_is_name(c1)) { i++; continue; }
+
+        size_t ts = i + 1u;
+        size_t j = ts;
+        while (j < n && xd_is_name(html[j])) j++;
+        size_t tn = j - ts;
+        size_t gt = xd_scan_tag_end(html, n, j);
+        size_t attrs_n = (gt > j) ? (gt - j) : 0u;
+        const uint8_t *attrs = html + j;
+        size_t after_tag = (gt < n) ? (gt + 1u) : n;
+
+        if (xd_eq_ci_bytes(html + ts, tn, "script")) {
+            size_t close = xd_skip_raw_close(html, n, after_tag, "script");
+            if (close >= n) break;
+            size_t cgt = xd_scan_tag_end(html, n, close + 8u);
+            i = (cgt < n) ? (cgt + 1u) : n;
+            continue;
+        }
+        if (xd_eq_ci_bytes(html + ts, tn, "style")) {
+            size_t close = xd_skip_raw_close(html, n, after_tag, "style");
+            if (close >= n) break;
+            size_t cgt = xd_scan_tag_end(html, n, close + 7u);
+            i = (cgt < n) ? (cgt + 1u) : n;
+            continue;
+        }
+        if (xd_eq_ci_bytes(html + ts, tn, "title")) {
+            size_t close = xd_skip_raw_close(html, n, after_tag, "title");
+            if (title_n == 0u && gt < n && close > after_tag) {
+                title_n = xd_clean_meta_value(html + after_tag, close - after_tag, title, XD_META_VAL_CAP);
+            }
+            if (close >= n) break;
+            size_t cgt = xd_scan_tag_end(html, n, close + 7u);
+            i = (cgt < n) ? (cgt + 1u) : n;
+            continue;
+        }
+        if (gt < n && xd_eq_ci_bytes(html + ts, tn, "meta")) {
+            const uint8_t *nm = NULL, *prop = NULL, *ct = NULL;
+            size_t nm_n = 0u, prop_n = 0u, ct_n = 0u;
+            int has_ct = xd_find_raw_attr(attrs, attrs_n, "content", &ct, &ct_n);
+            if (has_ct && ct && ct_n > 0u) {
+                int has_nm = xd_find_raw_attr(attrs, attrs_n, "name", &nm, &nm_n);
+                int has_prop = xd_find_raw_attr(attrs, attrs_n, "property", &prop, &prop_n);
+                if (desc_n == 0u && has_nm && nm && xd_eq_ci_bytes(nm, nm_n, "description")) {
+                    desc_n = xd_clean_meta_value(ct, ct_n, desc, XD_META_VAL_CAP);
+                } else if (og_title_n == 0u &&
+                           ((has_prop && prop && xd_eq_ci_bytes(prop, prop_n, "og:title")) ||
+                            (has_nm && nm && xd_eq_ci_bytes(nm, nm_n, "og:title")))) {
+                    og_title_n = xd_clean_meta_value(ct, ct_n, og_title, XD_META_VAL_CAP);
+                } else if (og_desc_n == 0u &&
+                           ((has_prop && prop && xd_eq_ci_bytes(prop, prop_n, "og:description")) ||
+                            (has_nm && nm && xd_eq_ci_bytes(nm, nm_n, "og:description")))) {
+                    og_desc_n = xd_clean_meta_value(ct, ct_n, og_desc, XD_META_VAL_CAP);
+                }
+            }
+        } else if (gt < n && xd_eq_ci_bytes(html + ts, tn, "link")) {
+            const uint8_t *rel = NULL, *tp = NULL, *href = NULL;
+            size_t rel_n = 0u, tp_n = 0u, href_n = 0u;
+            if (xd_find_raw_attr(attrs, attrs_n, "rel", &rel, &rel_n) && rel &&
+                xd_find_raw_attr(attrs, attrs_n, "href", &href, &href_n) && href && href_n > 0u) {
+                if (canonical_n == 0u && xd_has_token_ci(rel, rel_n, "canonical")) {
+                    canonical_n = xd_clean_meta_value(href, href_n, canonical, XD_META_VAL_CAP);
+                } else if (feed_n == 0u && xd_has_token_ci(rel, rel_n, "alternate") &&
+                           xd_find_raw_attr(attrs, attrs_n, "type", &tp, &tp_n) && tp &&
+                           (xd_contains_ci_bytes(tp, tp_n, "rss") ||
+                            xd_contains_ci_bytes(tp, tp_n, "atom") ||
+                            xd_contains_ci_bytes(tp, tp_n, "feed+json"))) {
+                    feed_n = xd_clean_meta_value(href, href_n, feed, XD_META_VAL_CAP);
+                }
+            }
+        } else if (gt < n && xd_eq_ci_bytes(html + ts, tn, "a")) {
+            const uint8_t *href = NULL;
+            size_t href_n = 0u;
+            if (xd_find_raw_attr(attrs, attrs_n, "href", &href, &href_n) && href && href_n > 0u) {
+                uint8_t tmp[XD_META_VAL_CAP];
+                size_t tn_clean = xd_clean_meta_value(href, href_n, tmp, XD_META_VAL_CAP);
+                if (tn_clean > 0u) {
+                    link_count++;
+                    if (saved_links < XD_META_MAX_LINKS) {
+                        memcpy(links[saved_links], tmp, tn_clean);
+                        link_n[saved_links] = tn_clean;
+                        saved_links++;
+                    }
+                }
+            }
+        }
+
+        i = after_tag;
+    }
+
+    size_t pos = 0u;
+    if (title_n > 0u) xd_emit_kv(out, out_cap, &pos, "TITLE", title, title_n);
+    if (desc_n > 0u) xd_emit_kv(out, out_cap, &pos, "DESC", desc, desc_n);
+    if (og_title_n > 0u) xd_emit_kv(out, out_cap, &pos, "OG_TITLE", og_title, og_title_n);
+    if (og_desc_n > 0u) xd_emit_kv(out, out_cap, &pos, "OG_DESC", og_desc, og_desc_n);
+    if (canonical_n > 0u) xd_emit_kv(out, out_cap, &pos, "CANONICAL", canonical, canonical_n);
+    if (feed_n > 0u) xd_emit_kv(out, out_cap, &pos, "FEED", feed, feed_n);
+
+    char cnt_buf[32];
+    size_t cnt_len = 0u;
+    size_t v = link_count;
+    if (v == 0u) {
+        cnt_buf[cnt_len++] = '0';
+    } else {
+        char rev[32];
+        size_t rlen = 0u;
+        while (v > 0u && rlen < sizeof(rev)) {
+            rev[rlen++] = (char)('0' + (v % 10u));
+            v /= 10u;
+        }
+        for (size_t rk = 0u; rk < rlen; rk++) cnt_buf[cnt_len++] = rev[rlen - 1u - rk];
+    }
+    xd_emit_kv(out, out_cap, &pos, "LINK_COUNT", (const uint8_t *)cnt_buf, cnt_len);
+
+    for (size_t k = 0u; k < saved_links; k++) {
+        xd_emit_kv(out, out_cap, &pos, "LINK", links[k], link_n[k]);
+    }
+    return pos;
+}
+
+/* =========================================================================
+ * v8.2 #255 — Zero-malloc simple/compound selector query
+ * Supports: tag, .class, #id, tag.class, tag#id, * (and compound combos)
+ * ========================================================================= */
+
+#define XD_SEL_MAX_CLASSES 4u
+
+typedef struct {
+    const uint8_t *tag;
+    size_t tag_n;
+    const uint8_t *id;
+    size_t id_n;
+    const uint8_t *cls[XD_SEL_MAX_CLASSES];
+    size_t cls_n[XD_SEL_MAX_CLASSES];
+    size_t n_cls;
+    int wildcard;
+} xd_sel;
+
+static int xd_parse_sel(const uint8_t *sel, size_t sel_n, xd_sel *out) {
+    memset(out, 0, sizeof(*out));
+    size_t a = 0u, b = sel_n;
+    while (a < b && xd_is_space(sel[a])) a++;
+    while (b > a && xd_is_space(sel[b - 1u])) b--;
+    if (a >= b) return 0;
+
+    size_t i = a;
+    int any = 0;
+    if (sel[i] == '*') {
+        out->wildcard = 1;
+        any = 1;
+        i++;
+    } else if (xd_is_name(sel[i])) {
+        size_t s = i;
+        while (i < b && xd_is_name(sel[i])) i++;
+        out->tag = sel + s;
+        out->tag_n = i - s;
+        any = 1;
+    }
+
+    while (i < b) {
+        if (sel[i] == '#') {
+            i++;
+            size_t s = i;
+            while (i < b && xd_is_name(sel[i])) i++;
+            if (i == s || out->id != NULL) return 0;
+            out->id = sel + s;
+            out->id_n = i - s;
+            any = 1;
+        } else if (sel[i] == '.') {
+            i++;
+            size_t s = i;
+            while (i < b && xd_is_name(sel[i])) i++;
+            if (i == s || out->n_cls >= XD_SEL_MAX_CLASSES) return 0;
+            out->cls[out->n_cls] = sel + s;
+            out->cls_n[out->n_cls] = i - s;
+            out->n_cls++;
+            any = 1;
+        } else {
+            return 0;
+        }
+    }
+    return any;
+}
+
+static int xd_has_exact_class(const uint8_t *val, size_t vn, const uint8_t *want, size_t wn) {
+    size_t i = 0u;
+    while (i < vn) {
+        while (i < vn && xd_is_space(val[i])) i++;
+        size_t s = i;
+        while (i < vn && !xd_is_space(val[i])) i++;
+        if (i - s == wn && memcmp(val + s, want, wn) == 0) return 1;
+    }
+    return 0;
+}
+
+XENO_KERNEL_API size_t xl_dom_query_selector_all(
+    const uint8_t *html,
+    size_t n,
+    const uint8_t *sel,
+    size_t sel_n,
+    uint32_t *offsets_out,
+    size_t cap
+) {
+    if (!html || !sel || n == 0u || sel_n == 0u) return 0u;
+    xd_sel q;
+    if (!xd_parse_sel(sel, sel_n, &q)) return 0u;
+
+    size_t count = 0u;
+    size_t i = 0u;
+    while (i < n) {
+        if (html[i] != '<') { i++; continue; }
+        size_t lt = i;
+        if (lt + 1u >= n) break;
+        uint8_t c1 = html[lt + 1u];
+        if (c1 == '!') {
+            if (lt + 3u < n && html[lt + 2u] == '-' && html[lt + 3u] == '-') {
+                i = lt + 4u;
+                while (i + 2u < n && !(html[i] == '-' && html[i + 1u] == '-' && html[i + 2u] == '>')) i++;
+                i = (i + 2u < n) ? (i + 3u) : n;
+            } else {
+                i = lt + 2u;
+                while (i < n && html[i] != '>') i++;
+                if (i < n) i++;
+            }
+            continue;
+        }
+        if (c1 == '?') {
+            i = lt + 2u;
+            while (i < n && html[i] != '>') i++;
+            if (i < n) i++;
+            continue;
+        }
+        if (c1 == '/') {
+            i = lt + 2u;
+            while (i < n && html[i] != '>') i++;
+            if (i < n) i++;
+            continue;
+        }
+        if (!xd_is_name(c1)) { i = lt + 1u; continue; }
+
+        size_t ts = lt + 1u;
+        size_t j = ts;
+        while (j < n && xd_is_name(html[j])) j++;
+        size_t tn = j - ts;
+        size_t gt = xd_scan_tag_end(html, n, j);
+        if (gt >= n) break; /* truncated tag */
+        size_t attrs_n = (gt > j) ? (gt - j) : 0u;
+        const uint8_t *attrs = html + j;
+        size_t after_tag = gt + 1u;
+
+        int match = 1;
+        if (q.tag_n > 0u) {
+            if (tn != q.tag_n) {
+                match = 0;
+            } else {
+                for (size_t k = 0u; k < tn; k++) {
+                    if (xd_lower(html[ts + k]) != xd_lower(q.tag[k])) { match = 0; break; }
+                }
+            }
+        }
+        if (match && q.id_n > 0u) {
+            const uint8_t *idv = NULL;
+            size_t idn = 0u;
+            if (!xd_find_raw_attr(attrs, attrs_n, "id", &idv, &idn) || !idv ||
+                idn != q.id_n || memcmp(idv, q.id, idn) != 0) {
+                match = 0;
+            }
+        }
+        if (match && q.n_cls > 0u) {
+            const uint8_t *clsv = NULL;
+            size_t clsn = 0u;
+            if (!xd_find_raw_attr(attrs, attrs_n, "class", &clsv, &clsn) || !clsv) {
+                match = 0;
+            } else {
+                for (size_t ci = 0u; ci < q.n_cls; ci++) {
+                    if (!xd_has_exact_class(clsv, clsn, q.cls[ci], q.cls_n[ci])) {
+                        match = 0;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (match) {
+            if (offsets_out && count < cap && lt <= (size_t)UINT32_MAX) {
+                offsets_out[count] = (uint32_t)lt;
+            }
+            count++;
+        }
+
+        if (xd_eq_ci_bytes(html + ts, tn, "script")) {
+            size_t close = xd_skip_raw_close(html, n, after_tag, "script");
+            if (close >= n) break;
+            size_t cgt = xd_scan_tag_end(html, n, close + 8u);
+            i = (cgt < n) ? (cgt + 1u) : n;
+            continue;
+        }
+        if (xd_eq_ci_bytes(html + ts, tn, "style")) {
+            size_t close = xd_skip_raw_close(html, n, after_tag, "style");
+            if (close >= n) break;
+            size_t cgt = xd_scan_tag_end(html, n, close + 7u);
+            i = (cgt < n) ? (cgt + 1u) : n;
+            continue;
+        }
+
+        i = after_tag;
+    }
+    return count;
+}
