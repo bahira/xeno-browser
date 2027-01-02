@@ -648,3 +648,317 @@ XENO_KERNEL_API int xl_paint_gradient_v(
     }
     return drawn;
 }
+
+static uint32_t xp_glyph_bit(const uint8_t glyph[8], int32_t gx, int32_t gy) {
+    if (gx < 0 || gx >= 8 || gy < 0 || gy >= 8) return 0u;
+    return (uint32_t)((glyph[gy] >> (7 - gx)) & 1u);
+}
+
+static double xp_glyph_bilinear(const uint8_t glyph[8], double u, double v) {
+    double fx_pos = u - 0.5;
+    double fy_pos = v - 0.5;
+    /* Branchless exact floor for bounded glyph coords in (-1.0, 8.0) without libm call */
+    int32_t ix = (int32_t)(fx_pos + 16.0) - 16;
+    int32_t iy = (int32_t)(fy_pos + 16.0) - 16;
+    double fx = fx_pos - (double)ix;
+    double fy = fy_pos - (double)iy;
+    double s00 = (double)xp_glyph_bit(glyph, ix, iy);
+    double s10 = (double)xp_glyph_bit(glyph, ix + 1, iy);
+    double s01 = (double)xp_glyph_bit(glyph, ix, iy + 1);
+    double s11 = (double)xp_glyph_bit(glyph, ix + 1, iy + 1);
+    double top = s00 + (s10 - s00) * fx;
+    double bot = s01 + (s11 - s01) * fx;
+    return top + (bot - top) * fy;
+}
+
+/* Anti-aliased 8x8 glyph text renderer with 2x2 supersampled bilinear coverage,
+ * Porter-Duff source-over alpha blending, and strict scissor clipping (#102). */
+XENO_KERNEL_API size_t xl_paint_text_aa(
+    uint8_t *fb,
+    uint32_t fb_w,
+    uint32_t fb_h,
+    float x,
+    float y,
+    const uint8_t *text,
+    size_t len,
+    uint32_t argb,
+    uint32_t scale,
+    float clip_x,
+    float clip_y,
+    float clip_w,
+    float clip_h
+) {
+    if (!xp_valid_fb(fb, fb_w, fb_h) || !text || len == 0u) return 0u;
+    if (!xp_is_finite_f(x) || !xp_is_finite_f(y)) return 0u;
+
+    int32_t cx0, cy0, cx1, cy1;
+    if (!xp_clamp_clip_rect(clip_x, clip_y, clip_w, clip_h, fb_w, fb_h, &cx0, &cy0, &cx1, &cy1)) {
+        return 0u;
+    }
+
+    uint32_t base_a = (argb >> 24) & 0xFFu;
+    if (base_a == 0u) return 0;
+    uint32_t sr = (argb >> 16) & 0xFFu;
+    uint32_t sg = (argb >> 8) & 0xFFu;
+    uint32_t sb = argb & 0xFFu;
+
+    if (scale == 0u) scale = 1u;
+    if (scale > 8u) scale = 8u;
+
+    double dsc = (double)scale;
+    double inv_sc = 1.0 / dsc;
+    double adv = 8.0 * dsc;
+    double line_adv = 10.0 * dsc;
+    double start_x = (double)x;
+    double cx = start_x;
+    double cy = (double)y;
+    double dcx0 = (double)cx0;
+    double dcy0 = (double)cy0;
+    double dcx1 = (double)cx1;
+    double dcy1 = (double)cy1;
+
+    static const double k_sub[4][2] = {
+        { 0.25, 0.25 }, { 0.75, 0.25 }, { 0.25, 0.75 }, { 0.75, 0.75 }
+    };
+
+    size_t glyphs_drawn = 0u;
+    for (size_t i = 0u; i < len; i++) {
+        uint8_t ch = text[i];
+        if (ch == '\r') continue;
+        if (ch == '\n') {
+            cx = start_x;
+            cy += line_adv;
+            if (cy >= dcy1 + 1.0) break;
+            continue;
+        }
+        if (ch == '\t') {
+            cx += adv * 2.0;
+            continue;
+        }
+        if (ch <= 32u || ch > 126u) {
+            cx += adv;
+            continue;
+        }
+
+        double gx = cx;
+        double gy = cy;
+        cx += adv;
+
+        /* Include 1px AA bleed halo in quick-reject bounds */
+        if (gx + adv + 1.0 <= dcx0 || gx - 1.0 >= dcx1 || gy + adv + 1.0 <= dcy0 || gy - 1.0 >= dcy1) {
+            continue;
+        }
+
+        int32_t px0 = (int32_t)floor(gx - 0.5);
+        int32_t py0 = (int32_t)floor(gy - 0.5);
+        int32_t px1 = (int32_t)ceil(gx + adv + 0.5);
+        int32_t py1 = (int32_t)ceil(gy + adv + 0.5);
+        if (px0 < cx0) px0 = cx0;
+        if (py0 < cy0) py0 = cy0;
+        if (px1 > cx1) px1 = cx1;
+        if (py1 > cy1) py1 = cy1;
+        if (px0 >= px1 || py0 >= py1) continue;
+
+        const uint8_t *glyph = xl_font8x8[ch - 32u];
+        int drew_any = 0;
+
+        for (int32_t py = py0; py < py1; py++) {
+            uint8_t *row = fb + ((size_t)py * (size_t)fb_w + (size_t)px0) * 4u;
+            double pdy = (double)py;
+            for (int32_t px = px0; px < px1; px++) {
+                double pdx = (double)px;
+                double sum = 0.0;
+                for (int s = 0; s < 4; s++) {
+                    double u = (pdx + k_sub[s][0] - gx) * inv_sc;
+                    double v = (pdy + k_sub[s][1] - gy) * inv_sc;
+                    if (u > -0.5 && u < 8.5 && v > -0.5 && v < 8.5) {
+                        sum += xp_glyph_bilinear(glyph, u, v);
+                    }
+                }
+                double bcov = sum * 0.25;
+                /* Slight stem-preserving blend with center texel keeps thin strokes legible */
+                double cu = (pdx + 0.5 - gx) * inv_sc;
+                double cv = (pdy + 0.5 - gy) * inv_sc;
+                double center = 0.0;
+                if (cu >= 0.0 && cu < 8.0 && cv >= 0.0 && cv < 8.0) {
+                    center = (double)xp_glyph_bit(glyph, (int32_t)cu, (int32_t)cv);
+                }
+                double cov_f = bcov * 0.75 + center * 0.25;
+                uint32_t cov = (uint32_t)(cov_f * 255.0 + 0.5);
+                if (cov > 255u) cov = 255u;
+                uint32_t ea = xp_div255(base_a * cov);
+                if (ea > 0u) {
+                    uint32_t ia = 255u - ea;
+                    row[0] = xp_div255(sr * ea + (uint32_t)row[0] * ia);
+                    row[1] = xp_div255(sg * ea + (uint32_t)row[1] * ia);
+                    row[2] = xp_div255(sb * ea + (uint32_t)row[2] * ia);
+                    row[3] = (uint8_t)(ea + xp_div255((uint32_t)row[3] * ia));
+                    drew_any = 1;
+                }
+                row += 4;
+            }
+        }
+        if (drew_any) glyphs_drawn++;
+    }
+    return glyphs_drawn;
+}
+
+/* Soft rounded-rectangle box shadow with offset, spread, smoothstep blur falloff,
+ * solid-interior fast path, and strict scissor clipping (#111). */
+XENO_KERNEL_API int xl_paint_box_shadow(
+    uint8_t *fb,
+    uint32_t fb_w,
+    uint32_t fb_h,
+    float x,
+    float y,
+    float w,
+    float h,
+    float radius,
+    float offset_x,
+    float offset_y,
+    float blur,
+    float spread,
+    uint32_t argb,
+    float clip_x,
+    float clip_y,
+    float clip_w,
+    float clip_h
+) {
+    if (!xp_valid_fb(fb, fb_w, fb_h)) return 0;
+    if (!xp_is_finite_f(x) || !xp_is_finite_f(y) || !xp_is_finite_f(w) || !xp_is_finite_f(h) ||
+        !xp_is_finite_f(offset_x) || !xp_is_finite_f(offset_y) ||
+        !xp_is_finite_f(blur) || !xp_is_finite_f(spread)) {
+        return 0;
+    }
+    if (w <= 0.0f || h <= 0.0f) return 0;
+
+    int32_t cx0, cy0, cx1, cy1;
+    if (!xp_clamp_clip_rect(clip_x, clip_y, clip_w, clip_h, fb_w, fb_h, &cx0, &cy0, &cx1, &cy1)) {
+        return 0;
+    }
+
+    uint32_t base_a = (argb >> 24) & 0xFFu;
+    if (base_a == 0u) return 0;
+    uint32_t sr = (argb >> 16) & 0xFFu;
+    uint32_t sg = (argb >> 8) & 0xFFu;
+    uint32_t sb = argb & 0xFFu;
+
+    double bl = (double)blur;
+    if (bl < 0.0) bl = 0.0;
+    if (bl > 128.0) bl = 128.0;
+
+    double sp = (double)spread;
+    if (sp < -512.0) sp = -512.0;
+    if (sp > 512.0) sp = 512.0;
+
+    double sx = (double)x + (double)offset_x - sp;
+    double sy = (double)y + (double)offset_y - sp;
+    double sw = (double)w + 2.0 * sp;
+    double sh = (double)h + 2.0 * sp;
+    if (!(sw > 0.0) || !(sh > 0.0)) return 0;
+
+    double r = (xp_is_finite_f(radius) && radius > 0.0f) ? (double)radius : 0.0;
+    if (r > 0.0 && sp > 0.0) r += sp;
+    double half_w = sw * 0.5;
+    double half_h = sh * 0.5;
+    if (r > half_w) r = half_w;
+    if (r > half_h) r = half_h;
+
+    int32_t bx0, by0, bx1, by1;
+    double ox0 = floor(sx - bl);
+    double oy0 = floor(sy - bl);
+    double ox1 = ceil(sx + sw + bl);
+    double oy1 = ceil(sy + sh + bl);
+    if (!isfinite(ox0) || !isfinite(oy0) || !isfinite(ox1) || !isfinite(oy1)) return 0;
+    if (ox0 < (double)cx0) ox0 = (double)cx0;
+    if (oy0 < (double)cy0) oy0 = (double)cy0;
+    if (ox1 > (double)cx1) ox1 = (double)cx1;
+    if (oy1 > (double)cy1) oy1 = (double)cy1;
+    bx0 = (int32_t)ox0;
+    by0 = (int32_t)oy0;
+    bx1 = (int32_t)ox1;
+    by1 = (int32_t)oy1;
+    if (bx0 >= bx1 || by0 >= by1) return 0;
+
+    double mid_x = sx + half_w;
+    double mid_y = sy + half_h;
+    double inner_hw = half_w - r;
+    double inner_hh = half_h - r;
+    int soft = (bl >= 0.5) ? 1 : 0;
+    double inv_2bl = soft ? (1.0 / (2.0 * bl)) : 0.0;
+
+    uint32_t packed, pa, pia, sra, sga, sba;
+    xp_prep_color(argb, &packed, &pa, &pia, &sra, &sga, &sba);
+    int drawn = 0;
+
+    /* Fast-span horizontal bounds guarantee sd <= -blur whenever ay <= inner_hh && ay <= half_h - blur */
+    double core_hw = half_w - bl;
+    double core_hh = half_h - bl;
+    double core_ay_max = (inner_hh < core_hh) ? inner_hh : core_hh;
+
+    for (int32_t py = by0; py < by1; py++) {
+        double pcy = (double)py + 0.5;
+        double ay = fabs(pcy - mid_y);
+        double qy = ay - inner_hh;
+        double oy = (qy > 0.0) ? qy : 0.0;
+        double oy2 = oy * oy;
+        uint8_t *row = fb + ((size_t)py * (size_t)fb_w + (size_t)bx0) * 4u;
+        int32_t fx0 = bx1;
+        int32_t fx1 = bx0;
+        if (ay <= core_ay_max && core_hw > 0.0) {
+            fx0 = (int32_t)ceil((mid_x - core_hw) - 0.5);
+            fx1 = (int32_t)floor((mid_x + core_hw) - 0.5) + 1;
+            if (fx0 < bx0) fx0 = bx0;
+            if (fx1 > bx1) fx1 = bx1;
+        }
+
+        int32_t px = bx0;
+        while (px < bx1) {
+            if (px == fx0 && fx1 > fx0) {
+                xp_fill_span(row, fx1 - fx0, packed, pa, pia, sra, sga, sba);
+                row += (size_t)(fx1 - fx0) * 4u;
+                px = fx1;
+                drawn = 1;
+                continue;
+            }
+
+            double pcx = (double)px + 0.5;
+            double qx = fabs(pcx - mid_x) - inner_hw;
+            double ox = (qx > 0.0) ? qx : 0.0;
+            double inside = (qx > qy) ? qx : qy;
+            if (inside > 0.0) inside = 0.0;
+            double sd = sqrt(ox * ox + oy2) + inside - r;
+
+            uint32_t cov;
+            if (!soft) {
+                cov = (sd <= 0.0) ? 255u : 0u;
+            } else if (sd <= -bl) {
+                cov = 255u;
+            } else if (sd >= bl) {
+                cov = 0u;
+            } else {
+                double t = (sd + bl) * inv_2bl;
+                double fall = 1.0 - t * t * (3.0 - 2.0 * t);
+                cov = (uint32_t)(fall * 255.0 + 0.5);
+                if (cov > 255u) cov = 255u;
+            }
+
+            uint32_t ea = xp_div255(base_a * cov);
+            if (ea > 0u) {
+                if (ea == 255u) {
+                    memcpy(row, &packed, 4u);
+                } else {
+                    uint32_t ia = 255u - ea;
+                    row[0] = xp_div255(sr * ea + (uint32_t)row[0] * ia);
+                    row[1] = xp_div255(sg * ea + (uint32_t)row[1] * ia);
+                    row[2] = xp_div255(sb * ea + (uint32_t)row[2] * ia);
+                    row[3] = (uint8_t)(ea + xp_div255((uint32_t)row[3] * ia));
+                }
+                drawn = 1;
+            }
+            row += 4;
+            px++;
+        }
+    }
+    return drawn;
+}

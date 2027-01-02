@@ -1973,7 +1973,38 @@ static size_t xll_paint_text_c(
     return xl_paint_text(fb, fb_w, fb_h, x, y, text, len, rgba, scale);
 }
 
-XENO_KERNEL_API int xl_layout_paint_doc(
+static int xll_clamp_dirty_rect(
+    float dx, float dy, float dw, float dh,
+    uint32_t fb_w, uint32_t fb_h,
+    int32_t *dx0, int32_t *dy0, int32_t *dx1, int32_t *dy1
+) {
+    if (!xll_is_finite_f(dx) || !xll_is_finite_f(dy) ||
+        !xll_is_finite_f(dw) || !xll_is_finite_f(dh)) {
+        return 0;
+    }
+    if (!(dw > 0.0f) || !(dh > 0.0f)) return 0;
+    double x0 = (double)dx;
+    double y0 = (double)dy;
+    double x1 = x0 + (double)dw;
+    double y1 = y0 + (double)dh;
+    if (!isfinite(x1) || !isfinite(y1)) return 0;
+    if (x0 < 0.0) x0 = 0.0;
+    if (y0 < 0.0) y0 = 0.0;
+    if (x1 > (double)fb_w) x1 = (double)fb_w;
+    if (y1 > (double)fb_h) y1 = (double)fb_h;
+    if (!(x1 > x0) || !(y1 > y0)) return 0;
+    *dx0 = (int32_t)(x0 + 0.5);
+    *dy0 = (int32_t)(y0 + 0.5);
+    *dx1 = (int32_t)(x1 + 0.5);
+    *dy1 = (int32_t)(y1 + 0.5);
+    if (*dx0 < 0) *dx0 = 0;
+    if (*dy0 < 0) *dy0 = 0;
+    if (*dx1 > (int32_t)fb_w) *dx1 = (int32_t)fb_w;
+    if (*dy1 > (int32_t)fb_h) *dy1 = (int32_t)fb_h;
+    return (*dx0 < *dx1 && *dy0 < *dy1) ? 1 : 0;
+}
+
+static int xll_layout_paint_impl(
     const uint8_t *html,
     size_t html_n,
     const uint8_t *css,
@@ -1982,13 +2013,63 @@ XENO_KERNEL_API int xl_layout_paint_doc(
     uint32_t fb_w,
     uint32_t fb_h,
     float scroll_y,
+    int use_dirty,
+    float dirty_x,
+    float dirty_y,
+    float dirty_w,
+    float dirty_h,
     size_t *visible_out
 ) {
     if (!html || !fb || fb_w == 0u || fb_h == 0u) {
         if (visible_out) *visible_out = 0u;
         return 0;
     }
+    if (fb_w > 16384u || fb_h > 16384u || (size_t)fb_w > SIZE_MAX / 4u / (size_t)fb_h) {
+        if (visible_out) *visible_out = 0u;
+        return 0;
+    }
     if (!xll_is_finite_f(scroll_y)) scroll_y = 0.0f;
+
+    int32_t dx0 = 0, dy0 = 0, dx1 = (int32_t)fb_w, dy1 = (int32_t)fb_h;
+    int sub_active = 0;
+    if (use_dirty) {
+        if (!xll_clamp_dirty_rect(dirty_x, dirty_y, dirty_w, dirty_h, fb_w, fb_h, &dx0, &dy0, &dx1, &dy1)) {
+            if (visible_out) *visible_out = 0u;
+            return 0;
+        }
+        if (dx0 != 0 || dy0 != 0 || dx1 != (int32_t)fb_w || dy1 != (int32_t)fb_h) {
+            sub_active = 1;
+        }
+    }
+
+    uint8_t *dst_fb = fb;
+    uint32_t dst_w = fb_w;
+    uint32_t dst_h = fb_h;
+    float off_x = 0.0f;
+    float off_y = 0.0f;
+    uint8_t *dirty_fb = NULL;
+    if (sub_active) {
+        dst_w = (uint32_t)(dx1 - dx0);
+        dst_h = (uint32_t)(dy1 - dy0);
+        off_x = (float)dx0;
+        off_y = (float)dy0;
+        size_t sub_bytes = (size_t)dst_w * (size_t)dst_h * 4u;
+        dirty_fb = (uint8_t *)malloc(sub_bytes);
+        if (!dirty_fb) {
+            if (visible_out) *visible_out = 0u;
+            return 0;
+        }
+        size_t src_stride = (size_t)fb_w * 4u;
+        size_t sub_stride = (size_t)dst_w * 4u;
+        for (uint32_t ry = 0u; ry < dst_h; ry++) {
+            memcpy(
+                dirty_fb + (size_t)ry * sub_stride,
+                fb + ((size_t)(dy0 + (int32_t)ry) * src_stride) + (size_t)dx0 * 4u,
+                sub_stride
+            );
+        }
+        dst_fb = dirty_fb;
+    }
 
     size_t cap = XLL_MAX_BOXES;
     float *xs = (float *)malloc(cap * sizeof(float));
@@ -2001,6 +2082,7 @@ XENO_KERNEL_API int xl_layout_paint_doc(
     uint8_t *text_pool = (uint8_t *)malloc(XLL_TEXT_POOL_CAP);
 
     if (!xs || !ys || !ws || !hs || !cs || !vis || !meta || !text_pool) {
+        free(dirty_fb);
         free(xs); free(ys); free(ws); free(hs); free(cs); free(vis);
         free(meta); free(text_pool);
         if (visible_out) *visible_out = 0u;
@@ -2039,13 +2121,31 @@ XENO_KERNEL_API int xl_layout_paint_doc(
 
     size_t nv = 0u;
     int painted = 0;
+    float fdx0 = (float)dx0, fdy0 = (float)dy0, fdx1 = (float)dx1, fdy1 = (float)dy1;
 
     for (size_t oi = 0u; oi < total; oi++) {
         size_t i = order ? order[oi] : oi;
         if (!vis[i]) continue;
-        nv++;
 
         const xll_box_meta *m = &meta[i];
+        float raw_bx = xs[i];
+        float raw_by = ys[i] - scroll_y;
+        float bw = ws[i];
+        float bh = hs[i];
+
+        /* Skip boxes completely outside the dirty rect (with conservative edge margin
+         * for text underlines, borders, and list markers) (#60). */
+        if (sub_active) {
+            float reach_x0 = raw_bx - 1.0f;
+            float reach_y0 = raw_by - 1.0f;
+            float reach_x1 = raw_bx + bw + 8.0f;
+            float reach_y1 = raw_by + bh + 8.0f;
+            if (reach_x1 <= fdx0 || reach_x0 >= fdx1 || reach_y1 <= fdy0 || reach_y0 >= fdy1) {
+                continue;
+            }
+        }
+
+        nv++;
         /* visibility: hidden reserves layout space (counted above) but skips painting */
         if (m->vis_hidden) continue;
 
@@ -2072,56 +2172,58 @@ XENO_KERNEL_API int xl_layout_paint_doc(
         }
         if (cx0 >= cx1 || cy0 >= cy1) continue;
 
-        float bx = xs[i];
-        float by = ys[i] - scroll_y;
-        float bw = ws[i];
-        float bh = hs[i];
+        float bx = raw_bx - off_x;
+        float by = raw_by - off_y;
+        float scx0 = cx0 - off_x;
+        float scy0 = cy0 - off_y;
+        float scx1 = cx1 - off_x;
+        float scy1 = cy1 - off_y;
         uint32_t bg = cs[i];
         int drew_box = 0;
 
         /* 1. Background fill (rounded rect or sharp rect, clipped to ancestor overflow: hidden) */
         if (((bg >> 24) & 0xFFu) > 0u) {
             if (m->border_radius > 0.0f &&
-                (!is_clipped || (bx >= cx0 && by >= cy0 && bx + bw <= cx1 && by + bh <= cy1))) {
-                drew_box |= xl_paint_rounded_rect(fb, fb_w, fb_h, bx, by, bw, bh, m->border_radius, bg);
+                (!is_clipped || (raw_bx >= cx0 && raw_by >= cy0 && raw_bx + bw <= cx1 && raw_by + bh <= cy1))) {
+                drew_box |= xl_paint_rounded_rect(dst_fb, dst_w, dst_h, bx, by, bw, bh, m->border_radius, bg);
             } else {
-                drew_box |= xll_paint_rect_c(fb, fb_w, fb_h, bx, by, bw, bh, bg, is_clipped, cx0, cy0, cx1, cy1);
+                drew_box |= xll_paint_rect_c(dst_fb, dst_w, dst_h, bx, by, bw, bh, bg, is_clipped, scx0, scy0, scx1, scy1);
             }
         }
 
         /* 2. Borders (uniform fast path when unclipped, or per-side clipped decomposition) */
         if (m->has_border && ((m->border_rgba >> 24) & 0xFFu) > 0u) {
             if (!is_clipped && m->bt > 0.0f && m->bt == m->br && m->br == m->bb && m->bb == m->bl) {
-                drew_box |= xl_paint_border(fb, fb_w, fb_h, bx, by, bw, bh, m->bt, m->border_rgba);
+                drew_box |= xl_paint_border(dst_fb, dst_w, dst_h, bx, by, bw, bh, m->bt, m->border_rgba);
             } else {
                 uint32_t bcol = m->border_rgba;
                 if (m->bt > 0.0f) {
                     float ry = by, rh = (m->bt < bh) ? m->bt : bh;
-                    drew_box |= xll_paint_rect_c(fb, fb_w, fb_h, bx, ry, bw, rh, bcol, is_clipped, cx0, cy0, cx1, cy1);
+                    drew_box |= xll_paint_rect_c(dst_fb, dst_w, dst_h, bx, ry, bw, rh, bcol, is_clipped, scx0, scy0, scx1, scy1);
                 }
                 if (m->bb > 0.0f && bh > m->bt) {
                     float rh = (m->bb < bh - m->bt) ? m->bb : (bh - m->bt);
                     float ry = by + bh - rh;
-                    drew_box |= xll_paint_rect_c(fb, fb_w, fb_h, bx, ry, bw, rh, bcol, is_clipped, cx0, cy0, cx1, cy1);
+                    drew_box |= xll_paint_rect_c(dst_fb, dst_w, dst_h, bx, ry, bw, rh, bcol, is_clipped, scx0, scy0, scx1, scy1);
                 }
                 float mid_h = bh - m->bt - m->bb;
                 if (mid_h > 0.0f) {
                     float mid_y = by + m->bt;
                     if (m->bl > 0.0f) {
                         float rw = (m->bl < bw) ? m->bl : bw;
-                        drew_box |= xll_paint_rect_c(fb, fb_w, fb_h, bx, mid_y, rw, mid_h, bcol, is_clipped, cx0, cy0, cx1, cy1);
+                        drew_box |= xll_paint_rect_c(dst_fb, dst_w, dst_h, bx, mid_y, rw, mid_h, bcol, is_clipped, scx0, scy0, scx1, scy1);
                     }
                     if (m->br > 0.0f && bw > m->bl) {
                         float rw = (m->br < bw - m->bl) ? m->br : (bw - m->bl);
                         float rx = bx + bw - rw;
-                        drew_box |= xll_paint_rect_c(fb, fb_w, fb_h, rx, mid_y, rw, mid_h, bcol, is_clipped, cx0, cy0, cx1, cy1);
+                        drew_box |= xll_paint_rect_c(dst_fb, dst_w, dst_h, rx, mid_y, rw, mid_h, bcol, is_clipped, scx0, scy0, scx1, scy1);
                     }
                 }
             }
         }
 
         /* Self clip for box's own text/markers if this box itself has overflow: hidden */
-        float tx0 = cx0, ty0 = cy0, tx1 = cx1, ty1 = cy1;
+        float tx0 = scx0, ty0 = scy0, tx1 = scx1, ty1 = scy1;
         int self_clipped = is_clipped;
         if (m->overflow_hidden) {
             if (bx > tx0) tx0 = bx;
@@ -2138,7 +2240,7 @@ XENO_KERNEL_API int xl_layout_paint_doc(
                 float mx = bx + m->bl + 6.0f;
                 float my = by + m->pt + m->bt + 2.0f;
                 float mw = 4.0f, mh = 4.0f;
-                drew_box |= xll_paint_rect_c(fb, fb_w, fb_h, mx, my, mw, mh, mcol, self_clipped, tx0, ty0, tx1, ty1);
+                drew_box |= xll_paint_rect_c(dst_fb, dst_w, dst_h, mx, my, mw, mh, mcol, self_clipped, tx0, ty0, tx1, ty1);
             } else if (m->marker_kind == XLL_LIST_OL && bw > 16.0f && bh > 6.0f) {
                 uint32_t mcol = m->has_fg ? m->fg_rgba : xll_auto_text_color(bg);
                 char mbuf[8];
@@ -2154,7 +2256,7 @@ XENO_KERNEL_API int xl_layout_paint_doc(
                 mbuf[mlen++] = '.';
                 float mx = bx + m->bl + 2.0f;
                 float my = by + m->pt + m->bt;
-                (void)xll_paint_text_c(fb, fb_w, fb_h, mx, my, (const uint8_t *)mbuf, mlen, mcol, 1u, self_clipped, tx0, ty0, tx1, ty1);
+                (void)xll_paint_text_c(dst_fb, dst_w, dst_h, mx, my, (const uint8_t *)mbuf, mlen, mcol, 1u, self_clipped, tx0, ty0, tx1, ty1);
             }
         }
 
@@ -2197,11 +2299,11 @@ XENO_KERNEL_API int xl_layout_paint_doc(
                     } else if (m->text_align == XLL_ALIGN_RIGHT && avail_w > line_w) {
                         lx = tx + (avail_w - line_w);
                     }
-                    (void)xll_paint_text_c(fb, fb_w, fb_h, lx, ty, tptr + pos, take, fg, scale, self_clipped, tx0, ty0, tx1, ty1);
+                    (void)xll_paint_text_c(dst_fb, dst_w, dst_h, lx, ty, tptr + pos, take, fg, scale, self_clipped, tx0, ty0, tx1, ty1);
                     if ((m->text_deco & XLL_TD_UNDERLINE) != 0u && line_w > 0.0f) {
                         float uy = ty + (float)(8u * scale);
                         float uh = (float)scale;
-                        (void)xll_paint_rect_c(fb, fb_w, fb_h, lx, uy, line_w, uh, fg, self_clipped, tx0, ty0, tx1, ty1);
+                        (void)xll_paint_rect_c(dst_fb, dst_w, dst_h, lx, uy, line_w, uh, fg, self_clipped, tx0, ty0, tx1, ty1);
                     }
                     pos += take;
                     while (pos < tlen && tptr[pos] == ' ') pos++;
@@ -2213,12 +2315,67 @@ XENO_KERNEL_API int xl_layout_paint_doc(
         if (drew_box) painted++;
     }
 
+    if (sub_active) {
+        size_t dst_stride = (size_t)fb_w * 4u;
+        size_t sub_stride = (size_t)dst_w * 4u;
+        for (uint32_t ry = 0u; ry < dst_h; ry++) {
+            memcpy(
+                fb + ((size_t)(dy0 + (int32_t)ry) * dst_stride) + (size_t)dx0 * 4u,
+                dirty_fb + (size_t)ry * sub_stride,
+                sub_stride
+            );
+        }
+    }
+
     if (visible_out) *visible_out = nv;
 
+    free(dirty_fb);
     free(order);
     free(xs); free(ys); free(ws); free(hs); free(cs); free(vis);
     free(meta); free(text_pool);
     return painted;
+}
+
+XENO_KERNEL_API int xl_layout_paint_doc(
+    const uint8_t *html,
+    size_t html_n,
+    const uint8_t *css,
+    size_t css_n,
+    uint8_t *fb,
+    uint32_t fb_w,
+    uint32_t fb_h,
+    float scroll_y,
+    size_t *visible_out
+) {
+    return xll_layout_paint_impl(
+        html, html_n, css, css_n,
+        fb, fb_w, fb_h, scroll_y,
+        0, 0.0f, 0.0f, 0.0f, 0.0f,
+        visible_out
+    );
+}
+
+XENO_KERNEL_API int xl_layout_paint_dirty(
+    const uint8_t *html,
+    size_t html_n,
+    const uint8_t *css,
+    size_t css_n,
+    uint8_t *fb,
+    uint32_t fb_w,
+    uint32_t fb_h,
+    float scroll_y,
+    float dirty_x,
+    float dirty_y,
+    float dirty_w,
+    float dirty_h,
+    size_t *visible_out
+) {
+    return xll_layout_paint_impl(
+        html, html_n, css, css_n,
+        fb, fb_w, fb_h, scroll_y,
+        1, dirty_x, dirty_y, dirty_w, dirty_h,
+        visible_out
+    );
 }
 
 /* Hit-test (px, py) against laid-out boxes in reverse painter's order.

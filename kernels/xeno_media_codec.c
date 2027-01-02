@@ -738,6 +738,194 @@ XENO_KERNEL_API int xeno_media_unpack_image(
 }
 
 /* =========================================================================
+ * 1b. XMT1 — 64x64 Tiled Random-Access Lossless Image Codec (#254)
+ * Header (32 bytes):
+ *   [0..3]   "XMT1"
+ *   [4..7]   width (u32 LE)
+ *   [8..11]  height (u32 LE)
+ *   [12..15] bpp (u32 LE: 1, 3, or 4)
+ *   [16..19] tile_size (u32 LE: 64)
+ *   [20..23] tiles_x (u32 LE)
+ *   [24..27] tiles_y (u32 LE)
+ *   [28..31] meta_crc32: IEEE CRC32 of [0..27] followed by directory [32..32+n_tiles*8]
+ * Directory (n_tiles * 8 bytes):
+ *   For row-major ty in [0, tiles_y), tx in [0, tiles_x):
+ *     [u32 offset_le][u32 length_le] pointing to a contiguous XIMG/XMG2 tile blob
+ * ========================================================================= */
+#define XM_TILE_SIZE    64u
+#define XM_TILE_HDR_SZ  32u
+#define XM_MAX_TILES    65536u
+
+static int xm_tiled_dims(
+    uint32_t w, uint32_t h, uint32_t bpp,
+    size_t *stride_out, uint32_t *tx_out, uint32_t *ty_out, size_t *n_tiles_out
+) {
+    if (!xm_image_bytes(w, h, bpp, stride_out, NULL)) return 0;
+    uint32_t tx = ((w - 1u) / XM_TILE_SIZE) + 1u;
+    uint32_t ty = ((h - 1u) / XM_TILE_SIZE) + 1u;
+    size_t stx = (size_t)tx;
+    size_t sty = (size_t)ty;
+    if (stx > SIZE_MAX / sty) return 0;
+    size_t n_tiles = stx * sty;
+    if (n_tiles == 0u || n_tiles > XM_MAX_TILES) return 0;
+    if (n_tiles > (SIZE_MAX - XM_TILE_HDR_SZ) / 8u) return 0;
+    if (tx_out) *tx_out = tx;
+    if (ty_out) *ty_out = ty;
+    if (n_tiles_out) *n_tiles_out = n_tiles;
+    return 1;
+}
+
+XENO_KERNEL_API size_t xeno_media_tiled_bound(uint32_t w, uint32_t h, uint32_t bpp) {
+    uint32_t tiles_x = 0u, tiles_y = 0u;
+    size_t n_tiles = 0u;
+    if (!xm_tiled_dims(w, h, bpp, NULL, &tiles_x, &tiles_y, &n_tiles)) return 0u;
+
+    size_t bound = XM_TILE_HDR_SZ + n_tiles * 8u;
+    for (uint32_t ty = 0u; ty < tiles_y; ty++) {
+        uint32_t y0 = ty * XM_TILE_SIZE;
+        uint32_t th = (h - y0 < XM_TILE_SIZE) ? (h - y0) : XM_TILE_SIZE;
+        for (uint32_t tx = 0u; tx < tiles_x; tx++) {
+            uint32_t x0 = tx * XM_TILE_SIZE;
+            uint32_t tw = (w - x0 < XM_TILE_SIZE) ? (w - x0) : XM_TILE_SIZE;
+            size_t tb = xeno_media_image_bound(tw, th, bpp);
+            if (tb == 0u || tb > SIZE_MAX - bound) return 0u;
+            bound += tb;
+        }
+    }
+    return bound;
+}
+
+XENO_KERNEL_API size_t xeno_media_pack_tiled_image(
+    const uint8_t *pixels, uint32_t w, uint32_t h, uint32_t bpp,
+    uint8_t *dst, size_t dst_cap
+) {
+    size_t stride = 0u, n_tiles = 0u;
+    uint32_t tiles_x = 0u, tiles_y = 0u;
+    if (!pixels || !dst || !xm_tiled_dims(w, h, bpp, &stride, &tiles_x, &tiles_y, &n_tiles)) {
+        return 0u;
+    }
+
+    size_t dir_bytes = n_tiles * 8u;
+    size_t data_start = XM_TILE_HDR_SZ + dir_bytes;
+    if (dst_cap <= data_start) return 0u;
+
+    size_t max_tile_bytes = (size_t)XM_TILE_SIZE * (size_t)XM_TILE_SIZE * (size_t)bpp;
+    uint8_t *tile_buf = (uint8_t *)malloc(max_tile_bytes);
+    if (!tile_buf) return 0u;
+
+    size_t cursor = data_start;
+    size_t tidx = 0u;
+    for (uint32_t ty = 0u; ty < tiles_y; ty++) {
+        uint32_t y0 = ty * XM_TILE_SIZE;
+        uint32_t th = (h - y0 < XM_TILE_SIZE) ? (h - y0) : XM_TILE_SIZE;
+        for (uint32_t tx = 0u; tx < tiles_x; tx++) {
+            uint32_t x0 = tx * XM_TILE_SIZE;
+            uint32_t tw = (w - x0 < XM_TILE_SIZE) ? (w - x0) : XM_TILE_SIZE;
+            size_t t_stride = (size_t)tw * (size_t)bpp;
+            for (uint32_t ry = 0u; ry < th; ry++) {
+                const uint8_t *src_row = pixels + ((size_t)(y0 + ry) * stride) + ((size_t)x0 * (size_t)bpp);
+                memcpy(tile_buf + (size_t)ry * t_stride, src_row, t_stride);
+            }
+
+            if (cursor >= dst_cap || cursor > (size_t)UINT32_MAX) {
+                free(tile_buf);
+                return 0u;
+            }
+            size_t tlen = xeno_media_pack_image(tile_buf, tw, th, bpp, dst + cursor, dst_cap - cursor);
+            if (tlen == 0u || tlen > dst_cap - cursor || tlen > (size_t)UINT32_MAX) {
+                free(tile_buf);
+                return 0u;
+            }
+            uint8_t *entry = dst + XM_TILE_HDR_SZ + tidx * 8u;
+            xm_put_u32(entry, (uint32_t)cursor);
+            xm_put_u32(entry + 4, (uint32_t)tlen);
+            cursor += tlen;
+            tidx++;
+        }
+    }
+    free(tile_buf);
+
+    dst[0] = 'X'; dst[1] = 'M'; dst[2] = 'T'; dst[3] = '1';
+    xm_put_u32(dst + 4, w);
+    xm_put_u32(dst + 8, h);
+    xm_put_u32(dst + 12, bpp);
+    xm_put_u32(dst + 16, XM_TILE_SIZE);
+    xm_put_u32(dst + 20, tiles_x);
+    xm_put_u32(dst + 24, tiles_y);
+    uint32_t meta_crc = xm_crc32_update(xm_crc32(dst, 28u), dst + XM_TILE_HDR_SZ, dir_bytes);
+    xm_put_u32(dst + 28, meta_crc);
+    return cursor;
+}
+
+XENO_KERNEL_API int xeno_media_unpack_tile(
+    const uint8_t *src, size_t src_len,
+    uint32_t tile_x, uint32_t tile_y,
+    uint8_t *out, size_t out_cap,
+    uint32_t *tile_w_out, uint32_t *tile_h_out, uint32_t *bpp_out
+) {
+    if (!src || !out || src_len < XM_TILE_HDR_SZ + 8u) return -1;
+    if (src[0] != 'X' || src[1] != 'M' || src[2] != 'T' || src[3] != '1') return -2;
+
+    uint32_t w = xm_get_u32(src + 4);
+    uint32_t h = xm_get_u32(src + 8);
+    uint32_t bpp = xm_get_u32(src + 12);
+    uint32_t tile_sz = xm_get_u32(src + 16);
+    uint32_t tiles_x = xm_get_u32(src + 20);
+    uint32_t tiles_y = xm_get_u32(src + 24);
+    uint32_t stored_meta_crc = xm_get_u32(src + 28);
+
+    if (tile_sz != XM_TILE_SIZE) return -3;
+    uint32_t exp_tx = 0u, exp_ty = 0u;
+    size_t n_tiles = 0u;
+    if (!xm_tiled_dims(w, h, bpp, NULL, &exp_tx, &exp_ty, &n_tiles)) return -3;
+    if (tiles_x != exp_tx || tiles_y != exp_ty) return -3;
+
+    size_t dir_bytes = n_tiles * 8u;
+    if (src_len <= XM_TILE_HDR_SZ || dir_bytes >= src_len - XM_TILE_HDR_SZ) return -4;
+    size_t data_start = XM_TILE_HDR_SZ + dir_bytes;
+
+    uint32_t calc_meta_crc = xm_crc32_update(xm_crc32(src, 28u), src + XM_TILE_HDR_SZ, dir_bytes);
+    if (calc_meta_crc != stored_meta_crc) return -7;
+
+    if (tile_x >= tiles_x || tile_y >= tiles_y) return -5;
+
+    /* Validate contiguous non-overlapping directory covering exact container length */
+    size_t expected_off = data_start;
+    size_t target_idx = (size_t)tile_y * (size_t)tiles_x + (size_t)tile_x;
+    size_t target_off = 0u;
+    size_t target_len = 0u;
+    for (size_t i = 0u; i < n_tiles; i++) {
+        const uint8_t *entry = src + XM_TILE_HDR_SZ + i * 8u;
+        size_t off = (size_t)xm_get_u32(entry);
+        size_t len = (size_t)xm_get_u32(entry + 4);
+        if (off != expected_off || len < 21u || len > src_len - off) return -6;
+        if (i == target_idx) {
+            target_off = off;
+            target_len = len;
+        }
+        expected_off += len;
+    }
+    if (expected_off != src_len) return -6;
+
+    uint32_t x0 = tile_x * XM_TILE_SIZE;
+    uint32_t y0 = tile_y * XM_TILE_SIZE;
+    uint32_t exp_tw = (w - x0 < XM_TILE_SIZE) ? (w - x0) : XM_TILE_SIZE;
+    uint32_t exp_th = (h - y0 < XM_TILE_SIZE) ? (h - y0) : XM_TILE_SIZE;
+    size_t need = (size_t)exp_tw * (size_t)exp_th * (size_t)bpp;
+    if (need > out_cap) return -4;
+
+    uint32_t uw = 0u, uh = 0u, ub = 0u;
+    int rc = xeno_media_unpack_image(src + target_off, target_len, out, out_cap, &uw, &uh, &ub);
+    if (rc != 0) return -10 + rc;
+    if (uw != exp_tw || uh != exp_th || ub != bpp) return -8;
+
+    if (tile_w_out) *tile_w_out = uw;
+    if (tile_h_out) *tile_h_out = uh;
+    if (bpp_out) *bpp_out = ub;
+    return 0;
+}
+
+/* =========================================================================
  * 2. XAUD — Lossless 16-Bit PCM Audio Codec (Delta + ZigZag Split + tANS-11)
  * Header (20 bytes):
  *   [0..3]   "XAUD"

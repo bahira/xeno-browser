@@ -466,6 +466,94 @@ int main(void) {
     g_sink += (size_t)tpz_sum + tpz_vis;
     printf("BENCH|xl_layout_table_pos_z|%.3f|%.1f fps\n", t_tpz, 60.0 / ((t_tpz > 0.0 ? t_tpz : 0.001) / 1000.0));
 
+    /* 21. xeno_media_xmt1 (v9.0 #254 64x64 tiled pack + all-tile unpack) */
+    size_t t_cap = xeno_media_tiled_bound(mw, mh, mbpp);
+    uint8_t *t_dst = (uint8_t *)malloc(t_cap);
+    uint8_t *t_tile = (uint8_t *)malloc(64u * 64u * mbpp);
+    assert(t_dst != NULL && t_tile != NULL && t_cap > 0u);
+    t0 = now_ms();
+    size_t xmt_sum = 0u;
+    for (int i = 0; i < 15; i++) {
+        size_t enc_t = xeno_media_pack_tiled_image(m_in, mw, mh, mbpp, t_dst, t_cap);
+        assert(enc_t > 0u && memcmp(t_dst, "XMT1", 4u) == 0);
+        for (uint32_t ty = 0u; ty < 4u; ty++) {
+            for (uint32_t tx = 0u; tx < 4u; tx++) {
+                uint32_t tw = 0u, th = 0u, tb = 0u;
+                assert(xeno_media_unpack_tile(t_dst, enc_t, tx, ty, t_tile, 64u * 64u * mbpp, &tw, &th, &tb) == 0);
+                assert(tw == 64u && th == 64u && tb == mbpp);
+                xmt_sum += (size_t)t_tile[0] + (size_t)tw;
+            }
+        }
+        xmt_sum += enc_t;
+    }
+    double t_xmt = now_ms() - t0;
+    assert(xmt_sum > 0u);
+    g_sink += xmt_sum;
+    printf("BENCH|xeno_media_xmt1|%.3f|%.1f MB/s\n", t_xmt, ((double)msz * 15.0 / (1024.0 * 1024.0)) / ((t_xmt > 0.0 ? t_xmt : 0.001) / 1000.0));
+
+    /* 22. xl_paint_text_aa (v9.0 #102 supersampled anti-aliased glyphs) */
+    const char *aa_txt = "XENO-Browser v9.0 AA Text 0123456789!";
+    size_t aa_len = strlen(aa_txt);
+    t0 = now_ms();
+    size_t aa_sum = 0u;
+    for (int i = 0; i < 200; i++) {
+        aa_sum += xl_paint_text_aa(
+            fb, fb_w, fb_h,
+            (float)((i * 7) % 300) + 0.25f, (float)((i * 13) % 700) + 0.5f,
+            (const uint8_t *)aa_txt, aa_len,
+            0xFFF2C97Du, 2u,
+            0.0f, 0.0f, (float)fb_w, (float)fb_h
+        );
+    }
+    double t_aa = now_ms() - t0;
+    assert(aa_sum > 0u);
+    g_sink += aa_sum + (size_t)fb[(10u * fb_w + 10u) * 4u];
+    printf("BENCH|xl_paint_text_aa|%.3f|%.1f kglyph/s\n", t_aa, ((double)aa_sum / 1000.0) / ((t_aa > 0.0 ? t_aa : 0.001) / 1000.0));
+
+    /* 23. xl_paint_box_shadow (v9.0 #111 soft rounded box shadow) */
+    t0 = now_ms();
+    int shd_sum = 0;
+    for (int i = 0; i < 100; i++) {
+        shd_sum += xl_paint_box_shadow(
+            fb, fb_w, fb_h,
+            (float)((i * 13) % 600) + 40.0f, (float)((i * 11) % 400) + 40.0f,
+            240.0f, 140.0f, 12.0f,
+            4.0f, 6.0f, 12.0f, 2.0f,
+            0x80000000u,
+            0.0f, 0.0f, (float)fb_w, (float)fb_h
+        );
+    }
+    double t_shd = now_ms() - t0;
+    assert(shd_sum == 100);
+    g_sink += (size_t)shd_sum + (size_t)fb[(100u * fb_w + 100u) * 4u + 3u];
+    printf("BENCH|xl_paint_box_shadow|%.3f|%.1f Mpx/s\n", t_shd, (100.0 * 268.0 * 168.0 / 1e6) / ((t_shd > 0.0 ? t_shd : 0.001) / 1000.0));
+
+    /* 24. xl_layout_paint_dirty (v9.0 #60 dirty-rect incremental paint) */
+    uint8_t *fb_ref = (uint8_t *)calloc((size_t)fb_w * (size_t)fb_h * 4u, 1u);
+    uint8_t *fb_dirty = (uint8_t *)calloc((size_t)fb_w * (size_t)fb_h * 4u, 1u);
+    assert(fb_ref != NULL && fb_dirty != NULL);
+    size_t ref_vis = 0u, drt_vis = 0u;
+    assert(xl_layout_paint_doc((const uint8_t *)flex_html, strlen(flex_html), NULL, 0u, fb_ref, fb_w, fb_h, 0.0f, &ref_vis) > 0);
+    assert(xl_layout_paint_dirty((const uint8_t *)flex_html, strlen(flex_html), NULL, 0u, fb_dirty, fb_w, fb_h, 0.0f, 20.0f, 20.0f, 360.0f, 200.0f, &drt_vis) > 0);
+    for (uint32_t ry = 20u; ry < 220u; ry++) {
+        assert(memcmp(fb_ref + ((size_t)ry * fb_w + 20u) * 4u, fb_dirty + ((size_t)ry * fb_w + 20u) * 4u, 360u * 4u) == 0);
+    }
+    t0 = now_ms();
+    int drt_sum = 0;
+    for (int i = 0; i < 60; i++) {
+        drt_sum += xl_layout_paint_dirty(
+            (const uint8_t *)flex_html, strlen(flex_html),
+            NULL, 0u,
+            fb_dirty, fb_w, fb_h, 0.0f,
+            20.0f, 20.0f, 360.0f, 200.0f, &drt_vis
+        );
+    }
+    double t_drt = now_ms() - t0;
+    assert(drt_sum > 0 && drt_vis > 0u);
+    g_sink += (size_t)drt_sum + drt_vis + (size_t)fb_dirty[(40u * fb_w + 40u) * 4u];
+    printf("BENCH|xl_layout_paint_dirty|%.3f|%.1f fps\n", t_drt, 60.0 / ((t_drt > 0.0 ? t_drt : 0.001) / 1000.0));
+
+    free(t_dst); free(t_tile); free(fb_ref); free(fb_dirty);
     free(html); free(dom_out); free(css); free(css_out); free(fb);
     free(sh_out); free(m_in); free(m_out); free(m_dst);
     free(lh); free(lm); free(lyt); free(lyb); free(lvis);

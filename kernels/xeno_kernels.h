@@ -302,6 +302,42 @@ XENO_KERNEL_API int xl_paint_gradient_v(
     uint32_t bot_rgba
 );
 
+XENO_KERNEL_API size_t xl_paint_text_aa(
+    uint8_t *fb,
+    uint32_t fb_w,
+    uint32_t fb_h,
+    float x,
+    float y,
+    const uint8_t *text,
+    size_t len,
+    uint32_t argb, /* 0xAARRGGBB */
+    uint32_t scale,
+    float clip_x,
+    float clip_y,
+    float clip_w,
+    float clip_h
+);
+
+XENO_KERNEL_API int xl_paint_box_shadow(
+    uint8_t *fb,
+    uint32_t fb_w,
+    uint32_t fb_h,
+    float x,
+    float y,
+    float w,
+    float h,
+    float radius,
+    float offset_x,
+    float offset_y,
+    float blur,
+    float spread,
+    uint32_t argb, /* 0xAARRGGBB */
+    float clip_x,
+    float clip_y,
+    float clip_w,
+    float clip_h
+);
+
 /* kernels/xl_layout.c (XL-Engine P2 — DOM + CSS -> block/inline box layout) */
 XENO_KERNEL_API size_t xl_layout_collapse_margins(
     const float *mt,
@@ -341,6 +377,22 @@ XENO_KERNEL_API int xl_layout_paint_doc(
     size_t *visible_out
 );
 
+XENO_KERNEL_API int xl_layout_paint_dirty(
+    const uint8_t *html,
+    size_t html_n,
+    const uint8_t *css,
+    size_t css_n,
+    uint8_t *fb,
+    uint32_t fb_w,
+    uint32_t fb_h,
+    float scroll_y,
+    float dirty_x,
+    float dirty_y,
+    float dirty_w,
+    float dirty_h,
+    size_t *visible_out
+);
+
 XENO_KERNEL_API int32_t xl_layout_hit_test(
     const float *x,
     const float *y,
@@ -371,6 +423,29 @@ XENO_KERNEL_API int xeno_media_unpack_image(
     size_t out_cap,
     uint32_t *w_out,
     uint32_t *h_out,
+    uint32_t *bpp_out
+);
+
+XENO_KERNEL_API size_t xeno_media_tiled_bound(uint32_t w, uint32_t h, uint32_t bpp);
+
+XENO_KERNEL_API size_t xeno_media_pack_tiled_image(
+    const uint8_t *pixels,
+    uint32_t w,
+    uint32_t h,
+    uint32_t bpp,
+    uint8_t *dst,
+    size_t dst_cap
+);
+
+XENO_KERNEL_API int xeno_media_unpack_tile(
+    const uint8_t *src,
+    size_t src_len,
+    uint32_t tile_x,
+    uint32_t tile_y,
+    uint8_t *out,
+    size_t out_cap,
+    uint32_t *tile_w_out,
+    uint32_t *tile_h_out,
     uint32_t *bpp_out
 );
 
