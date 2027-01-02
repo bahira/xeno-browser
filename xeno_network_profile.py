@@ -14,16 +14,23 @@ Implements the pure-Python foundation specified in docs/TOP10_NETWORK_PRIVACY_20
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import ipaddress
 import os
 import re
 import secrets
 import shutil
+import signal
 import socket
 import ssl
+import stat
+import subprocess
+import tempfile
 import urllib.parse
 from dataclasses import dataclass
-from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
+from pathlib import Path
+from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple, Union
 
 HONEST_TOR_WARNING = (
     "Tor provides onion routing and anti-leak protection (not full anonymity). "
@@ -422,8 +429,8 @@ def generate_torrc(
     extra_socks_ports: Sequence[int] = (),
     cookie_auth: bool = True,
     isolate_socks_auth: bool = True,
-    bridges: Sequence[str] = (),
-    transport_plugins: Sequence[str] = (),
+    bridges: Optional[Sequence[str]] = None,
+    transport_plugins: Optional[Sequence[str]] = None,
 ) -> str:
     """Generate a hardened loopback-only torrc string rejecting directive/control-char injection.
 
@@ -436,11 +443,7 @@ def generate_torrc(
         raise ValueError("data_dir must be non-empty")
     if "\t" in clean_dir:
         raise ValueError("Tab characters rejected in data_dir")
-    if any(ch in clean_dir for ch in (' ', '"', '#', '\\')):
-        escaped_dir = clean_dir.replace("\\", "\\\\").replace('"', '\\"')
-        torrc_dir = f'"{escaped_dir}"'
-    else:
-        torrc_dir = clean_dir
+    torrc_dir = _quote_torrc_path(clean_dir)
     sp = _validate_port(socks_port, "socks_port", allow_zero=True)
     cp = _validate_port(control_port, "control_port", allow_zero=True)
 
@@ -459,7 +462,7 @@ def generate_torrc(
     lines.append("ClientOnly 1")
 
     clean_plugins = []
-    for plug in transport_plugins:
+    for plug in (transport_plugins or ()):
         p = _reject_ctrl_line(plug, "transport_plugin").strip()
         if not p:
             raise ValueError("Empty ClientTransportPlugin entry")
@@ -468,7 +471,7 @@ def generate_torrc(
         lines.append(f"ClientTransportPlugin {p}")
 
     clean_bridges = []
-    for br in bridges:
+    for br in (bridges or ()):
         b = _reject_ctrl_line(br, "bridge").strip()
         if not b:
             raise ValueError("Empty Bridge entry")
@@ -479,6 +482,13 @@ def generate_torrc(
             lines.append(f"Bridge {b}")
 
     return "\n".join(lines) + "\n"
+
+
+def _quote_torrc_path(raw: str) -> str:
+    if any(ch in raw for ch in (" ", '"', "#", "\\")):
+        escaped = raw.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return raw
 
 
 def format_control_auth_command(cookie_bytes: bytes) -> str:
@@ -830,3 +840,405 @@ class TorControlClient:
         lines = self._send_command("GETINFO circuit-status")
         self._ensure_ok(lines, "GETINFO circuit-status")
         return parse_circuit_status(lines)
+
+
+# ---------------------------------------------------------------------------
+# v10 (#72 & #73) Pluggable Transport Presets & Tor Lifecycle Manager
+# ---------------------------------------------------------------------------
+
+_STRICT_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_KNOWN_PT_TRANSPORTS = frozenset({"obfs4", "snowflake", "meek_lite", "webtunnel"})
+_REPARSE_ATTR = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+OBFS4_PRESET: Dict[str, Any] = {
+    "id": "obfs4",
+    "transport": "obfs4",
+    "binary_names": ("obfs4proxy", "lyrebird"),
+    "default_args": (),
+    "description": "obfs4 pluggable transport (requires user-supplied bridge lines from bridges.torproject.org).",
+}
+
+SNOWFLAKE_PRESET: Dict[str, Any] = {
+    "id": "snowflake",
+    "transport": "snowflake",
+    "binary_names": ("snowflake-client",),
+    "default_args": (
+        "-url",
+        "https://snowflake-broker.torproject.net/",
+        "-front",
+        "cdn.sstatic.net",
+        "-ice",
+        "stun:stun.l.google.com:19302",
+    ),
+    "description": "Snowflake WebRTC pluggable transport preset for censored networks.",
+}
+
+BRIDGE_PRESETS: Dict[str, Dict[str, Any]] = {
+    "obfs4": OBFS4_PRESET,
+    "snowflake": SNOWFLAKE_PRESET,
+}
+
+
+def parse_bootstrap_line(line: str) -> Dict[str, Any]:
+    """Alias/wrapper parsing a Tor ``Bootstrapped ...`` log or ControlPort status line."""
+    return parse_bootstrap_phase(line)
+
+
+def _reject_strict_ctrl(value: str, label: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be a string")
+    if _STRICT_CTRL_RE.search(value):
+        raise ValueError(f"Control characters or newlines rejected in {label}")
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"{label} must be non-empty")
+    return cleaned
+
+
+def _is_link_or_reparse_path(path: Path) -> bool:
+    try:
+        if path.is_symlink() or os.path.islink(path):
+            return True
+    except OSError:
+        return True
+    is_junction_fn = getattr(os.path, "isjunction", None)
+    if callable(is_junction_fn):
+        try:
+            if is_junction_fn(path):
+                return True
+        except OSError:
+            return True
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if getattr(st, "st_file_attributes", 0) & _REPARSE_ATTR:
+        return True
+    if getattr(st, "st_reparse_tag", 0):
+        return True
+    return False
+
+
+def format_bridge_torrc_lines(
+    bridges: Sequence[str],
+    transport_bin_map: Optional[Mapping[str, str]] = None,
+) -> List[str]:
+    """Format hardened ``ClientTransportPlugin``, ``UseBridges 1``, and ``Bridge`` torrc lines.
+
+    Strictly rejects newlines and all ASCII control characters in bridge lines and binary paths.
+    """
+    if not bridges:
+        return []
+
+    clean_bridges: List[str] = []
+    used_transports: List[str] = []
+    seen_transports: set[str] = set()
+    for raw_br in bridges:
+        br = _reject_strict_ctrl(raw_br, "bridge")
+        clean_bridges.append(br)
+        first = br.split()[0].lower()
+        if first in _KNOWN_PT_TRANSPORTS and first not in seen_transports:
+            seen_transports.add(first)
+            used_transports.append(first)
+
+    plugin_lines: List[str] = []
+    if transport_bin_map is not None:
+        norm_map: Dict[str, str] = {}
+        for k, v in transport_bin_map.items():
+            tk = _reject_strict_ctrl(str(k), "transport name").lower()
+            tb = _reject_strict_ctrl(str(v), f"transport binary for {tk}")
+            norm_map[tk] = tb
+        for transport in used_transports:
+            if transport not in norm_map:
+                raise ValueError(f"Missing transport plugin binary for {transport!r}")
+            quoted_bin = _quote_torrc_path(norm_map[transport])
+            preset = BRIDGE_PRESETS.get(transport)
+            extra_args = " ".join(preset["default_args"]) if preset and preset.get("default_args") else ""
+            suffix = f" {extra_args}" if extra_args else ""
+            plugin_lines.append(f"ClientTransportPlugin {transport} exec {quoted_bin}{suffix}")
+
+    lines: List[str] = []
+    lines.extend(plugin_lines)
+    lines.append("UseBridges 1")
+    for br in clean_bridges:
+        lines.append(f"Bridge {br}")
+    return lines
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        windll_factory = getattr(ctypes, "WinDLL", None)
+        if windll_factory is None:
+            return False
+        kernel32 = windll_factory("kernel32", use_last_error=True)
+        handle = kernel32.OpenProcess(0x1000, False, int(pid))
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_uint32(0)
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return int(exit_code.value) == 259  # STILL_ACTIVE
+            return True
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _terminate_pid(pid: int) -> bool:
+    if pid <= 0 or pid == os.getpid():
+        return False
+    try:
+        os.kill(pid, signal.SIGTERM)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return False
+
+
+class TorLifecycleManager:
+    """Manages a verified local Tor daemon under ``<profile>/tor/`` with clean lifecycle control."""
+
+    def __init__(
+        self,
+        profile_dir: Union[str, os.PathLike[str]],
+        tor_binary: Optional[Union[str, os.PathLike[str]]] = None,
+        *,
+        expected_sha256: Optional[str] = None,
+        socks_port: int = 9050,
+        control_port: int = 9051,
+        popen_factory: Optional[Callable[..., Any]] = None,
+    ) -> None:
+        raw_profile = os.fspath(profile_dir)
+        if not isinstance(raw_profile, str) or not raw_profile.strip() or "\x00" in raw_profile:
+            raise ValueError("profile_dir must be a non-empty path")
+        self.profile_dir = Path(os.path.abspath(raw_profile))
+        if _is_link_or_reparse_path(self.profile_dir):
+            raise ValueError(f"Refusing symlink or reparse point profile_dir: {self.profile_dir}")
+        self.tor_dir = self.profile_dir / "tor"
+        self.data_dir = self.tor_dir / "data"
+        self.torrc_path = self.tor_dir / "torrc"
+        self.pid_path = self.tor_dir / "tor.pid"
+        self.log_path = self.tor_dir / "tor.log"
+        self.tor_binary = Path(os.path.abspath(os.fspath(tor_binary))) if tor_binary is not None else None
+        self.expected_sha256 = expected_sha256
+        self.socks_port = _validate_port(socks_port, "socks_port", allow_zero=False)
+        self.control_port = _validate_port(control_port, "control_port", allow_zero=False)
+        self._popen_factory = popen_factory or subprocess.Popen
+        self._proc: Any = None
+        self._last_bootstrap: Dict[str, Any] = {"progress": 0, "tag": "", "summary": "", "done": False}
+
+    parse_bootstrap_line = staticmethod(parse_bootstrap_line)
+
+    def _ensure_layout(self) -> None:
+        for p in (self.profile_dir, self.tor_dir, self.data_dir):
+            if _is_link_or_reparse_path(p):
+                raise ValueError(f"Refusing symlink or reparse point in Tor directory: {p}")
+            p.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(str(p), 0o700)
+            except OSError:
+                pass
+
+    def verify_binary(
+        self,
+        binary_path: Optional[Union[str, os.PathLike[str]]] = None,
+        expected_sha256: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Verify Tor binary SHA-256 using constant-time ``hmac.compare_digest``."""
+        target_raw = binary_path if binary_path is not None else self.tor_binary
+        if target_raw is None:
+            raise ValueError("tor_binary path is required for verification")
+        target = Path(os.path.abspath(os.fspath(target_raw)))
+        if _is_link_or_reparse_path(target):
+            raise ValueError(f"Refusing symlink or reparse point tor binary: {target}")
+        if not target.is_file():
+            raise FileNotFoundError(f"Tor binary not found: {target}")
+
+        exp_raw = str(expected_sha256 if expected_sha256 is not None else (self.expected_sha256 or "")).strip().lower()
+        if exp_raw.startswith("sha256:"):
+            exp_raw = exp_raw[7:].strip()
+        if not _HEX64_RE.match(exp_raw):
+            raise ValueError("expected_sha256 must be a 64-char hexadecimal SHA-256 digest")
+
+        digest = hashlib.sha256()
+        with target.open("rb") as fh:
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                digest.update(chunk)
+        actual = digest.hexdigest()
+        valid = hmac.compare_digest(actual.encode("ascii"), exp_raw.encode("ascii"))
+        return {
+            "valid": valid,
+            "path": str(target),
+            "sha256": actual,
+            "expected_sha256": exp_raw,
+        }
+
+    def generate_torrc(
+        self,
+        *,
+        bridges: Optional[Sequence[str]] = None,
+        transport_bin_map: Optional[Mapping[str, str]] = None,
+        transport_plugins: Optional[Sequence[str]] = None,
+    ) -> str:
+        plugins: List[str] = list(transport_plugins or ())
+        if bridges and transport_bin_map is not None:
+            bridge_lines = format_bridge_torrc_lines(bridges, transport_bin_map)
+            for line in bridge_lines:
+                if line.startswith("ClientTransportPlugin "):
+                    plugins.append(line[len("ClientTransportPlugin ") :])
+        return generate_torrc(
+            str(self.data_dir),
+            self.socks_port,
+            self.control_port,
+            bridges=bridges,
+            transport_plugins=plugins,
+        )
+
+    def _atomic_write_text(self, target: Path, text: str) -> None:
+        if _is_link_or_reparse_path(target):
+            raise ValueError(f"Refusing symlink or reparse point: {target}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+        try:
+            try:
+                os.chmod(tmp_name, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(text)
+                fh.flush()
+            if _is_link_or_reparse_path(target):
+                raise ValueError(f"Refusing symlink target on replace: {target}")
+            os.replace(tmp_name, str(target))
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+    def cleanup_orphan_pid(self) -> Dict[str, Any]:
+        """Clean up a stale ``tor.pid`` file and terminate its orphan process if still alive."""
+        if _is_link_or_reparse_path(self.pid_path):
+            raise ValueError(f"Refusing symlink or reparse point pid file: {self.pid_path}")
+        if not self.pid_path.is_file():
+            return {"found": False, "pid": None, "terminated": False}
+        pid: Optional[int] = None
+        terminated = False
+        try:
+            raw = self.pid_path.read_text(encoding="utf-8", errors="replace").strip()
+            if raw.isdigit():
+                pid = int(raw)
+                if pid > 0 and pid != os.getpid() and _pid_is_alive(pid):
+                    terminated = _terminate_pid(pid)
+        finally:
+            try:
+                os.unlink(str(self.pid_path))
+            except OSError:
+                pass
+        return {"found": True, "pid": pid, "terminated": terminated}
+
+    def start(
+        self,
+        *,
+        bridges: Optional[Sequence[str]] = None,
+        transport_bin_map: Optional[Mapping[str, str]] = None,
+        transport_plugins: Optional[Sequence[str]] = None,
+        require_sha256: bool = True,
+    ) -> Dict[str, Any]:
+        self._ensure_layout()
+        if self._proc is not None and self._proc.poll() is None:
+            return self.status()
+
+        if require_sha256 or self.expected_sha256 is not None:
+            check = self.verify_binary()
+            if not check["valid"]:
+                raise ValueError("Tor binary SHA-256 verification failed")
+        elif self.tor_binary is None or not self.tor_binary.is_file():
+            raise FileNotFoundError(f"Tor binary not found: {self.tor_binary}")
+
+        self.cleanup_orphan_pid()
+        torrc_text = self.generate_torrc(
+            bridges=bridges,
+            transport_bin_map=transport_bin_map,
+            transport_plugins=transport_plugins,
+        )
+        self._atomic_write_text(self.torrc_path, torrc_text)
+
+        cmd = [str(self.tor_binary), "-f", str(self.torrc_path)]
+        proc = self._popen_factory(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        self._proc = proc
+        pid = getattr(proc, "pid", None)
+        if isinstance(pid, int) and pid > 0:
+            self._atomic_write_text(self.pid_path, f"{pid}\n")
+
+        self._last_bootstrap = {"progress": 0, "tag": "starting", "summary": "Starting Tor", "done": False}
+        return self.status()
+
+    def stop(self, timeout: float = 5.0) -> bool:
+        proc = self._proc
+        self._proc = None
+        stopped = False
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=max(0.1, float(timeout)))
+                    except Exception:
+                        proc.kill()
+                        try:
+                            proc.wait(timeout=2.0)
+                        except Exception:
+                            pass
+                stopped = True
+            except Exception:
+                stopped = False
+        if self.pid_path.exists() and not _is_link_or_reparse_path(self.pid_path):
+            try:
+                os.unlink(str(self.pid_path))
+                stopped = True
+            except OSError:
+                pass
+        return stopped
+
+    def status(self) -> Dict[str, Any]:
+        running = self._proc is not None and self._proc.poll() is None
+        pid = getattr(self._proc, "pid", None) if running else None
+        return {
+            "running": running,
+            "pid": pid,
+            "tor_dir": str(self.tor_dir),
+            "data_dir": str(self.data_dir),
+            "torrc_path": str(self.torrc_path),
+            "pid_path": str(self.pid_path),
+            "socks_port": self.socks_port,
+            "control_port": self.control_port,
+            "bootstrap": dict(self._last_bootstrap),
+        }

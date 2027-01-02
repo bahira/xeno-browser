@@ -141,15 +141,15 @@ class XVMMmapVault:
         self._sha256_verifies = 0
         self._recovered_records = 0
         self._skipped_corrupt = 0
+        self._active_views = 0
         self._load_index()
 
     def _close_mmap(self) -> None:
         if self._mm is not None:
-            try:
-                self._mm.close()
-            except Exception:
-                pass
+            # Raises BufferError atomically if any zero-copy memoryview slice is still exported.
+            self._mm.close()
             self._mm = None
+            self._active_views = 0
         if self._file is not None:
             try:
                 self._file.close()
@@ -431,6 +431,89 @@ class XVMMmapVault:
             self._sha256_verifies += 1
             return raw, comp_bytes, raw_bytes, sha_b.hex()
 
+    def get_view(self, key: str) -> Optional[memoryview]:
+        """Return a zero-copy read-only ``memoryview`` slice of the compressed mmap payload.
+
+        Callers must call ``view.release()`` (or use ``with vault.open_view(key) as view:`` /
+        ``vault.release_view(view)``) before calling ``put_raw()`` or ``close()``; attempting
+        to remap or close while a view is still exported safely raises ``BufferError``.
+        """
+        with self._lock, _vault_file_lock(self.lock_path):
+            meta = self._index.get(key)
+            if meta is None:
+                try:
+                    cur_sz = os.path.getsize(self.vault_path)
+                except OSError:
+                    cur_sz = 0
+                if cur_sz != self._mapped_size:
+                    self._load_index_locked()
+                    meta = self._index.get(key)
+            if meta is None:
+                return None
+            blob_start, blob_len, _raw_bytes, _sha_b = meta
+            if self._mm is None or (blob_start + blob_len > self._mapped_size):
+                self._remap()
+            if self._mm is None or (blob_start + blob_len > self._mapped_size):
+                return None
+            mv_all = memoryview(self._mm)
+            try:
+                mv_slice = mv_all[blob_start : blob_start + blob_len]
+            finally:
+                mv_all.release()
+            self._active_views += 1
+            self._mmap_hits += 1
+            return mv_slice
+
+    def release_view(self, view: Optional[memoryview]) -> None:
+        """Release a zero-copy ``memoryview`` obtained from ``get_view()`` / ``iter_views()``."""
+        if view is None:
+            return
+        already_released = False
+        try:
+            view.release()
+        except ValueError:
+            already_released = True
+        if not already_released:
+            with self._lock:
+                if self._active_views > 0:
+                    self._active_views -= 1
+
+    @contextlib.contextmanager
+    def open_view(self, key: str) -> Iterator[Optional[memoryview]]:
+        """Context manager yielding a zero-copy read-only view and releasing it on exit."""
+        view = self.get_view(key)
+        try:
+            yield view
+        finally:
+            self.release_view(view)
+
+    def iter_views(self) -> Iterator[Tuple[str, memoryview]]:
+        """Yield ``(key, memoryview)`` direct read-only slices over the current mmap buffer.
+
+        Callers are responsible for releasing yielded views before calling ``put_raw()`` or
+        ``close()``.
+        """
+        slices: List[Tuple[str, memoryview]] = []
+        with self._lock, _vault_file_lock(self.lock_path):
+            if not self._index:
+                return
+            if self._mm is None:
+                self._remap()
+            if self._mm is None:
+                return
+            mv_all = memoryview(self._mm)
+            try:
+                for key, (blob_start, blob_len, _raw_bytes, _sha_b) in list(self._index.items()):
+                    if blob_start + blob_len > self._mapped_size:
+                        continue
+                    mv_slice = mv_all[blob_start : blob_start + blob_len]
+                    slices.append((key, mv_slice))
+                    self._active_views += 1
+                    self._mmap_hits += 1
+            finally:
+                mv_all.release()
+        yield from slices
+
     def stats(self) -> Dict[str, Any]:
         with self._lock:
             try:
@@ -445,6 +528,7 @@ class XVMMmapVault:
                 "mmap_sha256_verifies": self._sha256_verifies,
                 "vault_recovered_records": self._recovered_records,
                 "vault_skipped_corrupt": self._skipped_corrupt,
+                "active_views": self._active_views,
             }
 
     def close(self) -> None:

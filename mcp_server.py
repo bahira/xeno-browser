@@ -177,6 +177,108 @@ TOOLS: List[Dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "list_tabs",
+        "description": "List open browser tabs (id, title, url, active state).",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "close_tab",
+        "description": "Close an open browser tab by tab_id.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tab_id": {"type": ["string", "integer"], "description": "Identifier of the tab to close"},
+            },
+            "required": ["tab_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "dom_dump",
+        "description": "Dump a bounded DOM snapshot for the active tab or specified URL/tab_id.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Optional URL to inspect"},
+                "tab_id": {"type": ["string", "integer"], "description": "Optional tab id to inspect"},
+                "max_nodes": {"type": "integer", "description": "Maximum DOM nodes to return (1..2000, default 200)"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "xl_render_snapshot",
+        "description": "Render an offline XL-Engine snapshot for a cached URL and return layout/hash metadata.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Cached URL to render"},
+                "width": {"type": "integer", "description": "Viewport width in px (1..2048, default 800)"},
+                "height": {"type": "integer", "description": "Viewport height in px (1..2048, default 600)"},
+                "scroll_y": {"type": "number", "description": "Vertical scroll offset (default 0)"},
+            },
+            "required": ["url"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "reading_list",
+        "description": "Manage the read-later reading list (list, add, remove, mark_read).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "add", "remove", "mark_read"],
+                    "description": "Action to perform (default list)",
+                },
+                "url": {"type": "string", "description": "Article URL"},
+                "title": {"type": "string", "description": "Optional article title"},
+                "excerpt": {"type": "string", "description": "Optional article excerpt"},
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional tags for add",
+                },
+                "article_id": {"type": "string", "description": "Article id for remove/mark_read"},
+                "read": {"type": "boolean", "description": "Read flag for mark_read (default true)"},
+                "unread_only": {"type": "boolean", "description": "Filter list to unread items"},
+                "query": {"type": "string", "description": "Optional search filter for list"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "domain_notes",
+        "description": "Manage per-domain Markdown scratchpad notes (list, get, set, delete).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "get", "set", "delete"],
+                    "description": "Action to perform (default list)",
+                },
+                "host": {"type": "string", "description": "Normalized domain/origin host"},
+                "markdown": {"type": "string", "description": "Markdown note body for set"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "unified_search",
+        "description": "Unified search across history, bookmarks, reading list, notes, and XVM cache.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Search query string"},
+                "limit": {"type": "integer", "description": "Maximum results (1..100, default 20)"},
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 _OFFLINE_TOOLS = frozenset({
@@ -345,6 +447,99 @@ def call_tool(api: XenoApi, name: str, args: Dict[str, Any]) -> str:
         return _truncate(json.dumps(api.post("/api/open-native", {"url": url}), ensure_ascii=False))
     if name == "xeno_sessions":
         return _truncate(json.dumps(api.get("/api/sessions"), ensure_ascii=False))
+    if name == "list_tabs":
+        return _truncate(json.dumps(api.get("/api/tabs"), ensure_ascii=False))
+    if name == "close_tab":
+        tab_id = args.get("tab_id")
+        if isinstance(tab_id, bool) or tab_id is None or str(tab_id).strip() == "":
+            raise ValueError("close_tab: 'tab_id' is required")
+        return _truncate(json.dumps(api.post("/api/tabs/close", {"tab_id": tab_id}), ensure_ascii=False))
+    if name == "dom_dump":
+        max_nodes = max(1, min(2000, int(args.get("max_nodes", 200))))
+        payload_dom: Dict[str, Any] = {"max_nodes": max_nodes}
+        if args.get("url"):
+            payload_dom["url"] = str(args["url"])
+        if args.get("tab_id") is not None and not isinstance(args.get("tab_id"), bool):
+            payload_dom["tab_id"] = args["tab_id"]
+        return _truncate(json.dumps(api.post("/api/dom-dump", payload_dom), ensure_ascii=False))
+    if name == "xl_render_snapshot":
+        url = str(args.get("url", ""))
+        if not url:
+            raise ValueError("xl_render_snapshot: 'url' is required")
+        width = max(1, min(2048, int(args.get("width", 800))))
+        height = max(1, min(2048, int(args.get("height", 600))))
+        scroll_y = float(args.get("scroll_y", 0.0))
+        return _truncate(
+            json.dumps(
+                api.post(
+                    "/api/xl-render-snapshot",
+                    {"url": url, "width": width, "height": height, "scroll_y": scroll_y},
+                ),
+                ensure_ascii=False,
+            )
+        )
+    if name == "reading_list":
+        action = str(args.get("action", "list"))
+        if action not in ("list", "add", "remove", "mark_read"):
+            raise ValueError("reading_list: 'action' must be one of list, add, remove, mark_read")
+        if action == "list":
+            params: Dict[str, str] = {}
+            if args.get("unread_only"):
+                params["unread_only"] = "1"
+            if args.get("query"):
+                params["q"] = str(args["query"])
+            qs = f"?{urllib.parse.urlencode(params)}" if params else ""
+            return _truncate(json.dumps(api.get(f"/api/reading-list{qs}"), ensure_ascii=False))
+        rl_payload: Dict[str, Any] = {"action": action}
+        if action == "add":
+            url = str(args.get("url", "")).strip()
+            if not url:
+                raise ValueError("reading_list: 'url' is required for action='add'")
+            rl_payload["url"] = url
+            if args.get("title"):
+                rl_payload["title"] = str(args["title"])
+            if args.get("excerpt"):
+                rl_payload["excerpt"] = str(args["excerpt"])
+            if isinstance(args.get("tags"), list):
+                rl_payload["tags"] = [str(t) for t in args["tags"]]
+        else:
+            article_id = str(args.get("article_id", "")).strip()
+            url = str(args.get("url", "")).strip()
+            if not article_id and not url:
+                raise ValueError(f"reading_list: 'article_id' or 'url' is required for action={action!r}")
+            if article_id:
+                rl_payload["article_id"] = article_id
+            if url:
+                rl_payload["url"] = url
+            if action == "mark_read":
+                rl_payload["read"] = bool(args.get("read", True))
+        return _truncate(json.dumps(api.post("/api/reading-list", rl_payload), ensure_ascii=False))
+    if name == "domain_notes":
+        action = str(args.get("action", "list"))
+        if action not in ("list", "get", "set", "delete"):
+            raise ValueError("domain_notes: 'action' must be one of list, get, set, delete")
+        if action == "list":
+            return _truncate(json.dumps(api.get("/api/domain-notes"), ensure_ascii=False))
+        host = str(args.get("host", "")).strip()
+        if not host:
+            raise ValueError(f"domain_notes: 'host' is required for action={action!r}")
+        if action == "get":
+            return _truncate(
+                json.dumps(api.get(f"/api/domain-notes?host={urllib.parse.quote(host)}"), ensure_ascii=False)
+            )
+        dn_payload: Dict[str, Any] = {"action": action, "host": host}
+        if action == "set":
+            if not isinstance(args.get("markdown"), str):
+                raise ValueError("domain_notes: 'markdown' string is required for action='set'")
+            dn_payload["markdown"] = args["markdown"]
+        return _truncate(json.dumps(api.post("/api/domain-notes", dn_payload), ensure_ascii=False))
+    if name == "unified_search":
+        query = str(args.get("query", "")).strip()
+        if not query:
+            raise ValueError("unified_search: 'query' is required")
+        limit = max(1, min(100, int(args.get("limit", 20))))
+        qs = urllib.parse.urlencode({"q": query, "limit": str(limit)})
+        return _truncate(json.dumps(api.get(f"/api/unified-search?{qs}"), ensure_ascii=False))
     return _call_offline_tool(name, args)
 
 
@@ -525,7 +720,8 @@ class McpServer:
                 "capabilities": {"tools": {}, "resources": {}},
                 "serverInfo": {"name": SERVER_NAME, "title": SERVER_TITLE, "version": SERVER_VERSION},
                 "instructions": (
-                    "Tools to drive XENO-Browser: navigate, prefetch, semantic search, XVM stats, sessions, "
+                    "Tools to drive XENO-Browser: navigate, prefetch, semantic & unified search, tabs, DOM dump, "
+                    "XL render snapshots, reading list, domain notes, XVM stats, sessions, "
                     "plus offline security audit, URL cleaner, omnibox evaluator, structured extractor, adblock test, and feed parser. "
                     "Tool failures are returned with isError=true."
                 ),

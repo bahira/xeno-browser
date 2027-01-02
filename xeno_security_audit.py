@@ -18,10 +18,16 @@ from __future__ import annotations
 import hashlib
 import hmac
 import ipaddress
+import json
+import math
 import os
 import re
+import shutil
+import stat
 import struct
 import tempfile
+import threading
+import time
 import unicodedata
 import urllib.parse
 from pathlib import Path
@@ -851,3 +857,320 @@ def verify_file_checksum(path: Union[str, Path], expected: str) -> Dict[str, Any
         "actual": actual,
         "size_bytes": int(hashes["size_bytes"]),
     }
+
+
+# ---------------------------------------------------------------------------
+# v10 (#79 & #287) Phishing Allowlist Store & Bounded HTTP Stream Reader
+# ---------------------------------------------------------------------------
+
+_REPARSE_ATTR = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+
+def _is_link_or_reparse(path: Path) -> bool:
+    try:
+        if path.is_symlink() or os.path.islink(path):
+            return True
+    except OSError:
+        return True
+    is_junction_fn = getattr(os.path, "isjunction", None)
+    if callable(is_junction_fn):
+        try:
+            if is_junction_fn(path):
+                return True
+        except OSError:
+            return True
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if getattr(st, "st_file_attributes", 0) & _REPARSE_ATTR:
+        return True
+    if getattr(st, "st_reparse_tag", 0):
+        return True
+    return False
+
+
+class PhishingAllowlistStore:
+    """Persisted domain false-positive allowlist with local telemetry and atomic ``.bak`` writes."""
+
+    def __init__(self, path: Union[str, os.PathLike[str]]) -> None:
+        raw = os.fspath(path)
+        if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+            raise ValueError("Allowlist store path must be non-empty")
+        self.path = os.path.abspath(raw)
+        self.bak_path = f"{self.path}.bak"
+        self._lock = threading.Lock()
+        self._domains: Dict[str, Dict[str, Any]] = {}
+        self._fp_reports_total = 0
+        self._fp_by_domain: Dict[str, int] = {}
+        if os.path.exists(self.path):
+            self.load()
+
+    @staticmethod
+    def _norm_domain(url_or_domain: str) -> str:
+        raw = str(url_or_domain or "").strip()
+        if not raw or len(raw) > MAX_URL_LEN or _CTRL_RE.search(raw):
+            raise ValueError(f"Invalid domain or URL: {url_or_domain!r}")
+        host = _extract_host(raw)
+        if not host or len(host) > MAX_HOST_LEN or _CTRL_RE.search(host) or " " in host:
+            raise ValueError(f"Invalid domain or URL: {url_or_domain!r}")
+        return host
+
+    def _backup_existing_locked(self) -> None:
+        src = Path(self.path)
+        bak = Path(self.bak_path)
+        if _is_link_or_reparse(src) or _is_link_or_reparse(bak):
+            raise ValueError("Refusing symlink or reparse point in PhishingAllowlistStore")
+        if src.is_file():
+            shutil.copy2(str(src), str(bak))
+
+    def load(self) -> None:
+        with self._lock:
+            target = Path(self.path)
+            if _is_link_or_reparse(target):
+                raise ValueError(f"Refusing symlink or reparse point: {target}")
+            if not target.is_file():
+                return
+            try:
+                data = json.loads(target.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("Allowlist JSON root must be an object")
+            except (OSError, json.JSONDecodeError, ValueError) as exc:
+                try:
+                    self._backup_existing_locked()
+                except Exception:
+                    pass
+                raise ValueError(f"Corrupt phishing allowlist file backed up to .bak: {exc}") from exc
+
+            raw_domains = data.get("domains", {})
+            raw_fp = data.get("fp_by_domain", {})
+            total = data.get("fp_reports_total", 0)
+            if not isinstance(raw_domains, dict) or not isinstance(raw_fp, dict):
+                try:
+                    self._backup_existing_locked()
+                except Exception:
+                    pass
+                raise ValueError("Corrupt phishing allowlist schema; backed up to .bak")
+
+            self._domains = {
+                str(k).lower(): dict(v) for k, v in raw_domains.items() if isinstance(v, dict)
+            }
+            self._fp_by_domain = {
+                str(k).lower(): max(0, int(v))
+                for k, v in raw_fp.items()
+                if not isinstance(v, bool) and isinstance(v, int)
+            }
+            self._fp_reports_total = max(
+                int(total) if not isinstance(total, bool) and isinstance(total, int) else 0,
+                sum(self._fp_by_domain.values()),
+            )
+
+    def save(self) -> None:
+        with self._lock:
+            target = Path(self.path)
+            if _is_link_or_reparse(target):
+                raise ValueError(f"Refusing symlink or reparse point: {target}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.is_file():
+                self._backup_existing_locked()
+            payload = {
+                "version": 1,
+                "domains": self._domains,
+                "fp_reports_total": self._fp_reports_total,
+                "fp_by_domain": self._fp_by_domain,
+            }
+            blob = (json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+            fd, tmp_path = tempfile.mkstemp(prefix=".xeno_allow_", suffix=".tmp", dir=str(target.parent))
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(blob)
+                    fh.flush()
+                    try:
+                        os.fsync(fh.fileno())
+                    except OSError:
+                        pass
+                if _is_link_or_reparse(target):
+                    raise ValueError(f"Refusing symlink target on replace: {target}")
+                os.replace(tmp_path, str(target))
+            except Exception:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
+
+    def add(
+        self,
+        url_or_domain: str,
+        reason: str = "false_positive",
+        *,
+        include_subdomains: bool = False,
+        record_fp: bool = True,
+    ) -> Dict[str, Any]:
+        domain = self._norm_domain(url_or_domain)
+        now = time.time()
+        clean_reason = str(reason or "false_positive").strip()[:256]
+        with self._lock:
+            rec = self._domains.get(domain)
+            if rec is None:
+                rec = {
+                    "domain": domain,
+                    "reason": clean_reason,
+                    "include_subdomains": bool(include_subdomains),
+                    "added_ts": now,
+                    "last_reported_ts": now,
+                    "fp_count": 0,
+                }
+                self._domains[domain] = rec
+            else:
+                rec["reason"] = clean_reason
+                rec["include_subdomains"] = bool(include_subdomains)
+                rec["last_reported_ts"] = now
+            if record_fp:
+                rec["fp_count"] = int(rec.get("fp_count", 0)) + 1
+                self._fp_by_domain[domain] = self._fp_by_domain.get(domain, 0) + 1
+                self._fp_reports_total += 1
+            snapshot = dict(rec)
+        self.save()
+        return snapshot
+
+    def remove(self, url_or_domain: str) -> bool:
+        try:
+            domain = self._norm_domain(url_or_domain)
+        except ValueError:
+            return False
+        with self._lock:
+            if domain not in self._domains:
+                return False
+            del self._domains[domain]
+        self.save()
+        return True
+
+    def record_false_positive(self, url_or_domain: str) -> Dict[str, Any]:
+        domain = self._norm_domain(url_or_domain)
+        now = time.time()
+        with self._lock:
+            self._fp_by_domain[domain] = self._fp_by_domain.get(domain, 0) + 1
+            self._fp_reports_total += 1
+            if domain in self._domains:
+                self._domains[domain]["fp_count"] = int(self._domains[domain].get("fp_count", 0)) + 1
+                self._domains[domain]["last_reported_ts"] = now
+            result = {
+                "domain": domain,
+                "domain_fp_count": self._fp_by_domain[domain],
+                "fp_reports_total": self._fp_reports_total,
+            }
+        self.save()
+        return result
+
+    def is_allowed(self, url_or_domain: str) -> bool:
+        try:
+            domain = self._norm_domain(url_or_domain)
+        except ValueError:
+            return False
+        with self._lock:
+            if domain in self._domains:
+                return True
+            for allowed, rec in self._domains.items():
+                if rec.get("include_subdomains") and domain.endswith("." + allowed):
+                    return True
+        return False
+
+    def list_domains(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            out = [dict(v) for v in self._domains.values()]
+        out.sort(key=lambda r: str(r.get("domain", "")))
+        return out
+
+    def telemetry(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "fp_reports_total": self._fp_reports_total,
+                "allowlisted_count": len(self._domains),
+                "by_domain": dict(sorted(self._fp_by_domain.items())),
+            }
+
+
+def _try_set_response_timeout(response: Any, timeout_s: float) -> None:
+    """Best-effort per-chunk socket timeout without failing on generic file-like objects."""
+    for chain in (
+        ("fp", "raw", "_sock"),
+        ("raw", "_sock"),
+        ("_fp",),
+    ):
+        obj: Any = response
+        for attr in chain:
+            obj = getattr(obj, attr, None)
+            if obj is None:
+                break
+        if obj is not None and callable(getattr(obj, "settimeout", None)):
+            try:
+                obj.settimeout(timeout_s)
+                return
+            except OSError:
+                return
+
+
+def read_http_stream_bounded(
+    response: Any,
+    max_bytes: int = 5 * 1024 * 1024,
+    chunk_size: int = 16384,
+    chunk_timeout_s: float = 10.0,
+) -> bytes:
+    """Read an HTTP response stream in bounded chunks, raising immediately on cap or timeout."""
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
+        raise ValueError(f"max_bytes must be a non-negative integer, got {max_bytes!r}")
+    if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size < 1:
+        raise ValueError(f"chunk_size must be a positive integer, got {chunk_size!r}")
+    if isinstance(chunk_timeout_s, bool) or not isinstance(chunk_timeout_s, (int, float)):
+        raise ValueError("chunk_timeout_s must be a positive finite number")
+    timeout_s = float(chunk_timeout_s)
+    if not math.isfinite(timeout_s) or timeout_s <= 0.0:
+        raise ValueError("chunk_timeout_s must be a positive finite number")
+
+    # Early fail-closed check on declared Content-Length header.
+    raw_cl: Optional[str] = None
+    headers = getattr(response, "headers", None)
+    if headers is not None and callable(getattr(headers, "get", None)):
+        val = headers.get("Content-Length") or headers.get("content-length")
+        if val is not None:
+            raw_cl = str(val).strip()
+    elif callable(getattr(response, "getheader", None)):
+        val = response.getheader("Content-Length")
+        if val is not None:
+            raw_cl = str(val).strip()
+    if raw_cl is not None and raw_cl.isdigit() and int(raw_cl) > max_bytes:
+        raise ValueError(f"Content-Length {raw_cl} exceeds max_bytes {max_bytes}")
+
+    _try_set_response_timeout(response, timeout_s)
+    buf = bytearray()
+    total = 0
+    while True:
+        remaining = max_bytes - total
+        to_read = min(chunk_size, remaining + 1)
+        t0 = time.monotonic()
+        try:
+            chunk = response.read(to_read)
+        except TimeoutError:
+            raise
+        except OSError as exc:
+            if isinstance(exc, TimeoutError) or "timed out" in str(exc).lower():
+                raise TimeoutError(f"HTTP stream chunk read timed out after {timeout_s}s") from exc
+            raise
+        elapsed = time.monotonic() - t0
+        if elapsed > timeout_s:
+            raise TimeoutError(f"HTTP stream chunk read exceeded {timeout_s}s ({elapsed:.3f}s)")
+        if not chunk:
+            break
+        if not isinstance(chunk, (bytes, bytearray, memoryview)):
+            raise ValueError(f"Expected bytes chunk from response.read(), got {type(chunk).__name__}")
+        chunk_len = len(chunk)
+        total += chunk_len
+        if total > max_bytes:
+            raise ValueError(f"HTTP response body exceeded max_bytes ({max_bytes})")
+        buf.extend(chunk)
+    return bytes(buf)
