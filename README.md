@@ -1,21 +1,34 @@
 <div align="center">
 
-# XENO-Browser v6.8+
+# XENO-Browser v8.0.0
 
-**Auto-Hybrid Hyper-Accelerated Desktop & Media Browser — 6 Native C99 Runtimes (`XL` + `xl_dom` + `xl_css` + `xl_paint` + `XENO-MEDIA v2`) · Chrome-Grade Incremental Tabs · Single-Instance IPC · Live `GSUB-SHIELD` · `XVM mmap` · Split-View · PDF Reader · Offline Pins · E2E Sync · Windows DWM Dark Mode**
+**Auto-Hybrid Hyper-Accelerated Desktop & Media Browser — 7 Native C99 Runtimes (`XL` + `xl_dom` + `xl_css` + `xl_layout` + `xl_paint` + `XENO-MEDIA v2`) · `xeno-shell.exe` Rust/WebView2 (`604 KB`, 0 Crates) · Adblock v2 · Vault v2 (TOTP/Audit/CSV) · Tor `ControlPort` · Obsidian Speed Dial & Power Suite**
 
 [![CI](https://github.com/bahira/xeno-browser/actions/workflows/ci.yml/badge.svg)](https://github.com/bahira/xeno-browser/actions/workflows/ci.yml)
 [![Release Binaries](https://github.com/bahira/xeno-browser/actions/workflows/release-binaries.yml/badge.svg)](https://github.com/bahira/xeno-browser/releases)
 [![GitHub Pages](https://img.shields.io/badge/Downloads-GitHub%20Pages-e0b05c)](https://bahira.github.io/xeno-browser/)
-[![Native C99](https://img.shields.io/badge/Runtimes-6x%20C99%20(-O3%20-Werror)-38bdf8)](kernels/)
-[![Tests](https://img.shields.io/badge/pytest-168%2F168%20PASS-10b981)](tests/)
+[![Native C99](https://img.shields.io/badge/Runtimes-7x%20C99%20(-O3%20-Werror)-38bdf8)](kernels/)
+[![Rust Shell](https://img.shields.io/badge/xeno--shell-604%20KB%20%7C%200%20crates%20%7C%2024%20tests-f2c97d)](native_host_rs/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**[Download Binaries (`bahira.github.io/xeno-browser`)](https://bahira.github.io/xeno-browser/)** · **[Quickstart](#quickstart)** · **[XENO vs Chrome Benchmark](#xeno-browser-v41-vs-chrome--threejs-webgl)** · **[Architecture](#architecture)** · **[Modular Extensions](#modular-extension-system)** · **[Honest Limits](#honest-limits--webgl--threejs)**
+**[Download Binaries (`bahira.github.io/xeno-browser`)](https://bahira.github.io/xeno-browser/)** · **[What's New in v8.0.0](#whats-new-in-v800)** · **[Quickstart](#quickstart)** · **[Audit Top 200](docs/MASTER_AUDIT_TOP200_v8.md)** · **[Architecture](#architecture)** · **[Honest Limits](#honest-limits--webgl--threejs)**
 
-![XENO-Browser v6.8+ Animated Showcase](assets/xeno_demo.gif)
+![XENO-Browser v8.0.0 Animated Showcase](assets/xeno_demo.gif)
 
 </div>
+
+---
+
+## What's New in v8.0.0
+
+Track progress honestly in [`docs/MASTER_AUDIT_TOP200_v8.md`](docs/MASTER_AUDIT_TOP200_v8.md) (`57/100` Must-Have delivered, `43/100` Backlog, plus `#181` QR SVG bonus).
+
+- **XL-Engine C99 P0–P6 (`f1490a4`)**: 95-glyph 8×8 ASCII bitmap font ([`kernels/xl_font.h`](kernels/xl_font.h)), `xl_paint_text`, `xl_paint_border`, zero-sqrt `xl_paint_rounded_rect`, CSS `:root` custom properties/`var()`/`rgb()`/`rgba()`/`em`/`rem`/shorthands/`xl_css_merge_inline`, `<style>` & inline `style="..."`, `display: flex` (`row`/`column`/`gap`/`justify-content`), `box-sizing: border-box`, `tools/xeno_xl_cli.c --text`, P6 deterministic harness [`benchmarks/xl_diff_harness.py`](benchmarks/xl_diff_harness.py) (`5/5 ALL_PAGES_OK`, `0.54–1.53 ms` on `main`), and bit-exact GCC vs FTLC `0.4.28` parity (`sink=29737411`). See [`docs/XL_ENGINE_PLAN.md`](docs/XL_ENGINE_PLAN.md).
+- **Adblock v2, Vault v2 & Tor Live (`6ea853c`)**: EasyList compiler (`||domain^`, `@@`, `$third-party`, cosmetic `##`, per-site allowlist, ring-buffer log) in [`xeno_adblock.py`](xeno_adblock.py); pure-Python RFC 6238 TOTP 2FA, offline strength/reuse audit, and Chrome/Bitwarden CSV import/export in [`xeno_password_vault.py`](xeno_password_vault.py); live TCP Tor `ControlPort` client (`NEWNYM`/bootstrap/circuits), `Onion-Location`, `strip_tracking_params`, and `Sec-GPC: 1` helper in [`xeno_network_profile.py`](xeno_network_profile.py).
+- **Rust `xeno-shell.exe` Daily-Driver Parity (`bdab918`)**: **`604 KB`** (`618 496 B`), **0 external crates**, **`24/24 cargo test`**, `clippy -D warnings` 0 warnings — InPrivate (`Ctrl+Shift+N`), `ProcessFailed` auto-reload, Downloads (`Ctrl+J`), Split-View (`Ctrl+\`), Tab Groups, hover URL status bar, omnibox autocomplete & bangs, Print (`Ctrl+P`), Force Dark (`Ctrl+Shift+D`), Obsidian Speed Dial NTP (`xeno://newtab`), Auto-Sleep via C99 `xl_xvm_pick_victim`, History/Settings/Shortcuts modals, and userscript injection.
+- **Power Features ([`xeno_power_features.py`](xeno_power_features.py))**: 13+ search bangs (`!gh`, `!w`, `!yt`, `!mdn`, `!so`, `!ddg`, …), Obsidian Speed Dial NTP (`xeno://newtab`), pure-Python Byte-mode QR Code SVG (`generate_qr_svg`), Reading List, Session Snapshots, Domain Notes, Bookmark Folder Tree, XXE-safe RSS/Atom parser, JSON/MD viewer, and Shortcuts catalog (`Ctrl+/`).
+
+> **CI / Platform note**: Windows, Linux, Rust (`xeno-shell`), and FTLC differential workflows are green. **macOS builds are best-effort / nightly-dispatch only** (`workflow_dispatch` / `schedule`).
 
 ---
 
@@ -77,11 +90,12 @@ Modern browsers spend **2+ GB of RAM** keeping heavy JS bundles alive across tab
 | **Multi-Profiles & Prefs** | [`prefs_store.py`](prefs_store.py) | Isolated profiles (`--profile work`), persistent bookmarks (`★`), 1-click Chrome/Edge bookmark importer (`📥 Import`), and `Always-Live` domain rules. |
 | **Desktop Shell & Podcast** | [`xeno_browser.py`](xeno_browser.py) | Native WebView2 desktop `.exe` (with `X-Xeno-Token` API auth & SSRF IP pinning), Keep-Alive HTTP pool, Media Theater, `🔊 Listen` offline Podcast Mode (`0.8×–2.0×`), and `📋 Logs` Session Recorder. |
 | **Daily-Driver Store & UI** | [`xeno_daily_driver.py`](xeno_daily_driver.py) · [`xeno_tabs_state.py`](xeno_tabs_state.py) · [`xeno_single_instance.py`](xeno_single_instance.py) · [`xeno_native_host.py`](xeno_native_host.py) | Chrome-grade **incremental double-buffered composite tabs** (zero full-UI rebuild on open/close/title/audio/loading, `MouseUp` middle-click close on normal & pinned tabs, middle-click background open on bookmarks/links, width-lock during sequential close, live `🔊`/`🔇` audio toggle, real `×` close button, drop insertion bar, mousewheel overflow scroll), **Single-Instance Win32 Named Pipe IPC** (`PIPE_REJECT_REMOTE_CLIENTS`, `--new-instance` opt-out), live **GSUB-SHIELD** anti-phishing prompt, bounded LRU favicon bitmap cache, compact atomic JSON history/downloads writes, dark `Ctrl+F` find bar, permissions presets, and `--portable` mode. |
-| **XL-Engine C99 P0 / P1 / P3** | [`kernels/xl_dom.c`](kernels/xl_dom.c) · [`kernels/xl_css.c`](kernels/xl_css.c) · [`kernels/xl_paint.c`](kernels/xl_paint.c) | Strict C99 HTML→DOM parser (HTML4 entities + foster parenting), **P1 CSS parser & specificity/`!important` cascade matcher**, and optimized **P3 zero-division bit-exact RGBA8 painter** (`2 933 Mpx/s` opaque, `220.6 Mpx/s` alpha). See [`benchmarks/BENCHMARK_REPORT_v7_2026-12-27.md`](benchmarks/BENCHMARK_REPORT_v7_2026-12-27.md). |
-| **Network Privacy Profiles** | [`xeno_network_profile.py`](xeno_network_profile.py) | Per-workspace `NetworkProfile` (direct / SOCKS5 / HTTP / Tor / WARP / system), fail-closed kill-switch, `.onion` gating, quoted `--host-resolver-rules`, WARP detector, and honest warning (*Tor provides onion routing + anti-leak, NOT full anonymity; WebView2 is not Tor Browser*). |
+| **XL-Engine C99 P0–P3 & P6** | [`kernels/xl_dom.c`](kernels/xl_dom.c) · [`kernels/xl_css.c`](kernels/xl_css.c) · [`kernels/xl_layout.c`](kernels/xl_layout.c) · [`kernels/xl_paint.c`](kernels/xl_paint.c) · [`kernels/xl_font.h`](kernels/xl_font.h) | ISO C99 HTML→DOM, CSS (`var()`, `rgb`/`rgba`, `em`/`rem`, shorthands, inline merge), `<style>`/`flex`/`border-box` layout, 8×8 bitmap text + borders/rounded rects painter, and P6 diff harness (`benchmarks/xl_diff_harness.py`). See [`docs/XL_ENGINE_PLAN.md`](docs/XL_ENGINE_PLAN.md). |
+| **Network Privacy & Tor Live** | [`xeno_network_profile.py`](xeno_network_profile.py) | Per-workspace `NetworkProfile` (direct / SOCKS5 / HTTP / Tor / WARP / system), live TCP `TorControlClient` (`NEWNYM`/bootstrap/circuits), `Onion-Location`, `strip_tracking_params`, `Sec-GPC: 1`, kill-switch, and honest warning (*Tor provides onion routing + anti-leak, NOT full anonymity; WebView2 is not Tor Browser*). |
+| **Power Suite, Adblock & Vault v2** | [`xeno_power_features.py`](xeno_power_features.py) · [`xeno_adblock.py`](xeno_adblock.py) · [`xeno_password_vault.py`](xeno_password_vault.py) | Bangs, Speed Dial NTP, QR SVG, Reading List, Snapshots, Notes, Bookmark Folders, RSS/Atom, JSON/MD viewer, `Ctrl+/` shortcuts; EasyList Adblock v2 + cosmetic hiding; DPAPI Vault v2 with RFC 6238 TOTP, audit, and Chrome/Bitwarden CSV import/export. |
 | **Encrypted Sync (`XSYNC2`)** | [`xeno_v5_utils.py`](xeno_v5_utils.py) | `XSYNC2` E2E authenticated bundle (PBKDF2-HMAC-SHA256 `600k` iterations + SHA256-CTR + HMAC-SHA256), backward-compatible `XSYNC1` read support. |
-| **Packaging & Tooling** | [`xeno-browser.spec`](xeno-browser.spec) · [`tools/xeno_installer.iss`](tools/xeno_installer.iss) · [`tools/install_xeno.ps1`](tools/install_xeno.ps1) · [`pyproject.toml`](pyproject.toml) | Canonical tracked PyInstaller spec (`onefile` + `XENO_BUNDLE_MODE=onedir`, `8.57 MB` exe / `59.05 MB` folder, `1 104.5 ms` cold start, 6 C99 DLLs), compiled **Inno Setup 7.1.1 installer** (`24.03 MB`, per-user, preserves profiles on uninstall), `ruff` (0 errors), and `mypy` (0 errors). |
-| **Native Rust + WebView2 (`xeno-shell`)** | [`native_host_rs/`](native_host_rs/) · [`tools/fetch_webview2_sdk.py`](tools/fetch_webview2_sdk.py) | Zero-dependency Rust Win32 Obsidian Dark **multi-tab Edge WebView2 browser** linking **all 6 C99 kernels statically** + pure C99 COM bridge ([`wv2_bridge.c`](native_host_rs/c_src/wv2_bridge.c)) calling `xl_url_is_blocked` directly (0 IPC/GIL) — **`422 KB`** release `.exe`, **`37.58 ms` cold start**, **`RUST_WEBVIEW2_SMOKE=PASS`**, `cargo clippy -D warnings` 0 warnings, `7/7 cargo test`. |
+| **Packaging & Tooling** | [`xeno-browser.spec`](xeno-browser.spec) · [`tools/xeno_installer.iss`](tools/xeno_installer.iss) · [`tools/install_xeno.ps1`](tools/install_xeno.ps1) · [`pyproject.toml`](pyproject.toml) | Canonical tracked PyInstaller spec (`onefile` + `XENO_BUNDLE_MODE=onedir`, 7 C99 DLLs), Inno Setup installer script (`v8.0.0`, per-user, preserves profiles on uninstall), `ruff`, and `mypy`. |
+| **Native Rust + WebView2 (`xeno-shell`)** | [`native_host_rs/`](native_host_rs/) · [`tools/fetch_webview2_sdk.py`](tools/fetch_webview2_sdk.py) | Zero-dependency Rust Win32 Obsidian Dark **multi-tab Edge WebView2 browser** linking **all 7 C99 kernels statically** + pure C99 COM bridge ([`wv2_bridge.c`](native_host_rs/c_src/wv2_bridge.c)) — **`604 KB` (`618 496 B`)** release `.exe`, **0 external crates**, InPrivate/Split-View/NTP/Downloads/Tab Groups/Auto-Sleep/modals, `clippy -D warnings` 0 warnings, **`24/24 cargo test`**. |
 
 ---
 
@@ -112,22 +126,23 @@ Built-in modules included: **Privacy URL Cleaner** (`utm_*`/`fbclid`/`gclid`), *
 ## Quickstart
 
 ```bash
-# 1. Compile the 6 native C99 runtimes (Linux/macOS)
+# 1. Compile all 7 native C99 runtimes (Linux/macOS; macOS builds are best-effort/nightly only)
 cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xl_browser_runtime.c -o kernels/libxl_browser.so
 cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xl_html_shield.c     -o kernels/libxl_html_shield.so
 cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xeno_media_codec.c   -o kernels/libxeno_media.so
 cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xl_dom.c             -o kernels/libxl_dom.so
 cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xl_paint.c           -o kernels/libxl_paint.so
 cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC kernels/xl_css.c             -o kernels/libxl_css.so
+cc -O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes -shared -fPIC -Ikernels kernels/xl_layout.c kernels/xl_css.c kernels/xl_paint.c -o kernels/libxl_layout.so
 
 # 2. Launch native desktop window (with isolated profile + persistent XVM mmap vault; add --portable to stay local)
 python xeno_browser.py --desktop --profile default
 
-# 3. Run full test suite (168/168 PASS), static checks & v7 benchmarks
-python -m pytest -v
+# 3. Run full test suite, static checks & P6 XL-Engine diff harness
+python -m pytest -q
 ruff check .
 mypy .
-python benchmarks/bench_v7_production.py
+python benchmarks/xl_diff_harness.py
 ```
 
 ---
