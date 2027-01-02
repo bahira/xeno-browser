@@ -1,11 +1,11 @@
 # XENO-Browser v8.0 — Audit Master & Roadmap Top 200 (`#1`–`#200`)
 
-> **Base auditée** : commit `781e601` (`v7.2.0`), mise à jour release **`v8.0.0`** (`6ea853c`, `bdab918`, `f1490a4`, `160d0f4`, `5b6ddd5`), delta **`v8.2.0`** (`696f2ad`, `2653c6d`, `2c4a0a2`), delta **`v9.0.0`** (`05b98e7`, `1ee3c56`, `a317cea`, `6a0fc63`, `349225a`), puis delta **`v10.0.0`** (`83c46e1`, `694bb24`, `e2416cc`, `7b08e7b` + `host-integrator-v10`), le `2027-01-02`.
+> **Base auditée** : commit `781e601` (`v7.2.0`), mise à jour release **`v8.0.0`** (`6ea853c`, `bdab918`, `f1490a4`, `160d0f4`, `5b6ddd5`), delta **`v8.2.0`** (`696f2ad`, `2653c6d`, `2c4a0a2`), delta **`v9.0.0`** (`05b98e7`, `1ee3c56`, `a317cea`, `6a0fc63`, `349225a`), delta **`v10.0.0`** (`83c46e1`, `694bb24`, `e2416cc`, `7b08e7b`, `bf9e137`, `f469402`, `15137ee`), puis delta **`v11.0.0`** (`25178a4`, `f12fb6b`, `bb76a7f`, `a293f24`, `9034bb3` + amont `7f6f5d6`/`735525e`), le `2027-01-02`.
 > **Périmètre vérifié** : `xeno_native_host.py`, `xeno_host_dialogs.py`, `xeno_offline_reader.py`, `xeno_privacy_v9.py`, `xeno_ux_v10.py`, `xeno_telemetry_v10.py`, `xeno_updater.py`, `xeno_browser.py`, `mcp_server.py`, modules `xeno_*.py`, `kernels/`, `native_host_rs/`, `tools/`, `benchmarks/`, `tests/`, `docs/`, `.github/workflows/`.
 > **Hors périmètre** : `test-macos` (best-effort / `workflow_dispatch` & `schedule` uniquement) ; `build-macos` dans `release-binaries.yml` est désormais découplé et non bloquant (`continue-on-error: true`, `timeout-minutes: 15`).
-> **Convention de statut** : `✅ Livré v8.0` = `v8.0.0` ; `✅ Livré v8.2` = `v8.2.0` ; `✅ Livré v9.0` = `v9.0.0` ; `✅ Livré v10.0` = `v10.0.0` ; `☐ Backlog` = non livré dans ce cycle (bloqué externe).
+> **Convention de statut** : `✅ Livré v8.0` = `v8.0.0` ; `✅ Livré v8.2` = `v8.2.0` ; `✅ Livré v9.0` = `v9.0.0` ; `✅ Livré v10.0` = `v10.0.0` ; `✅ Livré v11.0` = `v11.0.0` ; `☐ Backlog` = non livré dans ce cycle.
 
-> **Résumé cumulé `v10.0.0` (réellement livré)**
+> **Résumé cumulé `v11.0.0` (réellement livré — recalculé par script)**
 >
 > - **Top 100 Must-Have (`#1`–`#100`)** : **`99 / 100`** livrés (**`57`** `✅ Livré v8.0` + **`16`** `✅ Livré v8.2` + **`9`** `✅ Livré v9.0` + **`17`** `✅ Livré v10.0`) · **`1 / 100`** `☐ Backlog` (`#70` Authenticode externe, issue `#7`) — 0 doublon, 0 trou
 >   - **Pilier A (`#1`–`#20` UX Core)** : `20/20` livrés (`17` v8.0 + `#12`, `#17`, `#18` v8.2) · `0` backlog
@@ -14,7 +14,7 @@
 >   - **Pilier D (`#61`–`#80` Sécurité / Privacy / Vault / Tor)** : `19/20` livrés (`8` v8.0 + `#74`, `#75`, `#77`, `#78`, `#80` v8.2 + `#69`, `#71` v9.0 + `#72`, `#73`, `#76`, `#79` v10.0) · `1` backlog (`#70`)
 >   - **Pilier E (`#81`–`#92` Architecture / Perf)** : `12/12` livrés (`#85` v8.2 + `#81` partiel, `#92` v9.0 + `#82`–`#84`, `#86`–`#91` v10.0) · `0` backlog
 >   - **Pilier F (`#93`–`#100` Distribution / MCP / Docs)** : `8/8` livrés (`#100` v8.0 + `#94` v8.2 + `#93`, `#95` v9.0 + `#96`–`#99` v10.0) · `0` backlog
-> - **Top 100 Nice-to-Have (`#101`–`#200`)** : **`9 / 100`** livrés (**`1`** `✅ Livré v8.0` `#181` + **`6`** `✅ Livré v8.2`: `#107`, `#108`, `#149`, `#159`, `#188`, `#199` + **`2`** `✅ Livré v9.0`: `#102`, `#111`) · **`91 / 100`** `☐ Backlog`.
+> - **Top 100 Nice-to-Have (`#101`–`#200`)** : **`50 / 100`** livrés (**`1`** `✅ Livré v8.0` + **`6`** `✅ Livré v8.2` + **`2`** `✅ Livré v9.0` + **`41`** `✅ Livré v11.0`) · **`50 / 100`** `☐ Backlog`.
 > - **Précisions honnêtes** :
 >   - `*` `#19` (RSS/Atom `parse_feed_xml`) et `#20` (`format_json_or_markdown_html`) disposent de leurs moteurs testés dans `xeno_power_features.py` ; l'auto-détection MIME native dans WebView2 reste à câbler ultérieurement.
 >   - `#39` livre `ICoreWebView2_15` (`FaviconChanged`/`get_FaviconUri`) et une pastille GDI 14×14/monogramme sans fuite dans `xeno-shell.exe` (`a317cea`) ; le cache bitmap disque distant reste hors périmètre.
@@ -27,7 +27,7 @@
 >   - `#81` est une **décomposition partielle honnête** (`xeno_host_dialogs.py`, enrichi en `v10.0` de 6 formateurs CSP stricts) ; la sortie complète de `ui_tabs`/`wv2_controller`/`host_sync` hors de `xeno_native_host.py` reste incrémentale.
 >   - `#95` livre le builder pure-stdlib `.deb` + `AppDir` (`tools/build_linux_pkg.py`) ; le smoke-check `AppImage` dans `release-binaries.yml` reste à brancher.
 >   - `#102` livre l'anti-aliasing texte `xl_paint_text_aa` (supersampling 2×2 bilinéaire + préservation des stems sur police bitmap 8×8, pas un moteur TrueType/OpenType complet). `#107` couvre les pseudo-classes structurelles via `xl_css_match_pseudo`. `#188` couvre `jwt_decode`, `base64_encode`/`decode`, `xml_pretty` (anti-XXE) et `json_pretty` (pas YAML).
->   - QuickJS (P5 `#101`) et `#70` Authenticode externe restent honnêtement en `☐ Backlog`.
+>   - Précisions honnêtes `v11.0` : `#141` extractif pur stdlib (pas Ollama/llama.cpp), `#143` Okapi BM25 (pas embeddings), `#155` TSV (pas `.apkg`), `#158` HTML mono-fichier (pas MHTML), `#163` Win11 Mica opt-in `dwmapi.dll` (fallback Win10), `#194` favoris JSON/HTML uniquement (pas historique/cookies/onglets). QuickJS (`#101`), Wasm (`#119`), GPU/hardware et `#70` Authenticode externe restent honnêtement en `☐ Backlog`.
 
 ---
 
@@ -255,13 +255,13 @@
 | #103 | **Pipeline texte bidi & shaping Unicode minimal** : support arabe, hébreu, ligatures et fallback UTF-8 CJK dans `xl_paint.c`. | Next-Gen XL-Engine |
 | #104 | **Backend GPU Direct2D / DirectWrite (Windows)** : accélération matérielle optionnelle des boîtes, arrondis, ombres et texte produits par `xl_layout.c`. | Next-Gen XL-Engine |
 | #105 | **Backend GPU WebGPU / Vulkan (cross-platform)** : compositeur de tuiles XL-Engine portable Linux/Windows pour scroll 120 Hz. | Next-Gen XL-Engine |
-| #106 | **Support `display: grid` basique en C99** : pistes `fr`/`px`/`auto`, `grid-template-columns` et `gap` pour pages modernes sans fallback WebView2. | Next-Gen XL-Engine |
+| #106 | **Support `display: grid` basique en C99** — `✅ Livré v11.0` : `xl_css_parse_grid_cols` / `xl_layout_grid` (`9034bb3`, `kernels/xl_css.c` + `xl_layout.c`, zéro `-lm`, sous-ensemble `px`/`em`/`rem`/`fr`/`repeat(N, ...)`) *(portée d'origine : pistes `fr`/`px`/`auto`, `grid-template-columns` et `gap` pour pages modernes sans fallback WebView2.)* | Next-Gen XL-Engine |
 | #107 | **Pseudo-classes CSS structurelles (`xl_css_match_pseudo`) — `✅ Livré v8.2`** : helper C99 `xl_css_match_pseudo` livré dans `2c4a0a2` (`kernels/xl_css.c`) ; les états interactifs souris (`:hover`/`:focus`/`:active`) restent hors périmètre. | Next-Gen XL-Engine |
 | #108 | **Media queries CSS (`@media (max-width)` / `prefers-color-scheme`) — `✅ Livré v8.2`** : helper C99 `xl_css_filter_media` livré dans `2c4a0a2` (`kernels/xl_css.c`). | Next-Gen XL-Engine |
-| #109 | **Décodeur SVG path minimal en C99** : rendu des icônes vectorielles simples (`rect`, `circle`, `line`, `path` basique) dans le framebuffer XL. | Next-Gen XL-Engine |
+| #109 | **Décodeur SVG path minimal en C99** — `✅ Livré v11.0` : `xl_paint_svg_path` (`9034bb3`, `kernels/xl_paint.c`, zéro `-lm`, stroke/fill AA minimal) *(portée d'origine : rendu des icônes vectorielles simples (`rect`, `circle`, `line`, `path` basique) dans le framebuffer XL.)* | Next-Gen XL-Engine |
 | #110 | **Décodeur d'images natif léger (PNG/JPEG/WebP subset)** : affichage d'images inline dans la lane Reader C99 pure sans dépendance Pillow. | Next-Gen XL-Engine |
 | #111 | **Box shadows & dégradés linéaires CSS (`xl_paint_box_shadow`) — `✅ Livré v9.0`** : `xl_paint_box_shadow` (`6a0fc63`, `kernels/xl_paint.c`, smoothstep SDF + cœur plat rapide + ciseaux stricts, `94.3 Mpx/s` GCC / `52.2 Mpx/s` FTLC) complétant `xl_paint_gradient_v` (v8.1 `#258`). | Next-Gen XL-Engine |
-| #112 | **CSS `transform: translate / scale` 2D** : matrice affine simple appliquée au compositeur sans relayout complet. | Next-Gen XL-Engine |
+| #112 | **CSS `transform: translate / scale` 2D** — `✅ Livré v11.0` : `xl_css_parse_transform` / `xl_layout_transform` (`9034bb3`, `kernels/xl_css.c` + `xl_layout.c`, zéro `-lm`, `translate`/`scale`/`none` 2D) *(portée d'origine : matrice affine simple appliquée au compositeur sans relayout complet.)* | Next-Gen XL-Engine |
 | #113 | **Sélection de texte & copie depuis le canvas XL-Engine** : hit-testing caractère par caractère sur le layout textuel pour `Ctrl+C` natif. | Next-Gen XL-Engine |
 | #114 | **Animations CSS & transitions à 60/120 fps** : interpolation `opacity`/`transform`/`color` pilotée par vsync dans `xl_paint`. | Next-Gen XL-Engine |
 | #115 | **Débogueur / Inspector DOM XL-Engine intégré** : arbre DOM, styles calculés et boîtes `x/y/w/h` surlignées en survol dans un panneau latéral. | Next-Gen XL-Engine |
@@ -276,74 +276,74 @@
 | #ID | Titre & vision technique | Catégorie |
 |---|---|---|
 | #121 | **Canvas spatial infini (Tab Boards / Miro-like)** : disposer des cartes d'onglets, notes et captures sur un plan 2D zoomable par projet. | Spatial & Workspaces |
-| #122 | **Auto-archive des onglets inactifs (façon Arc)** : archivage automatique après 12h/24h/7j avec tiroir d'archives recherchable. | Spatial & Workspaces |
+| #122 | **Auto-archive des onglets inactifs (façon Arc)** — `✅ Livré v11.0` : `TabAutoArchiver` (`25178a4`, `xeno_workspace_ux_v11.py`) *(portée d'origine : archivage automatique après 12h/24h/7j avec tiroir d'archives recherchable.)* | Spatial & Workspaces |
 | #123 | **Peek overlay (`Shift+Clic` / survol prolongé)** : aperçu flottant d'un lien par-dessus la page active sans polluer la barre d'onglets. | Spatial & Workspaces |
-| #124 | **Split-View en grille 2×2 / 3 colonnes** : dispositions multiples mémorisables par groupe d'onglets pour recherche comparative. | Spatial & Workspaces |
-| #125 | **Espaces contextuels programmés (Focus / Travail / Perso)** : bascule automatique de workspace et de règles de blocage selon l'heure ou le réseau Wi-Fi. | Spatial & Workspaces |
-| #126 | **Dossiers de favoris épinglés persistants (Arc Favorites)** : grille d'icônes toujours visible en haut de la barre latérale quel que soit le workspace. | Spatial & Workspaces |
-| #127 | **Boosts visuels par site** : éditeur rapide CSS/JS/police/couleur d'accent pour remodeler n'importe quel domaine en 2 clics. | Spatial & Workspaces |
+| #124 | **Split-View en grille 2×2 / 3 colonnes** — `✅ Livré v11.0` : `SplitGridLayout` (`25178a4`, `xeno_workspace_ux_v11.py`) *(portée d'origine : dispositions multiples mémorisables par groupe d'onglets pour recherche comparative.)* | Spatial & Workspaces |
+| #125 | **Espaces contextuels programmés (Focus / Travail / Perso)** — `✅ Livré v11.0` : `ScheduledSpaceRouter` (`25178a4`, `xeno_workspace_ux_v11.py`) *(portée d'origine : bascule automatique de workspace et de règles de blocage selon l'heure ou le réseau Wi-Fi.)* | Spatial & Workspaces |
+| #126 | **Dossiers de favoris épinglés persistants (Arc Favorites)** — `✅ Livré v11.0` : `PinnedFavoriteFolders` (`25178a4`, `xeno_workspace_ux_v11.py`) *(portée d'origine : grille d'icônes toujours visible en haut de la barre latérale quel que soit le workspace.)* | Spatial & Workspaces |
+| #127 | **Boosts visuels par site** — `✅ Livré v11.0` : `SiteVisualBoostStore` (`25178a4`, `xeno_workspace_ux_v11.py`, CSS-only boosts) *(portée d'origine : éditeur rapide CSS/JS/police/couleur d'accent pour remodeler n'importe quel domaine en 2 clics.)* | Spatial & Workspaces |
 | #128 | **Easels collaboratifs exportables** : planches mêlant extraits web capturés, flèches et annotations Markdown exportables en HTML autonome. | Spatial & Workspaces |
-| #129 | **Barre de commandes unifiée omnipotente (`Ctrl+K` Actions)** : actions système, snippets, macros, conversion d'unités, calculatrice et timer Pomodoro intégrés. | Spatial & Workspaces |
-| #130 | **Chronologie visuelle de navigation (Visual Timeline)** : frise chronologique par domaine et par heure avec miniatures XMG2 locales. | Spatial & Workspaces |
-| #131 | **Groupement automatique intelligent des onglets par sujet** : regroupement local par mots-clés/TF-IDF ou domaine sans cloud. | Spatial & Workspaces |
-| #132 | **Quick-switcher visuel `Ctrl+Tab` MRU** : overlay central de vignettes classées par récence d'utilisation. | Spatial & Workspaces |
-| #133 | **Mode Focus / Zen plein écran** : masquage instantané de toute la chrome + bloqueur de distractions paramétrable par durée. | Spatial & Workspaces |
-| #134 | **Liens profonds / Scroll-to-Text Fragments (`#:~:text=`)** : partage et réouverture d'un article exactement au passage surligné. | Spatial & Workspaces |
-| #135 | **Rappels de lecture différée (« Snooze Tab »)** : masquer un onglet et le faire réapparaître automatiquement ce soir, demain ou lundi. | Spatial & Workspaces |
-| #136 | **Comparateur côte-à-côte de deux pages avec scroll synchronisé** : idéal pour comparer des docs d'API, changelogs ou RFC. | Spatial & Workspaces |
-| #137 | **Arborescence d'onglets (Tree Style Tabs)** : relation parent/enfant basée sur les liens ouverts en arrière-plan, repliable par branche. | Spatial & Workspaces |
-| #138 | **Mode kiosque / fenêtre dédiée WebApp (PWA-like)** : lancer n'importe quelle URL en fenêtre épurée avec raccourci bureau et profil isolé. | Spatial & Workspaces |
-| #139 | **Capture de clips web horodatés vers Obsidian / Notion local** : export Markdown structuré (frontmatter YAML, URL source, date, extraits). | Spatial & Workspaces |
+| #129 | **Barre de commandes unifiée omnipotente (`Ctrl+K` Actions)** — `✅ Livré v11.0` : `fuzzy_rank_commands` (`25178a4`, `xeno_workspace_ux_v11.py`) *(portée d'origine : actions système, snippets, macros, conversion d'unités, calculatrice et timer Pomodoro intégrés.)* | Spatial & Workspaces |
+| #130 | **Chronologie visuelle de navigation (Visual Timeline)** — `✅ Livré v11.0` : `build_visual_timeline` (`25178a4`, `xeno_workspace_ux_v11.py`) *(portée d'origine : frise chronologique par domaine et par heure avec miniatures XMG2 locales.)* | Spatial & Workspaces |
+| #131 | **Groupement automatique intelligent des onglets par sujet** — `✅ Livré v11.0` : `auto_group_tabs_by_topic` (`25178a4`, `xeno_workspace_ux_v11.py`) *(portée d'origine : regroupement local par mots-clés/TF-IDF ou domaine sans cloud.)* | Spatial & Workspaces |
+| #132 | **Quick-switcher visuel `Ctrl+Tab` MRU** — `✅ Livré v11.0` : `MruTabStack` (`25178a4`, `xeno_workspace_ux_v11.py`) + `Ctrl+Tab`/`Ctrl+Shift+Tab` Rust (`a293f24`, `tabs.rs`/`win32_shell.rs`) *(portée d'origine : overlay central de vignettes classées par récence d'utilisation.)* | Spatial & Workspaces |
+| #133 | **Mode Focus / Zen plein écran** — `✅ Livré v11.0` : `ZenModeState` (`25178a4`, `xeno_workspace_ux_v11.py`) + `F11`/`Ctrl+Alt+Z` Rust (`a293f24`, `win32_shell.rs`) *(portée d'origine : masquage instantané de toute la chrome + bloqueur de distractions paramétrable par durée.)* | Spatial & Workspaces |
+| #134 | **Liens profonds / Scroll-to-Text Fragments (`#:~:text=`)** — `✅ Livré v11.0` : `parse_text_fragment` / `build_text_fragment_url` (`25178a4`, `xeno_workspace_ux_v11.py`) *(portée d'origine : partage et réouverture d'un article exactement au passage surligné.)* | Spatial & Workspaces |
+| #135 | **Rappels de lecture différée (« Snooze Tab »)** — `✅ Livré v11.0` : `TabSnoozeStore` (`25178a4`, `xeno_workspace_ux_v11.py`) *(portée d'origine : masquer un onglet et le faire réapparaître automatiquement ce soir, demain ou lundi.)* | Spatial & Workspaces |
+| #136 | **Comparateur côte-à-côte de deux pages avec scroll synchronisé** — `✅ Livré v11.0` : `build_sync_scroll_js` (`25178a4`, `xeno_workspace_ux_v11.py`) *(portée d'origine : idéal pour comparer des docs d'API, changelogs ou RFC.)* | Spatial & Workspaces |
+| #137 | **Arborescence d'onglets (Tree Style Tabs)** — `✅ Livré v11.0` : `TabTreeModel` (`25178a4`, `xeno_workspace_ux_v11.py`) *(portée d'origine : relation parent/enfant basée sur les liens ouverts en arrière-plan, repliable par branche.)* | Spatial & Workspaces |
+| #138 | **Mode kiosque / fenêtre dédiée WebApp (PWA-like)** — `✅ Livré v11.0` : `WebAppWindowSpec` (`25178a4`, `xeno_workspace_ux_v11.py`) + `--app <url>` Rust (`a293f24`, `main.rs`/`win32_shell.rs`) *(portée d'origine : lancer n'importe quelle URL en fenêtre épurée avec raccourci bureau et profil isolé.)* | Spatial & Workspaces |
+| #139 | **Capture de clips web horodatés vers Obsidian / Notion local** — `✅ Livré v11.0` : `export_obsidian_clip` (`25178a4`, `xeno_workspace_ux_v11.py`, Markdown frontmatter YAML local) *(portée d'origine : export Markdown structuré (frontmatter YAML, URL source, date, extraits).)* | Spatial & Workspaces |
 | #140 | **Mini-vue d'onglets en bulle flottante (Little Arc)** : fenêtre éphémère déclenchée par clic externe (Slack/Discord/mail) promotionnable en onglet principal. | Spatial & Workspaces |
 
 ### Catégorie 3 — Local AI, Research Companion & Offline Media Theater (`#141`–`#160`)
 
 | #ID | Titre & vision technique | Catégorie |
 |---|---|---|
-| #141 | **Résumé local de page & TL;DR hors-ligne** : intégration optionnelle Ollama / llama.cpp local (`127.0.0.1`) sans envoi de données vers un cloud. | Local AI & Media |
+| #141 | **Résumé local de page & TL;DR hors-ligne** — `✅ Livré v11.0` : `summarize_text_extractive` (`25178a4`, `xeno_workspace_ux_v11.py`, TL;DR extractif TF pur stdlib ; pas d'Ollama/llama.cpp) *(portée d'origine : intégration optionnelle Ollama / llama.cpp local (`127.0.0.1`) sans envoi de données vers un cloud.)* | Local AI & Media |
 | #142 | **Q&A contextuel sur la page ou le PDF actif** : panneau latéral interrogeant le texte extrait (`xl_dom` / `xeno_pdf_shield`) avec citations cliquables. | Local AI & Media |
-| #143 | **RAG local sur le coffre `XVM mmap` & la Reading List** : recherche sémantique vectorielle hybride BM25 + embeddings locaux sur tout son historique lu. | Local AI & Media |
+| #143 | **RAG local sur le coffre `XVM mmap` & la Reading List** — `✅ Livré v11.0` : `LocalRagIndex` (`25178a4`, `xeno_workspace_ux_v11.py`, Okapi BM25 pur stdlib ; pas d'embeddings vectoriels) *(portée d'origine : recherche sémantique vectorielle hybride BM25 + embeddings locaux sur tout son historique lu.)* | Local AI & Media |
 | #144 | **Traduction hors-ligne locale (modèle compact)** : traduction de paragraphes sélectionnés ou d'articles complets en local. | Local AI & Media |
 | #145 | **Lecture vocale neurale locale (TTS Piper/SAPI amélioré)** : évolution du mode Podcast `🔊 Listen` avec voix naturelles et export `.xaud`/`.mp3`. | Local AI & Media |
 | #146 | **Transcription locale de vidéos/podcasts (Whisper.cpp optionnel)** : sous-titres synchronisés et recherche plein texte dans l'audio. | Local AI & Media |
-| #147 | **Annotation & surlignage multi-couleurs sur PDF et articles** : persistance locale des surlignages et export Markdown/BibTeX. | Local AI & Media |
+| #147 | **Annotation & surlignage multi-couleurs sur PDF et articles** — `✅ Livré v11.0` : `AnnotationHighlightStore` (`25178a4`, `xeno_workspace_ux_v11.py`) *(portée d'origine : persistance locale des surlignages et export Markdown/BibTeX.)* | Local AI & Media |
 | #148 | **Compagnon ArXiv avancé** : extraction de références BibTeX, navigation entre citations et aperçu des figures sans quitter l'article. | Local AI & Media |
 | #149 | **Extracteur de tableaux CSV/TSV/JSON (`tables_to_csv`) — `✅ Livré v8.2`** : conversion RFC 4180 livrée dans `696f2ad` (`xeno_smart_ux.py`). | Local AI & Media |
 | #150 | **Détection de biais / redondance & synthèse multi-onglets** : comparer les points convergents et divergents sur 3 à 5 onglets ouverts. | Local AI & Media |
-| #151 | **Mode lecture rapide RSVP (affichage mot à mot)** : vitesse réglable 200–900 mots/min pour digérer rapidement des articles techniques. | Local AI & Media |
+| #151 | **Mode lecture rapide RSVP (affichage mot à mot)** — `✅ Livré v11.0` : `rsvp_tokenize` (`25178a4`, `xeno_workspace_ux_v11.py`) *(portée d'origine : vitesse réglable 200–900 mots/min pour digérer rapidement des articles techniques.)* | Local AI & Media |
 | #152 | **Bibliothèque Media Theater hors-ligne** : file de lecture audio/vidéo locale, chapitres, vitesse `0.5×–3.0×` et égaliseur audio simple. | Local AI & Media |
 | #153 | **Support SponsorBlock optionnel dans Media Theater** : saut automatique des segments sponsorisés/intros via base locale ou API opt-in. | Local AI & Media |
 | #154 | **Mini-lecteur audio persistant en barre latérale** : contrôle Play/Pause/±15s continu pendant la navigation dans d'autres onglets. | Local AI & Media |
-| #155 | **Générateur de fiches mémoire (flashcards Anki export)** : transformation d'extraits surlignés en cartes `.tsv` / `.apkg`. | Local AI & Media |
+| #155 | **Générateur de fiches mémoire (flashcards Anki export)** — `✅ Livré v11.0` : `export_anki_tsv` (`25178a4`, `xeno_workspace_ux_v11.py`, TSV uniquement ; pas de `.apkg`) *(portée d'origine : transformation d'extraits surlignés en cartes `.tsv` / `.apkg`.)* | Local AI & Media |
 | #156 | **Capture vidéo/GIF locale d'un onglet (encodage léger)** : enregistrement d'une démo bug ou interaction UI sans logiciel externe. | Local AI & Media |
 | #157 | **Normalisation loudness (ReplayGain/EBU R128) dans Media Theater** : volume homogène entre podcasts et vidéos YouTube. | Local AI & Media |
-| #158 | **Archive complète multi-format (MHTML / single-file HTML / XVM)** : sauvegarde fidèle d'une page avec images intégrées pour lecture 100 % offline. | Local AI & Media |
+| #158 | **Archive complète multi-format (MHTML / single-file HTML / XVM)** — `✅ Livré v11.0` : `build_single_file_archive` (`25178a4`, `xeno_workspace_ux_v11.py`, HTML autonome CSP stricte + `data:` ; pas de MHTML) *(portée d'origine : sauvegarde fidèle d'une page avec images intégrées pour lecture 100 % offline.)* | Local AI & Media |
 | #159 | **Extraction automatique de code snippets (`extract_code_snippets`) — `✅ Livré v8.2`** : extraction `<pre><code>` avec classe langage et texte déséchappé dans `696f2ad` (`xeno_smart_ux.py`). | Local AI & Media |
-| #160 | **Assistant de tri automatique des favoris & détection des liens morts** : vérification périodique opt-in (HEAD) des favoris obsolètes avec suggestion d'archive Wayback. | Local AI & Media |
+| #160 | **Assistant de tri automatique des favoris & détection des liens morts** — `✅ Livré v11.0` : `audit_bookmarks_health` (`25178a4`, `xeno_workspace_ux_v11.py`, audit hors-ligne + sonde optionnelle) *(portée d'origine : vérification périodique opt-in (HEAD) des favoris obsolètes avec suggestion d'archive Wayback.)* | Local AI & Media |
 
 ### Catégorie 4 — Customization, Themes, Soundscapes & Mouse Gestures (`#161`–`#180`)
 
 | #ID | Titre & vision technique | Catégorie |
 |---|---|---|
-| #161 | **Moteur de thèmes complet (tokens JSON/CSS)** : thèmes officiels (Obsidian Brass, Solarized Dark, Nord, Gruvbox, Daylight Paper) + éditeur de palette live. | Customization & UX |
+| #161 | **Moteur de thèmes complet (tokens JSON/CSS)** — `✅ Livré v11.0` : `THEME_PRESETS` / `validate_theme_tokens` (`25178a4`, `xeno_workspace_ux_v11.py`) + `ThemePalette::for_theme()` Rust (`a293f24`) *(portée d'origine : thèmes officiels (Obsidian Brass, Solarized Dark, Nord, Gruvbox, Daylight Paper) + éditeur de palette live.)* | Customization & UX |
 | #162 | **Thèmes dynamiques synchronisés avec l'accent Windows / heure** : bascule clair/sombre auto au coucher du soleil. | Customization & UX |
-| #163 | **Transparence Windows 11 Mica / Acrylic optionnelle** : intégration DWM avancée sur la barre de titre et la barre latérale. | Customization & UX |
+| #163 | **Transparence Windows 11 Mica / Acrylic optionnelle** — `✅ Livré v11.0` : `DwmSetWindowAttribute` `DWMWA_SYSTEMBACKDROP_TYPE=38` opt-in Win11 Mica/Acrylic via `dwmapi.dll` dynamique (`a293f24`, fallback gracieux Win10) *(portée d'origine : intégration DWM avancée sur la barre de titre et la barre latérale.)* | Customization & UX |
 | #164 | **Gestes souris (Mouse Gestures)** : clic-droit + glissé configurable (retour, suivant, fermer, rouvrir, scroll haut/bas). | Customization & UX |
 | #165 | **Rocker gestures souris** : clic-droit+gauche pour Back, clic-gauche+droit pour Forward (style Opera classique). | Customization & UX |
-| #166 | **Navigation clavier intégrale façon Vim (Hint Mode)** : labels alphabétiques `f` sur chaque lien/bouton, `j`/`k`, `gg`/`G`, `H`/`L`, `/`. | Customization & UX |
+| #166 | **Navigation clavier intégrale façon Vim (Hint Mode)** — `✅ Livré v11.0` : `build_vim_hints_js` (`25178a4`, `xeno_workspace_ux_v11.py`, `textContent` uniquement) *(portée d'origine : labels alphabétiques `f` sur chaque lien/bouton, `j`/`k`, `gg`/`G`, `H`/`L`, `/`.)* | Customization & UX |
 | #167 | **Soundscapes d'ambiance générés localement** : pluie, bruit brun, café, synthé ambient doux via `xeno_media`/WebAudio (zéro streaming externe). | Customization & UX |
 | #168 | **Packs de sons UI personnalisables** : remplacement optionnel des sons discrets d'ouverture/fermeture d'onglet (`Obsidian`, `Mechanical`, `Silent`). | Customization & UX |
 | #169 | **Personnalisation complète de la barre d'outils** : drag & drop pour réorganiser, masquer ou ajouter des boutons dans la toolbar. | Customization & UX |
-| #170 | **Densité UI configurable (Compact / Normal / Touch)** : ajustement instantané des hauteurs de barres, paddings et tailles de police. | Customization & UX |
+| #170 | **Densité UI configurable (Compact / Normal / Touch)** — `✅ Livré v11.0` : `UI_DENSITY_PROFILES` (`25178a4`, `xeno_workspace_ux_v11.py`) + `ui_density` scaling `ChromeMetrics` Rust (`a293f24`) *(portée d'origine : ajustement instantané des hauteurs de barres, paddings et tailles de police.)* | Customization & UX |
 | #171 | **Widgets modulaires sur la Speed Dial NTP** : horloge minimaliste, météo opt-in, tâches du jour, stats de bande passante économisée. | Customization & UX |
 | #172 | **Fonds d'écran locaux/procéduraux pour la NTP** : dégradés shader CSS ou images locales compressées en `XMG2`. | Customization & UX |
 | #173 | **Animations micro-interactions physiques** : ressorts légers sur ouverture/fermeture/réordonnancement d'onglets (respectant `prefers-reduced-motion`). | Customization & UX |
 | #174 | **Curseur de lecture & mode règle horizontale** : bande de focalisation anti-fatigue visuelle pour lecture prolongée de specs/logs. | Customization & UX |
-| #175 | **Profil typographique global (OpenDyslexic, Atkinson, Inter, JetBrains Mono)** : forçage optionnel de police et d'interligne en mode lecture. | Customization & UX |
-| #176 | **Éditeur graphique de raccourcis clavier** : remapping complet de tous les bindings avec détection immédiate des conflits. | Customization & UX |
+| #175 | **Profil typographique global (OpenDyslexic, Atkinson, Inter, JetBrains Mono)** — `✅ Livré v11.0` : `TYPOGRAPHY_PRESETS` (`25178a4`, `xeno_workspace_ux_v11.py`) *(portée d'origine : forçage optionnel de police et d'interligne en mode lecture.)* | Customization & UX |
+| #176 | **Éditeur graphique de raccourcis clavier** — `✅ Livré v11.0` : `ShortcutBindingStore` (`25178a4`, `xeno_workspace_ux_v11.py`, garde stricte AltGr AZERTY) *(portée d'origine : remapping complet de tous les bindings avec détection immédiate des conflits.)* | Customization & UX |
 | #177 | **Menus contextuels épurables** : masquer les entrées inutilisées ou épingler des actions/userscripts favoris au premier niveau. | Customization & UX |
 | #178 | **Affichage barre d'onglets verticale auto-hide ultra-fine** : barre repliée à 4 px s'étendant instantanément au survol bord gauche. | Customization & UX |
-| #179 | **Badge dynamique taskbar Windows (compteur onglets/téléchargements)** : progression de téléchargement directement visible dans l'icône de la barre des tâches. | Customization & UX |
+| #179 | **Badge dynamique taskbar Windows (compteur onglets/téléchargements)** — `✅ Livré v11.0` : `format_taskbar_badge_title(tab_count, active_downloads)` (`a293f24`, `win32_shell.rs`) *(portée d'origine : progression de téléchargement directement visible dans l'icône de la barre des tâches.)* | Customization & UX |
 | #180 | **Multi-écrans : sauvegarde de disposition par topologie moniteurs** : restaurer taille et position selon la configuration docké / portable. | Customization & UX |
 
 ### Catégorie 5 — Developer/Power-User Tools, Sync & Community Ecosystem (`#181`–`#200`)
@@ -351,23 +351,23 @@
 | #ID | Titre & vision technique | Catégorie |
 |---|---|---|
 | #181 | **Partage d'URL par QR Code SVG pur Python (`generate_qr_svg`) — `✅ Livré v8.0`** : `encode_qr_matrix` + `generate_qr_svg` Byte-mode v1–v6 Level L livrés dans `xeno_power_features.py` (`6ea853c`, câblage `host-integrator` sans dépendance réseau). | DevTools & Ecosystem |
-| #182 | **Client API REST / GraphQL minimal intégré** : rejouer, éditer et comparer une requête HTTP capturée depuis l'onglet actif. | DevTools & Ecosystem |
-| #183 | **Inspecteur d'en-têtes sécurité HTTP & TLS (CSP, HSTS, COOP/COEP)** : note pédagogique par site directement accessible depuis Site Info. | DevTools & Ecosystem |
-| #184 | **Enregistreur / export HAR local** : capture des requêtes réseau d'un onglet au format HAR 1.2 standard pour debug. | DevTools & Ecosystem |
-| #185 | **Sélecteur d'émulation mobile / responsive viewports** : bascule rapide presets téléphone/tablette avec User-Agent et DPR émulés. | DevTools & Ecosystem |
+| #182 | **Client API REST / GraphQL minimal intégré** — `✅ Livré v11.0` : `build_api_request` / `format_api_response` (`bb76a7f`, `xeno_protocols_v11.py`) *(portée d'origine : rejouer, éditer et comparer une requête HTTP capturée depuis l'onglet actif.)* | DevTools & Ecosystem |
+| #183 | **Inspecteur d'en-têtes sécurité HTTP & TLS (CSP, HSTS, COOP/COEP)** — `✅ Livré v11.0` : `inspect_http_and_tls_security` (`bb76a7f`, `xeno_protocols_v11.py`) *(portée d'origine : note pédagogique par site directement accessible depuis Site Info.)* | DevTools & Ecosystem |
+| #184 | **Enregistreur / export HAR local** — `✅ Livré v11.0` : `build_har_archive` (`bb76a7f`, `xeno_protocols_v11.py`, HAR 1.2) *(portée d'origine : capture des requêtes réseau d'un onglet au format HAR 1.2 standard pour debug.)* | DevTools & Ecosystem |
+| #185 | **Sélecteur d'émulation mobile / responsive viewports** — `✅ Livré v11.0` : `VIEWPORT_PRESETS` (`bb76a7f`, `xeno_protocols_v11.py`) *(portée d'origine : bascule rapide presets téléphone/tablette avec User-Agent et DPR émulés.)* | DevTools & Ecosystem |
 | #186 | **Capture de console JS filtrée en panneau latéral léger** : voir erreurs/warnings sans ouvrir tout le DevTools Chromium. | DevTools & Ecosystem |
-| #187 | **Détecteur de flux OpenAPI / Sitemap / `robots.txt` / `llms.txt`** : raccourci rapide dans la barre d'outils pour les développeurs et chercheurs. | DevTools & Ecosystem |
+| #187 | **Détecteur de flux OpenAPI / Sitemap / `robots.txt` / `llms.txt`** — `✅ Livré v11.0` : `detect_openapi_spec` / `parse_robots_txt` / `parse_sitemap_xml` / `parse_llms_txt` (`bb76a7f`, `xeno_protocols_v11.py`) *(portée d'origine : raccourci rapide dans la barre d'outils pour les développeurs et chercheurs.)* | DevTools & Ecosystem |
 | #188 | **Formatteur / validateur XML, JWT, JSON et Base64 hors-ligne (`dev_tool_transform`) — `✅ Livré v8.2`** : modes `jwt_decode`, `base64_encode`/`decode`, `xml_pretty` (anti-XXE) et `json_pretty` livrés dans `696f2ad` (`xeno_smart_ux.py`) + modale `Ctrl+K` (`host-integrator-v82`). *(YAML non inclus.)* | DevTools & Ecosystem |
 | #189 | **Émulateur de latence / mode offline simulé par onglet** : tester le comportement des apps locales sans couper le réseau global. | DevTools & Ecosystem |
-| #190 | **CLI de contrôle à distance (`xeno-cli`)** : ouvrir/lister/rechercher/capturer des onglets depuis PowerShell/Bash via le Named Pipe IPC existant. | DevTools & Ecosystem |
+| #190 | **CLI de contrôle à distance (`xeno-cli`)** — `✅ Livré v11.0` : `tools/xeno_cli.py` (`bb76a7f`, sous-commandes `health`, `navigate`, `tabs`, `search`, `export-docs`, `offline-render`, `doctor`) *(portée d'origine : ouvrir/lister/rechercher/capturer des onglets depuis PowerShell/Bash via le Named Pipe IPC existant.)* | DevTools & Ecosystem |
 | #191 | **Marketplace local signé de userscripts & modules `mod_*.py`** : registre JSON vérifié SHA-256/signature avec mise à jour en 1 clic. | DevTools & Ecosystem |
 | #192 | **Sandbox WASM/subprocess pour plugins communautaires** : isolation mémoire/système de fichiers pour exécuter des modules tiers sans risque. | DevTools & Ecosystem |
 | #193 | **Sync P2P LAN directe chiffrée (appareil à appareil)** : appairage QR Code + transfert `XSYNC2` direct sur le réseau local sans serveur tiers. | DevTools & Ecosystem |
-| #194 | **Pont d'import complet depuis Firefox / Brave / Arc / Vivaldi** : migration favoris, historique, cookies non chiffrés et onglets ouverts. | DevTools & Ecosystem |
+| #194 | **Pont d'import complet depuis Firefox / Brave / Arc / Vivaldi** — `✅ Livré v11.0` : `import_external_browser_bookmarks` (`25178a4`, `xeno_workspace_ux_v11.py`, favoris JSON/Netscape HTML Firefox/Chrome/Brave/Edge/Vivaldi ; pas d'historique/cookies/onglets) *(portée d'origine : migration favoris, historique, cookies non chiffrés et onglets ouverts.)* | DevTools & Ecosystem |
 | #195 | **Gestionnaire de clés Passkeys / WebAuthn local ou pont Windows Hello** : support renforcé des logins modernes sans mot de passe. | DevTools & Ecosystem |
 | #196 | **Intégration Native Messaging bidirectionnelle** : dialoguer avec des utilitaires desktop locaux (Bitwarden CLI, KeePassXC, yt-dlp). | DevTools & Ecosystem |
 | #197 | **Partage d'onglet vers téléphone via service éphémère chiffré E2E** : canal optionnel auto-expirant sans compte obligatoire. | DevTools & Ecosystem |
-| #198 | **Tableau de bord « Impact Vie Privée & Énergie »** : métriques mensuelles locales (octets économisés par `xl-shield`, trackers bloqués, RAM économisée par Auto-Sleep). | DevTools & Ecosystem |
+| #198 | **Tableau de bord « Impact Vie Privée & Énergie »** — `✅ Livré v11.0` : `compute_privacy_energy_dashboard` (`25178a4`, `xeno_workspace_ux_v11.py`) *(portée d'origine : métriques mensuelles locales (octets économisés par `xl-shield`, trackers bloqués, RAM économisée par Auto-Sleep).)* | DevTools & Ecosystem |
 | #199 | **Export de session reproductible anonymisé (`.zip`) — `✅ Livré v8.2`** : `export_diagnostics_zip` (`696f2ad`, `xeno_diagnostics_export.py`) génère `summary.json`, `logs_redacted.txt` et `manifest.txt` SHA-256. | DevTools & Ecosystem |
 | #200 | **SDK de documentation & tests Fuzz/CI pour auteurs de modules `mod_*.py`** : gabarit officiel, linter de sécurité et suite pytest prête à l'emploi. | DevTools & Ecosystem |
 
@@ -386,7 +386,7 @@ Mapping exact des items `✅ Livré v8.0` entre la **Wave 1** (mergée sur `main
 | **`host-integrator`** | Wave 2 | En cours (parallèle) | `#1`, `#6`, `#9`, `#13` + câblage UI de `#2`–`#5`, `#7`, `#8`, `#10`, `#11`, `#14`–`#16`, `#61`–`#64`, `#66`–`#68` (+ `#181`) | Connexion des modules Wave 1 et contrôles UX dans `xeno_native_host.py`, `xeno-browser.spec`, `.shift-left.json`, `tests/test_v8_integration.py` |
 | **`docs-release`** | Wave 2 | Release `v8.0.0` | `#100` | Bump `v8.0.0` (`pyproject.toml`, `xeno_updater.py`, `tools/xeno_installer.iss`), sync `docs/XL_ENGINE_PLAN.md`, `docs/MASTER_AUDIT_TOP200_v8.md`, `README.md` |
 
-> **Rappel de discipline** : **`1/100`** item Must-Have (`#70` Authenticode externe, issue `#7`) et **`91/100`** items Nice-to-Have (`#101`, `#103`–`#106`, `#109`, `#110`, `#112`–`#148`, `#150`–`#158`, `#160`–`#180`, `#182`–`#187`, `#189`–`#198`, `#200`) restent honnêtement en `☐ Backlog` pour les cycles post-v10.0.
+> **Rappel de discipline (`v11.0.0`)** : **`1/100`** Must-Have (`#70` Authenticode externe, issue `#7`) et **`50/100`** Nice-to-Have (`#101`, `#103`–`#105`, `#110`, `#113`–`#121`, `#123`, `#128`, `#140`, `#142`, `#144`–`#146`, `#148`, `#150`, `#152`–`#154`, `#156`, `#157`, `#162`, `#164`, `#165`, `#167`–`#169`, `#171`–`#174`, `#177`, `#178`, `#180`, `#186`, `#189`, `#191`–`#193`, `#195`–`#197`, `#200`) restent honnêtement en `☐ Backlog`. Voir [CARTOGRAPHY_v11.md](CARTOGRAPHY_v11.md).
 
 ### Delta Swarm `v8.2.0` (additions sur `#1`–`#200`)
 
@@ -419,3 +419,13 @@ Mapping exact des items `✅ Livré v8.0` entre la **Wave 1** (mergée sur `main
 | **`rust-shell-v10`** | `7b08e7b` (mergé) | `#82`, `#88`, `#89` (+ métriques `#83`/`#84`) | `xeno-shell.exe` **`871 KB` (`891 904 B`)**, 0 crate externe, **`84/84 cargo test`**, `clippy -D warnings` 0 warning, `invalidate_tab_rect`, `SPI_GETHIGHCONTRAST`/`ThemePalette`, `WM_DPICHANGED` DPI v2, `--doctor` (`rss_kb=5348`, `startup_ms=0.13`), `--smoke-gui`, `--jumplist` |
 | **`host-integrator-v10`** | En cours (parallèle) | Câblage UI Wave 1 + `v10.0.0` | Intégration `xeno_telemetry_v10.py`, `xeno_ux_v10.py`, wrappers CSP externes, `_update_single_tab_ui`, UIA/DPI/`WM_QUERYENDSESSION`, `xeno-browser.spec`, `.shift-left.json`, `tests/test_parity_contract.py` & `tests/test_v10_integration.py` |
 | **`docs-release-v10`** | Release `v10.0.0` | Sync release `v10.0.0` | Bump `10.0.0` / `v10.0.0` (`pyproject.toml`, `tools/xeno_installer.iss`, `README.md`), sync `docs/MASTER_AUDIT_TOP200_v8.md` (`99/100` Must + `9/100` Nice) & `docs/MASTER_AUDIT_TOP200_INEDITS_v8.1.md` (`100/100` Must + `0/100` Nice) |
+
+### Delta Swarm `v11.0.0` (additions sur `#1`–`#200`)
+
+| Agent Swarm | Commit / Statut | `#IDs` livrés (`#1`–`#200`) | Livrables clés |
+|---|---|---|---|
+| **`workspace-ux-v11`** | `25178a4` (mergé) | `#122`, `#124`–`#127`, `#129`–`#139`, `#141`, `#143`, `#147`, `#151`, `#155`, `#158`, `#160`, `#161`, `#166`, `#170`, `#175`, `#176`, `#194`, `#198` (**30**) | `xeno_workspace_ux_v11.py` (43 exports, CSP stricte, AZERTY AltGr-safe), CSP directe dans `xeno_power_features.py` (`35 passed`) |
+| **`protocols-crypto-v11`** | `bb76a7f` (mergé) | `#182`–`#185`, `#187`, `#190` (**6**) | `xeno_protocols_v11.py` (35 exports), `tools/xeno_cli.py`, `McpHttpSseServer` (`64 passed`) |
+| **`rust-shell-v11`** | `a293f24` (mergé) | `#163`, `#179` (**2**) + impl. Rust `#132`/`#133`/`#138`/`#161`/`#170` | `xeno-shell.exe` **`880 KB` (`901 120 B`)**, `0` crate externe, **`106/106 cargo test`**, `clippy -D warnings` clean, `--doctor`/`--smoke-gui`/`--jumplist` PASS |
+| **`xl-engine-v11`** | `9034bb3` (mergé) | `#106`, `#109`, `#112` (**3**) | 31 kernels zéro-`-lm`, GCC/FTLC/UBSan **`ALL_KERNELS_OK\|sink=4245438238`**, 7 DLLs `<= 300 000 B`, `28 passed` |
+| **`docs-cartography-v11`** | Release `v11.0.0` | Sync release `v11.0.0` | `docs/CARTOGRAPHY_v11.md`, bump `11.0.0` (`pyproject.toml`, `tools/xeno_installer.iss`, `README.md`), sync `XL_ENGINE_PLAN.md` & Top-400 (`99/100` Must + `50/100` Nice) |

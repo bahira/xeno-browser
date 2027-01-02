@@ -1,6 +1,6 @@
 # XL-Engine — moteur de rendu maison (style Servo)
 
-**Statut (`v9.0.0`, commit `6a0fc63` sur `main`)** : Briques livrées en ISO C99 pur sans dépendance externe :
+**Statut (`v11.0.0`, commit `9034bb3` sur HEAD)** : Briques livrées en ISO C99 pur **sans `-lm` ni dépendance externe** (**31 kernels** benchmarkés bit-exacts `ALL_KERNELS_OK|sink=4245438238` sous GCC 15.2 `-O3`, FTLC `0.4.28 -O3` et FTLC `0.4.28 -O1 -fsanitize=undefined`) :
 - **P0 `kernels/xl_dom.c` (`v8.2`)** : HTML → DOM, entités HTML4 complètes, foster parenting de table, **`xl_dom_extract_meta` (`#257`)** et **`xl_dom_query_selector_all` (`#255`)**.
 - **P1 `kernels/xl_css.c` (`v8.2`)** : parseur CSS, commentaires, at-rules, sélecteurs composés, spécificité, `!important` cascade, `:root` / `var(--name, fallback)` itératif anti-cycle (`xl_css_extract_vars`), unités `em` / `rem` (base 16 px), shorthands `margin` / `padding` 1–4 valeurs, `xl_css_merge_inline`, sélecteurs descendants (`A B`), enfants directs (`A > B`) et d'attributs (`[attr]`, `=`, `^=`, `$=`, `*=`) via `xl_css_match_style_ex` (`#241`, `#242`), couleurs `hsl()`/`hsla()`, hex 3/4/8 chiffres (`#rgb`, `#rgba`, `#rrggbbaa`) et 35 noms CSS standards (`#243`), évaluateur `calc()` itératif borné `xl_css_eval_calc` (`#244`), **`xl_css_filter_media` (`@media`, `#108`)**, **`xl_css_match_pseudo` (pseudo-classes structurelles, `#107`)**, et **correction boucle infinie `>` parasite dans `xc_match_attr_selector` (détectée par `#260`)**.
 - **P2 `kernels/xl_layout.c` (`v9.0`)** : box layout block/inline, margin collapsing CSS 2.1, `display: none/block/inline`, extraction automatique `<style>...</style>`, fusion inline `style="..."`, `display: flex` (`row`/`column`, `gap`, `justify-content`), `align-items` (`flex-start`/`center`/`flex-end`/`stretch`), `flex-grow`, `flex-wrap: wrap` (`#245`), `box-sizing: border-box`, `min-width` / `max-width`, `opacity` & `visibility: hidden` (`#246`), `text-align` (`left`/`center`/`right`) + word-wrap multi-ligne (`#247`), bordures par côté & `text-decoration: underline` (`#248`), marqueurs UA `<ul>`/`<ol>` (`#251`), `<hr>` & `<blockquote>` (`#252`), hit-testing C99 `xl_layout_hit_test` (`#249`), câblage `xl_css_match_style_ex`, pile de clipping `overflow: hidden` (`#52`), `position: relative`/`absolute` (`#53`), `z-index` stacking contexts (`#54`), grille `<table>` (`#55`), placeholders `<img>` + `alt` (`#56`), correction boucle infinie `>` parasite (`#260`), et **`xl_layout_paint_dirty` (`#60`, équivalence bit-exacte dirty-rect, 0 octet touché hors zone)**.
@@ -9,7 +9,8 @@
 - **Shield URL dynamique `kernels/xl_html_shield.c` (`v8.1`)** : `xl_url_rules_match` (`#256`) pour règles EasyList simplifiées séparées par `\n` (`||domain^`, `@@||allow^`) sans allocation.
 - **CLI statique autonome `tools/xeno_xl_cli.c` (`v8.1`)** : compilé en GCC `-O3` + FTLC `0.4.28 -O3` (`dom`, `css`, `shield`, `render --text`, `inspect`, `svg-boxes` `#259`).
 - **P6 `benchmarks/xl_diff_harness.py` & Fuzz `#260`** : corpus 5 pages (**`ALL_PAGES_OK`**, **`0.43–1.98 ms`** en `v8.2`, 2 runs bit-identiques par page) + **`tests/test_xl_differential_fuzz.py` (`#260`)** + **`tests/test_xl_v9_engine.py` (`15 passed in 0.60s`)** + parité **24 kernels** GCC 15.2 `-O3` vs FTLC `0.4.28 -O3` (**`ALL_KERNELS_OK|sink=4245305704`**).
-- **Packaging & CI** : les **7 kernels C99** (`xl_browser`, `xl_html_shield`, `xeno_media`, `xl_dom`, `xl_paint`, `xl_css`, `xl_layout`) sont packagés dans `xeno-browser.spec`, liés statiquement dans `native_host_rs/` (`xeno-shell.exe`, **`837 KB` / `857 088 B`**, 0 crate externe, `71/71 cargo test`, lecteur hors-ligne `Ctrl+Alt+R`, favicons `ICoreWebView2_15`, `--ephemeral`, `--doctor` `GetGuiResources`, `--smoke-gui` PASS), et buildés/testés par `ci.yml` / `release-binaries.yml` (`build-macos` découplé non bloquant).
+- **Packaging & CI** : les **7 kernels C99** (`xl_browser`, `xl_html_shield`, `xeno_media`, `xl_dom`, `xl_paint`, `xl_css`, `xl_layout`, tous **`<= 300 000 B`**, zéro `-lm`) sont packagés dans `xeno-browser.spec`, liés statiquement dans `native_host_rs/` (`xeno-shell.exe` `v11.0.0`, **`880 KB` / `901 120 B`**, 0 crate externe, `106/106 cargo test`, lecteur hors-ligne `Ctrl+Alt+R`, favicons `ICoreWebView2_15`, `--ephemeral`, `--app`, Mica opt-in, EcoQoS `eco_qos=OK`, Always-on-Top/opacity, AMOLED, RTL, `--doctor`, `--smoke-gui` PASS), et buildés/testés par `ci.yml` / `release-binaries.yml` (`build-macos` découplé non bloquant).
+- **Delta `v11.0.0` (`9034bb3`)** : CSS `grid-template-columns` (`#106`, `xl_css_parse_grid_cols`), décodeur SVG path minimal sans libm (`#109`, `xl_paint_svg_path`), `transform` 2D (`#112`, `xl_css_parse_transform`), cache LRU de glyphes rasterisés (`#343`, `xl_glyph_cache_t`, `xl_glyph_cache_init`, `xl_glyph_cache_draw_text`), compression delta inter-frames `XMD1` 64×64 (`#344`, `xeno_media_tile_delta_bound`, `xeno_media_pack_tile_delta`, `xeno_media_unpack_tile_delta`), dithering ordonné Bayer 4×4 (`#353`, `xl_paint_gradient_v_dithered`), rééchantillonnage bilinéaire/Lanczos-2 sans libm (`#354`, `xl_paint_resample_bilinear`, `xl_paint_resample_lanczos2`), et méta CSP stricte littérale dans `xeno_offline_reader._build_safe_reader_html`.
 
 **Principe** : posséder toute la chaîne de rendu en C99 natif, réutiliser ce qui existe déjà dans XENO, et n'emprunter que ce qui coûterait des années (moteur JS).
 
@@ -24,12 +25,12 @@
 | # | Phase | Contenu | Statut `v9.0.0` | Réutilise |
 |---|---|---|---|---|
 | P0 | **DOM / parseur HTML** | tokenizer + tree builder + entités HTML4 + foster parenting + `xl_dom_extract_meta` + `xl_dom_query_selector_all` | ✅ Livré | `xl_html_shield.c` |
-| P1 | **CSS** | parseur, spécificité, `!important`, `:root`/`var()`, `rgb`/`rgba`/`hsl`/`hsla`, hex 3/4/8, 35 noms, `em`/`rem`, shorthands, `xl_css_merge_inline`, `xl_css_eval_calc`, `xl_css_match_style_ex`, `xl_css_filter_media`, `xl_css_match_pseudo` | ✅ Livré | — |
-| P2 | **Layout** | block/inline, margin collapsing, `<style>`, `style="..."`, `display: flex`, `border-box`, `min/max-width`, `opacity`, `visibility: hidden`, `text-align` + word-wrap, bordures/côté, `underline`, `ul`/`ol`/`hr`/`blockquote`, `overflow: hidden` clip stack, `position: relative`/`absolute`, `z-index`, `<table>` grid, `<img>` + `alt`, `xl_layout_hit_test`, **`xl_layout_paint_dirty` (`#60`)** | ✅ Livré | `xl_layout_and_cull` |
-| P3 | **Paint + compositeur** | RGBA8 zero-div `/255`, font 8×8 (`xl_font.h`), `xl_paint_text`, `xl_paint_border`, `xl_paint_rounded_rect`, `xl_paint_boxes_clipped`, `xl_paint_text_clipped`, `xl_paint_scroll_blit`, `xl_paint_gradient_v`, **`xl_paint_text_aa` (`#102`)**, **`xl_paint_box_shadow` (`#111`)**, **`XMT1` 64×64 (`#254`)** | ✅ Livré | `xeno_media_codec.c` (`XMG2`/`XMT1`) |
-| P4 | **Réseau + sécurité + offline** | fetch, cache, SSRF pinning, `xl_url_rules_match`, aperçu offline Rust (`Ctrl+Alt+R`), **`xeno_offline_reader.py` (`#57`)** | ✅ Livré (`Ctrl+Alt+R` Python câblé par Wave 2 `host-integrator-v9`) | `KeepAliveHTTPPool`, `xvm_mmap_vault.py` |
+| P1 | **CSS** | parseur, spécificité, `!important`, `:root`/`var()`, `rgb`/`rgba`/`hsl`/`hsla`, hex 3/4/8, 35 noms, `em`/`rem`, shorthands, `xl_css_merge_inline`, `xl_css_eval_calc`, `xl_css_match_style_ex`, `xl_css_filter_media`, `xl_css_match_pseudo`, **`xl_css_parse_grid_cols` (`#106`)**, **`xl_css_parse_transform` (`#112`)** | ✅ Livré (`v11.0.0`) | — |
+| P2 | **Layout** | block/inline, margin collapsing, `<style>`, `style="..."`, `display: flex`, `display: grid` basique, `border-box`, `min/max-width`, `opacity`, `visibility: hidden`, `text-align` + word-wrap, bordures/côté, `underline`, `ul`/`ol`/`hr`/`blockquote`, `overflow: hidden` clip stack, `position: relative`/`absolute`, `z-index`, `<table>` grid, `<img>` + `alt`, `xl_layout_hit_test`, `xl_layout_paint_dirty` (`#60`), **`xl_layout_grid` (`#106`)**, **`xl_layout_transform` (`#112`)** | ✅ Livré (`v11.0.0`) | `xl_layout_and_cull` |
+| P3 | **Paint + compositeur** | RGBA8 zero-div `/255`, font 8×8 (`xl_font.h`), `xl_paint_text`, `xl_paint_border`, `xl_paint_rounded_rect`, `xl_paint_boxes_clipped`, `xl_paint_text_clipped`, `xl_paint_scroll_blit`, `xl_paint_gradient_v`, `xl_paint_text_aa` (`#102`), `xl_paint_box_shadow` (`#111`), **`xl_paint_svg_path` (`#109`)**, **`xl_glyph_cache_draw_text` (`#343`)**, **`xl_paint_gradient_v_dithered` (`#353`)**, **`xl_paint_resample_bilinear`/`lanczos2` (`#354`)**, `XMT1` 64×64 (`#254`), **`XMD1` delta (`#344`)** | ✅ Livré (`v11.0.0`) | `xeno_media_codec.c` (`XMG2`/`XMT1`/`XMD1`) |
+| P4 | **Réseau + sécurité + offline** | fetch, cache, SSRF pinning, `xl_url_rules_match`, aperçu offline Rust (`Ctrl+Alt+R`), `xeno_offline_reader.py` (`#57` + CSP stricte `v11.0`) | ✅ Livré | `KeepAliveHTTPPool`, `xvm_mmap_vault.py` |
 | P5 | **JS** | embedding QuickJS + DOM bindings minimaux | ☐ Backlog | QuickJS (à vendorer) |
-| P6 | **Diff & garde-fous** | harnais déterministe 5 pages (`benchmarks/xl_diff_harness.py`) + fuzz différentiel (`#260`) + parité GCC/FTLC **24 kernels (`sink=4245305704`)** | ✅ Livré (`5/5 ALL_PAGES_OK` ; diff SSIM vs WebView2 à venir) | `benchmarks/` |
+| P6 | **Diff & garde-fous** | harnais déterministe 5 pages (`benchmarks/xl_diff_harness.py`) + fuzz différentiel (`#260`) + parité GCC/FTLC/UBSan **31 kernels zéro-`-lm` (`sink=4245438238`)** | ✅ Livré (`5/5 ALL_PAGES_OK` ; diff SSIM vs WebView2 à venir) | `benchmarks/` |
 
 ## Règles d'ingénierie
 - Chaque module C99 : API `xl_*` déclarée dans `kernels/xeno_kernels.h`, zéro dépendance, pure ISO C99, zéro récursion non bornée, zéro `malloc` non vérifié, NaN/overflow-safe, testé par `ctypes` dans `tests/`.
@@ -226,3 +227,56 @@ Déterminisme vérifié bit-exact sur les deux compilateurs : **`ALL_KERNELS_OK|
 - `python -m pytest tests/test_xl_v9_engine.py -q` : **`15 passed in 0.60s`** (`PYTEST_RC=0`).
 - `python -m ruff check xeno_offline_reader.py tests/test_xl_v9_engine.py` : `All checks passed!` (`RUFF_RC=0`).
 - `python -m mypy --explicit-package-bases --ignore-missing-imports --no-error-summary xeno_offline_reader.py tests/test_xl_v9_engine.py` : clean (`MYPY_RC=0`).
+
+## Mesures `v11.0.0` (commit `9034bb3`, Windows 10 x64, `2027-01-02`)
+
+### 1. Nouvelles briques XL-Engine v11.0 (`#106`, `#109`, `#112`, `#343`, `#344`, `#353`, `#354`) — zéro `-lm`
+- **CSS Grid (`#106`, `kernels/xl_css.c` + `kernels/xl_layout.c`)** : `xl_css_parse_grid_cols(val, n, track_vals, is_fr, cap)` (`px`, `em`, `rem`, `fr`, `repeat(N, ...)`), benchmark `xl_layout_grid` (correctif `*inner_h_out = total_h` pour hauteur de conteneur grille).
+- **SVG Path minimal (`#109`, `kernels/xl_paint.c`)** : `xl_paint_svg_path(fb, fb_w, fb_h, path_d, path_len, fill_argb, stroke_argb, stroke_w, clip_x, clip_y, clip_w, clip_h)` — rastériseur stroke/fill AA sans `libm`.
+- **Transform 2D (`#112`, `kernels/xl_css.c` + `kernels/xl_layout.c`)** : `xl_css_parse_transform(val, n, tx_out, ty_out, sx_out, sy_out)` (`translate`, `scale`, `translateX/Y`, `scaleX/Y`, `none`), benchmark `xl_layout_transform`.
+- **Cache LRU de glyphes (`#343`, `kernels/xl_paint.c`)** : struct `xl_glyph_cache_t` (`64` slots, échelle max `4`), `xl_glyph_cache_init(cache)`, `xl_glyph_cache_draw_text(...)` — évite le supersampling 2×2 redondant (**`12.3×` GCC / `13.0×` FTLC** plus rapide que `xl_paint_text_aa`).
+- **Compression delta inter-frames `XMD1` (`#344`, `kernels/xeno_media_codec.c`)** : `xeno_media_tile_delta_bound(w, h, bpp)`, `xeno_media_pack_tile_delta(...)`, `xeno_media_unpack_tile_delta(...)` sur tuiles 64×64.
+- **Dithering ordonné Bayer 4×4 (`#353`, `kernels/xl_paint.c`)** : `xl_paint_gradient_v_dithered(fb, fb_w, fb_h, x, y, w, h, top_argb, bot_argb)` réduisant le *color banding* Obsidian 8-bit.
+- **Rééchantillonnage bilinéaire & Lanczos-2 (`#354`, `kernels/xl_paint.c`)** : `xl_paint_resample_bilinear(...)` et `xl_paint_resample_lanczos2(...)` sans `libm` (correctif factorielles Horner `xp_sin_pi_d`).
+- **CSP stricte (`xeno_offline_reader.py`)** : balise littérale `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;">` intégrée dans `_build_safe_reader_html`.
+
+### 2. Tailles des 7 DLL C99 (GCC 15.2 `-O3 -std=c99 -Wall -Wextra -Werror -Wmissing-prototypes`, **zéro `-lm`**, budget `<= 300 000 B`)
+
+| DLL | Taille exacte (octets) | Statut budget (`<= 300 000 B`) |
+|---|---:|---|
+| `xl_browser.dll` | `40 511 B` | ✅ PASS |
+| `xl_html_shield.dll` | `48 423 B` | ✅ PASS |
+| `xeno_media.dll` | `68 737 B` | ✅ PASS |
+| `xl_dom.dll` | `81 712 B` | ✅ PASS |
+| `xl_paint.dll` | `103 774 B` | ✅ PASS |
+| `xl_css.dll` | `106 640 B` | ✅ PASS |
+| `xl_layout.dll` | `228 740 B` | ✅ PASS |
+
+### 3. Parité 31 kernels zéro-`-lm` : GCC 15.2 `-O3` vs FTLC `0.4.28 -O3` vs FTLC `0.4.28 -O1 -fsanitize=undefined`
+
+Déterminisme vérifié bit-exact sur les **3 builds** (`benchmarks/bench_kernels_c99.c`, **zéro `-lm`**, **31 kernels** : les 24 kernels `v9.0` + 7 nouveaux `v11.0`) :
+- **GCC 15.2 `-O3`** : **`ALL_KERNELS_OK|sink=4245438238`**
+- **FTLC `0.4.28 -O3`** : **`ALL_KERNELS_OK|sink=4245438238`**
+- **FTLC `0.4.28 -O1 -fsanitize=undefined`** : **`ALL_KERNELS_OK|sink=4245438238`**
+
+Liste complète des **31 kernels** vérifiés : `xl_dom`, `xl_css`, `xl_paint_opaque`, `xl_paint_alpha`, `xl_html_shield`, `xeno_media_xmg2`, `xl_layout_cull`, `xl_layout_p2`, `xl_paint_text`, `xl_paint_rounded_rect`, `xl_layout_flex_text`, `xl_css_eval_calc`, `xl_paint_gradient_v`, `xl_paint_scroll_blit`, `xl_layout_hit_test`, `xl_url_rules_match`, `xl_dom_extract_meta`, `xl_dom_query_selector_all`, `xl_css_filter_media`, `xl_layout_table_pos_z`, `xeno_media_xmt1`, `xl_paint_text_aa`, `xl_paint_box_shadow`, `xl_layout_paint_dirty`, **`xl_layout_grid`**, **`xl_paint_svg_path`**, **`xl_layout_transform`**, **`xl_glyph_cache_draw_text`**, **`xeno_media_xmd1`**, **`xl_paint_gradient_v_dithered`**, **`xl_paint_resample_lanczos2`**.
+
+Mesures clés des **7 nouveaux kernels `v11.0`** (source : rapport `xl-engine-v11` board `#89`, `9034bb3`) :
+
+| # | Kernel | GCC 15.2 `-O3` | FTLC `0.4.28 -O3` | FTLC `0.4.28 -O1 -fsanitize=undefined` |
+|---:|---|---:|---:|---:|
+| 25 | **`xl_layout_grid`** (`#106`) | `12.762 ms` (`16 ops/ms`) | `4.443 ms` (`45 ops/ms`) | `8.011 ms` (`25 ops/ms`) |
+| 26 | **`xl_paint_svg_path`** (`#109`) | `10.834 ms` (`2 ops/ms`) | `16.177 ms` (`1 ops/ms`) | `25.192 ms` (`1 ops/ms`) |
+| 27 | **`xl_layout_transform`** (`#112`) | `12.589 ms` (`16 ops/ms`) | `1.904 ms` (`105 ops/ms`) | `5.059 ms` (`40 ops/ms`) |
+| 28 | **`xl_glyph_cache_draw_text`** (`#343`) | `15.552 ms` (`488.7 kglyph/s`) | `11.907 ms` (`638.3 kglyph/s`) | `23.323 ms` (`325.9 kglyph/s`) |
+| 29 | **`xeno_media_xmd1`** (`#344`) | `27.632 ms` (`135.7 MB/s`) | `29.612 ms` (`126.6 MB/s`) | `48.393 ms` (`77.5 MB/s`) |
+| 30 | **`xl_paint_gradient_v_dithered`** (`#353`) | `116.957 ms` (`218.9 Mpx/s`) | `72.757 ms` (`351.9 Mpx/s`) | `140.166 ms` (`182.6 Mpx/s`) |
+| 31 | **`xl_paint_resample_lanczos2`** (`#354`) | `33.320 ms` (`16.6 Mpx/s`) | `31.288 ms` (`17.7 Mpx/s`) | `89.280 ms` (`6.2 Mpx/s`) |
+
+*(Gain cache glyphes vs `xl_paint_text_aa` dans le même run : `39.8 kglyph/s` GCC / `49.0 kglyph/s` FTLC → **`12.3×` GCC / `13.0×` FTLC**.)*
+
+### 4. Qualité vérifiée (`xl-engine-v11` `9034bb3`)
+- `pytest tests/test_xl_v11_engine.py tests/test_xl_v9_engine.py -q` : **`28 passed in 1.02s`** (exit 0).
+- `ruff check xeno_offline_reader.py tests/test_xl_v11_engine.py` : `All checks passed!`.
+- `mypy --explicit-package-bases --ignore-missing-imports --no-error-summary xeno_offline_reader.py` : 0 erreur (Win & `--platform linux`).
+- Symboles exportés vérifiés par `objdump -p` (24 kernels antérieurs préservés + nouveaux symboles dans `xl_css.dll`/`xl_layout.dll`/`xl_paint.dll`/`xeno_media.dll`).

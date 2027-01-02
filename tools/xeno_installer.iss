@@ -4,7 +4,7 @@
 ;   iscc tools\xeno_installer.iss
 
 #define MyAppName "XENO-Browser"
-#define MyAppVersion "10.0.0"
+#define MyAppVersion "11.0.0"
 #define MyAppPublisher "XENO Ecosystem"
 #define MyAppURL "https://github.com/bahira/xeno-browser"
 #define MyAppExeName "xeno-browser-windows-x64.exe"
