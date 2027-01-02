@@ -100,7 +100,10 @@
     "xeno_smart_ux.py",
     "xeno_sqlite_store.py",
     "xeno_sync_v3.py",
-    "xeno_diagnostics_export.py"
+    "xeno_diagnostics_export.py",
+    "xeno_offline_reader.py",
+    "xeno_privacy_v9.py",
+    "xeno_host_dialogs.py"
   ],
   "v8_tests": [
     "tests/test_adblock_v2.py",
@@ -121,5 +124,12 @@
   ],
   "v82_tests": [
     "tests/test_v82_integration.py"
+  ],
+  "v9_tests": [
+    "tests/test_privacy_v9.py",
+    "tests/test_host_dialogs_and_ci.py",
+    "tests/test_xl_v9_engine.py",
+    "tests/test_v9_integration.py",
+    "tests/test_parity_contract.py"
   ]
 }

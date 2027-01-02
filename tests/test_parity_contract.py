@@ -20,11 +20,32 @@ def _read(rel_path: str) -> str:
 
 
 def test_parity_version_strings():
-    host_src = _read("xeno_native_host.py")
-    assert 'XENO_CURRENT_VERSION = "v8.2.0"' in host_src
+    import xeno_updater
 
-    rust_src = _read("native_host_rs/src/win32_shell.rs")
-    assert "v8.2.0" in rust_src
+    host_src = _read("xeno_native_host.py")
+    assert 'XENO_CURRENT_VERSION = "v9.0.0"' in host_src
+    assert xeno_updater.CURRENT_VERSION == "v9.0.0"
+
+    cargo_src = _read("native_host_rs/Cargo.toml")
+    assert 'version = "9.0.0"' in cargo_src
+
+    rust_main_src = _read("native_host_rs/src/main.rs")
+    assert 'SHELL_VERSION: &str = "v9.0.0"' in rust_main_src
+
+
+def test_parity_v9_privacy_defaults():
+    store_src = _read("native_host_rs/src/store.rs")
+    assert "DEFAULT_COOKIE_AUTO_REJECT: bool = true;" in store_src
+    assert "DEFAULT_FINGERPRINT_GUARD: bool = false;" in store_src
+    assert host.DEFAULT_COOKIE_AUTO_REJECT is True
+    assert host.DEFAULT_FINGERPRINT_GUARD is False
+
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        defaults = host.load_host_prefs(td)
+    assert defaults["cookie_auto_reject"] is True
+    assert defaults["fingerprint_guard"] is False
 
 
 def test_parity_shared_default_search_bangs():

@@ -56,7 +56,7 @@ except Exception:
 try:
     from xeno_updater import CURRENT_VERSION as XENO_CURRENT_VERSION
 except Exception:
-    XENO_CURRENT_VERSION = "v8.2.0"
+    XENO_CURRENT_VERSION = "v9.0.0"
 
 try:
     from xeno_power_features import (
@@ -169,6 +169,86 @@ try:
 except Exception:
     _VaultSessionLockCls = None  # type: ignore[assignment,misc]
 
+try:
+    from xeno_host_dialogs import (
+        build_offline_error_html as _hd_build_offline_error_html,
+        download_progress_pct as _hd_download_progress_pct,
+        format_diagnostics_gui_summary_html as _hd_format_diagnostics_gui_summary_html,
+        format_diagnostics_gui_summary_text as _hd_format_diagnostics_gui_summary_text,
+        format_download_row as _hd_format_download_row,
+        format_integrity_report_html as _hd_format_integrity_report_html,
+        format_integrity_report_text as _hd_format_integrity_report_text,
+        format_privacy_toggles_html as _hd_format_privacy_toggles_html,
+        format_privacy_toggles_text as _hd_format_privacy_toggles_text,
+        format_shortcuts_help_text as _hd_format_shortcuts_help_text,
+        format_site_info_text as _hd_format_site_info_text,
+        format_site_storage_report_html as _hd_format_site_storage_report_html,
+        format_site_storage_report_text as _hd_format_site_storage_report_text,
+        format_tab_badge as _hd_format_tab_badge,
+        format_tls_certificate_report_html as _hd_format_tls_certificate_report_html,
+        format_tls_certificate_report_text as _hd_format_tls_certificate_report_text,
+        format_zoom_badge as _hd_format_zoom_badge,
+        safe_byte_count as _hd_safe_byte_count,
+    )
+except Exception:
+    _hd_build_offline_error_html = None  # type: ignore[assignment]
+    _hd_download_progress_pct = None  # type: ignore[assignment]
+    _hd_format_diagnostics_gui_summary_html = None  # type: ignore[assignment]
+    _hd_format_diagnostics_gui_summary_text = None  # type: ignore[assignment]
+    _hd_format_download_row = None  # type: ignore[assignment]
+    _hd_format_integrity_report_html = None  # type: ignore[assignment]
+    _hd_format_integrity_report_text = None  # type: ignore[assignment]
+    _hd_format_privacy_toggles_html = None  # type: ignore[assignment]
+    _hd_format_privacy_toggles_text = None  # type: ignore[assignment]
+    _hd_format_shortcuts_help_text = None  # type: ignore[assignment]
+    _hd_format_site_info_text = None  # type: ignore[assignment]
+    _hd_format_site_storage_report_html = None  # type: ignore[assignment]
+    _hd_format_site_storage_report_text = None  # type: ignore[assignment]
+    _hd_format_tab_badge = None  # type: ignore[assignment]
+    _hd_format_tls_certificate_report_html = None  # type: ignore[assignment]
+    _hd_format_tls_certificate_report_text = None  # type: ignore[assignment]
+    _hd_format_zoom_badge = None  # type: ignore[assignment]
+    _hd_safe_byte_count = None  # type: ignore[assignment]
+
+try:
+    from xeno_privacy_v9 import (
+        BurnOnCloseRegistry as _BurnOnCloseRegistryCls,
+        build_cookie_auto_reject_js as _pv9_build_cookie_auto_reject_js,
+        build_fingerprint_guard_js as _pv9_build_fingerprint_guard_js,
+        build_storage_inspect_js as _pv9_build_storage_inspect_js,
+        build_storage_purge_js as _pv9_build_storage_purge_js,
+        generate_integrity_manifest as _pv9_generate_integrity_manifest,
+        get_process_gui_resources as _pv9_get_process_gui_resources,
+        inspect_tls_certificate as _pv9_inspect_tls_certificate,
+        validate_storage_origin as _pv9_validate_storage_origin,
+        verify_integrity_manifest as _pv9_verify_integrity_manifest,
+    )
+except Exception:
+    _BurnOnCloseRegistryCls = None  # type: ignore[assignment,misc]
+    _pv9_build_cookie_auto_reject_js = None  # type: ignore[assignment]
+    _pv9_build_fingerprint_guard_js = None  # type: ignore[assignment]
+    _pv9_build_storage_inspect_js = None  # type: ignore[assignment]
+    _pv9_build_storage_purge_js = None  # type: ignore[assignment]
+    _pv9_generate_integrity_manifest = None  # type: ignore[assignment]
+    _pv9_get_process_gui_resources = None  # type: ignore[assignment]
+    _pv9_inspect_tls_certificate = None  # type: ignore[assignment]
+    _pv9_validate_storage_origin = None  # type: ignore[assignment]
+    _pv9_verify_integrity_manifest = None  # type: ignore[assignment]
+
+try:
+    from xeno_offline_reader import (
+        OfflineReader as _OfflineReaderCls,
+        list_cached_urls as _or_list_cached_urls,
+        render_offline_page as _or_render_offline_page,
+    )
+except Exception:
+    _OfflineReaderCls = None  # type: ignore[assignment,misc]
+    _or_list_cached_urls = None  # type: ignore[assignment]
+    _or_render_offline_page = None  # type: ignore[assignment]
+
+DEFAULT_FINGERPRINT_GUARD: bool = False  # #265 strictly opt-in
+DEFAULT_COOKIE_AUTO_REJECT: bool = True  # #273 strictly reject-only
+
 
 AUTO_SLEEP_CHOICES: Tuple[int, ...] = (5, 10, 15, 30, 0)  # 0 = Off
 WORKSPACE_ICONS: Dict[str, str] = {"perso": "ws_perso", "travail": "ws_travail", "dev": "ws_dev"}
@@ -264,6 +344,8 @@ def build_offline_error_html(url: str, error_status: str = "") -> str:
 
     The URL and status are HTML-escaped; the retry link only targets http(s) URLs.
     """
+    if _hd_build_offline_error_html is not None:
+        return _hd_build_offline_error_html(url, error_status)
     import html as _html
 
     safe_url = _html.escape(str(url or ""), quote=True)
@@ -628,8 +710,16 @@ def render_diagnostics_page(info: Optional[Mapping[str, Any]] = None) -> str:
             "version": XENO_CURRENT_VERSION,
             "platform": sys.platform,
             "python": sys.version.split()[0],
+            "gui_resources": collect_gui_resources(),
         }
     )
+    gui_res = payload.get("gui_resources")
+    if isinstance(gui_res, Mapping) and _hd_format_diagnostics_gui_summary_html is not None:
+        try:
+            display_info = {k: v for k, v in payload.items() if k != "gui_resources"}
+            return _hd_format_diagnostics_gui_summary_html(display_info, gui_res)
+        except Exception:
+            pass
     if _ux_build_diagnostics_html is not None:
         try:
             return _ux_build_diagnostics_html(payload)
@@ -648,6 +738,290 @@ def render_diagnostics_page(info: Optional[Mapping[str, Any]] = None) -> str:
         "<body style='background:#06070a;color:#ece6da;font-family:system-ui'>"
         f"<h1>xeno://diagnostics</h1><table>{rows}</table></body></html>"
     )
+
+
+# ---------------------------------------------------------------------------
+# v9.0.0 Privacy, Integrity, GUI Metrics & P4 Offline Reader Helpers
+# ---------------------------------------------------------------------------
+
+
+def build_site_storage_inspect_script(origin: Optional[str] = None) -> str:
+    """Build a JS snippet to inspect site storage metadata safely (#69)."""
+    if origin is not None and _pv9_validate_storage_origin is not None:
+        origin = _pv9_validate_storage_origin(origin)
+    if _pv9_build_storage_inspect_js is not None:
+        return _pv9_build_storage_inspect_js(origin)
+    return "(() => ({ ok: false, reason: 'unavailable' }))()"
+
+
+def build_site_storage_purge_script(
+    origin: str,
+    *,
+    include_indexeddb: bool = True,
+    include_caches: bool = True,
+) -> str:
+    """Build a JS snippet that purges site storage strictly for matching ``origin`` (#69)."""
+    if _pv9_build_storage_purge_js is not None:
+        return _pv9_build_storage_purge_js(
+            origin,
+            include_indexeddb=include_indexeddb,
+            include_caches=include_caches,
+        )
+    raise RuntimeError("xeno_privacy_v9 module unavailable")
+
+
+def render_site_storage_report(
+    origin: str,
+    snapshot: Mapping[str, Any],
+    purged: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, str]:
+    """Format site storage inspection/purge report as text and CSP-locked HTML (#69)."""
+    if _hd_format_site_storage_report_text is not None and _hd_format_site_storage_report_html is not None:
+        return {
+            "text": _hd_format_site_storage_report_text(origin, snapshot, purged),
+            "html": _hd_format_site_storage_report_html(origin, snapshot, purged),
+        }
+    return {"text": f"Site storage for {origin}: {dict(snapshot)}", "html": build_offline_error_html(origin, "Formatter unavailable")}
+
+
+def inspect_site_tls_certificate(
+    url_or_host: str,
+    *,
+    port: int = 443,
+    timeout: float = 5.0,
+) -> Dict[str, Any]:
+    """Inspect a remote server's TLS certificate via stdlib ssl/socket (#71)."""
+    if _pv9_inspect_tls_certificate is not None:
+        return _pv9_inspect_tls_certificate(url_or_host, port=port, timeout=timeout)
+    return {
+        "host": str(url_or_host or ""),
+        "port": port,
+        "subject": {},
+        "issuer": {},
+        "san": [],
+        "not_before": None,
+        "not_after": None,
+        "days_remaining": None,
+        "protocol": None,
+        "cipher": None,
+        "expired": None,
+        "self_signed_hint": None,
+        "error": "xeno_privacy_v9 module unavailable",
+    }
+
+
+def render_tls_certificate_report(cert: Mapping[str, Any]) -> Dict[str, str]:
+    """Format TLS certificate inspection report as text and CSP-locked HTML (#71)."""
+    if _hd_format_tls_certificate_report_text is not None and _hd_format_tls_certificate_report_html is not None:
+        return {
+            "text": _hd_format_tls_certificate_report_text(cert),
+            "html": _hd_format_tls_certificate_report_html(cert),
+        }
+    return {"text": f"TLS certificate: {dict(cert)}", "html": ""}
+
+
+def build_fingerprint_guard_script(enabled: bool = DEFAULT_FINGERPRINT_GUARD) -> str:
+    """Build opt-in JS fingerprint guard snippet (#265; default OFF)."""
+    if _pv9_build_fingerprint_guard_js is not None:
+        return _pv9_build_fingerprint_guard_js(bool(enabled))
+    return "(() => {})()"
+
+
+def build_cookie_auto_reject_script(enabled: bool = DEFAULT_COOKIE_AUTO_REJECT) -> str:
+    """Build strictly reject-only cookie banner auto-reject JS (#273; default ON)."""
+    if _pv9_build_cookie_auto_reject_js is not None:
+        return _pv9_build_cookie_auto_reject_js(bool(enabled))
+    return "(() => {})()"
+
+
+def render_privacy_toggles_report(
+    prefs: Mapping[str, Any],
+    *,
+    ephemeral: bool = False,
+    burn_targets: int = 0,
+) -> Dict[str, str]:
+    """Format v9.0 privacy toggles summary as text and CSP-locked HTML (#265/#273/#277)."""
+    if _hd_format_privacy_toggles_text is not None and _hd_format_privacy_toggles_html is not None:
+        return {
+            "text": _hd_format_privacy_toggles_text(prefs, ephemeral=ephemeral, burn_targets=burn_targets),
+            "html": _hd_format_privacy_toggles_html(prefs, ephemeral=ephemeral, burn_targets=burn_targets),
+        }
+    return {"text": f"Privacy toggles: {dict(prefs)}", "html": ""}
+
+
+def create_burn_on_close_registry(allowed_base: Optional[str] = None) -> Any:
+    """Create a BurnOnCloseRegistry scoped to ``allowed_base`` (#277)."""
+    if _BurnOnCloseRegistryCls is None:
+        return None
+    return _BurnOnCloseRegistryCls(allowed_base=allowed_base)
+
+
+def generate_host_integrity_manifest(
+    paths: Sequence[str],
+    base_dir: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Generate a SHA-256 integrity manifest for host DLLs/modules (#278)."""
+    if _pv9_generate_integrity_manifest is None:
+        raise RuntimeError("xeno_privacy_v9 module unavailable")
+    return _pv9_generate_integrity_manifest(paths, base_dir=base_dir)
+
+
+def verify_host_integrity_manifest(
+    manifest: Mapping[str, Any],
+    base_dir: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Verify host DLLs/modules against a SHA-256 integrity manifest (#278)."""
+    if _pv9_verify_integrity_manifest is None:
+        return {
+            "ok": False,
+            "verified": [],
+            "missing": [],
+            "tampered": [],
+            "errors": ["xeno_privacy_v9 module unavailable"],
+        }
+    return _pv9_verify_integrity_manifest(manifest, base_dir=base_dir)
+
+
+def render_integrity_report(result: Mapping[str, Any]) -> Dict[str, str]:
+    """Format integrity verification report as text and CSP-locked HTML (#278)."""
+    if _hd_format_integrity_report_text is not None and _hd_format_integrity_report_html is not None:
+        return {
+            "text": _hd_format_integrity_report_text(result),
+            "html": _hd_format_integrity_report_html(result),
+        }
+    return {"text": f"Integrity: {dict(result)}", "html": ""}
+
+
+def collect_gui_resources(pid: Optional[int] = None) -> Dict[str, Any]:
+    """Query Win32 GDI/USER handle counts via user32.GetGuiResources (#285)."""
+    if _pv9_get_process_gui_resources is not None:
+        return dict(_pv9_get_process_gui_resources(pid=pid))
+    return {"gdi_objects": 0, "user_objects": 0, "supported": False}
+
+
+def render_diagnostics_gui_report(
+    info: Mapping[str, Any],
+    gui_resources: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, str]:
+    """Format diagnostics & Win32 GDI/USER handle summary as text and HTML (#285)."""
+    redacted_info = _redact_diagnostics_value(dict(info))
+    res = dict(gui_resources) if gui_resources is not None else collect_gui_resources()
+    if _hd_format_diagnostics_gui_summary_text is not None and _hd_format_diagnostics_gui_summary_html is not None:
+        return {
+            "text": _hd_format_diagnostics_gui_summary_text(redacted_info, res),
+            "html": _hd_format_diagnostics_gui_summary_html(redacted_info, res),
+        }
+    return {"text": str(redacted_info), "html": render_diagnostics_page(redacted_info)}
+
+
+def _default_offline_vault_path(profile_dir: str) -> str:
+    """Locate the canonical XVMMmapVault backing file inside ``profile_dir``."""
+    nested = os.path.join(profile_dir, "XVMVault", "xvm_vault.mmap")
+    if os.path.isfile(nested):
+        return nested
+    flat = os.path.join(profile_dir, "xvm_vault.mmap")
+    if os.path.isfile(flat):
+        return flat
+    return nested
+
+
+def list_offline_reader_urls(vault_or_path: Any) -> List[str]:
+    """List sorted cached URLs available to the P4 offline reader (#57)."""
+    if vault_or_path is None or _or_list_cached_urls is None:
+        return []
+    if isinstance(vault_or_path, str):
+        if not os.path.isfile(vault_or_path) or _OfflineReaderCls is None:
+            return []
+        reader = _OfflineReaderCls(vault_or_path)
+        try:
+            return list(reader.list_urls())
+        finally:
+            reader.close()
+    try:
+        return list(_or_list_cached_urls(vault_or_path))
+    except Exception:
+        return []
+
+
+def render_offline_reader_view(
+    url: str,
+    *,
+    vault_or_path: Any = None,
+    width: int = 800,
+    height: int = 600,
+    emit_png: bool = False,
+) -> Dict[str, Any]:
+    """Render a cached page via XL-Engine P4 offline reader, falling back cleanly (#57).
+
+    In Rust xeno-shell this view is bound to ``Ctrl+Alt+R``. Python preserves
+    ``Ctrl+Alt+*`` rejection inside :func:`match_shortcut` for French AZERTY AltGr safety.
+    """
+    clean_url = str(url or "").strip()
+    if vault_or_path is None or _or_render_offline_page is None:
+        reason = "offline_reader_unavailable" if _or_render_offline_page is None else "no_vault"
+        return {
+            "ok": False,
+            "url": clean_url,
+            "fallback": True,
+            "backend": "fallback",
+            "safe_html": build_offline_error_html(clean_url, reason),
+            "error": reason,
+        }
+    if isinstance(vault_or_path, str):
+        if not os.path.isfile(vault_or_path):
+            return {
+                "ok": False,
+                "url": clean_url,
+                "fallback": True,
+                "backend": "fallback",
+                "safe_html": build_offline_error_html(clean_url, "vault_missing"),
+                "error": "vault_missing",
+            }
+        if _OfflineReaderCls is None:
+            return {
+                "ok": False,
+                "url": clean_url,
+                "fallback": True,
+                "backend": "fallback",
+                "safe_html": build_offline_error_html(clean_url, "offline_reader_unavailable"),
+                "error": "offline_reader_unavailable",
+            }
+        reader = _OfflineReaderCls(vault_or_path)
+        try:
+            res = reader.render(clean_url, width=width, height=height, emit_png=emit_png)
+        finally:
+            reader.close()
+    else:
+        try:
+            res = _or_render_offline_page(
+                vault_or_path,
+                clean_url,
+                width=width,
+                height=height,
+                emit_png=emit_png,
+            )
+        except Exception as exc:
+            return {
+                "ok": False,
+                "url": clean_url,
+                "fallback": True,
+                "backend": "fallback",
+                "safe_html": build_offline_error_html(clean_url, str(exc)),
+                "error": str(exc),
+            }
+    if getattr(res, "ok", False):
+        payload = res.to_dict(include_binary=emit_png)
+        payload["fallback"] = False
+        return payload
+    err = str(getattr(res, "error", None) or "not_found")
+    return {
+        "ok": False,
+        "url": clean_url,
+        "fallback": True,
+        "backend": "fallback",
+        "safe_html": build_offline_error_html(clean_url, err),
+        "error": err,
+    }
 
 
 def inspect_host_download(path: str, mime_type: str = "") -> Dict[str, Any]:
@@ -687,6 +1061,8 @@ def normalize_nav_url_with_meta(
         return "xeno://newtab", []
     if s.lower().startswith("xeno://diagnostics"):
         return "xeno://diagnostics", []
+    if s.lower().startswith("xeno://offline"):
+        return "xeno://offline", []
     engine = bangs_engine if bangs_engine is not None else _DEFAULT_BANGS_ENGINE
     if engine is not None and "!" in s and not s.startswith(("http://", "https://")):
         try:
@@ -885,6 +1261,8 @@ def resolve_doh_preset(preset: str) -> str:
 
 def format_zoom_badge(zoom: float) -> str:
     """Return a compact omnibox zoom badge (e.g. '110%') when zoom != 1.0, else ''."""
+    if _hd_format_zoom_badge is not None:
+        return _hd_format_zoom_badge(zoom)
     try:
         z = float(zoom)
     except (TypeError, ValueError):
@@ -1298,6 +1676,8 @@ def should_index_tab(
 
 def safe_byte_count(val: Any) -> int:
     """Convert potentially None/invalid WebView2 byte counters to a non-negative int."""
+    if _hd_safe_byte_count is not None:
+        return _hd_safe_byte_count(val)
     if val is None or isinstance(val, bool):
         return 0
     try:
@@ -1309,6 +1689,8 @@ def safe_byte_count(val: Any) -> int:
 
 def download_progress_pct(bytes_received: Any, bytes_total: Any) -> Optional[int]:
     """Return clamped 0..100 integer progress percentage, or None when total is unknown."""
+    if _hd_download_progress_pct is not None:
+        return _hd_download_progress_pct(bytes_received, bytes_total)
     total = safe_byte_count(bytes_total)
     if total <= 0:
         return None
@@ -1318,6 +1700,8 @@ def download_progress_pct(bytes_received: Any, bytes_total: Any) -> Optional[int
 
 def format_download_row(entry: Dict[str, Any]) -> str:
     """Format a download store record for display in the Downloads dialog."""
+    if _hd_format_download_row is not None:
+        return _hd_format_download_row(entry)
     state = str(entry.get("state") or "")[:11]
     recv = safe_byte_count(entry.get("bytes_received"))
     total = safe_byte_count(entry.get("bytes_total"))
@@ -1497,6 +1881,8 @@ def filter_session_tabs(
 
 def format_tab_badge(private: bool = False, muted: bool = False, pinned: bool = False) -> str:
     """Compose tab indicator badges so pinned, private, and muted never hide each other."""
+    if _hd_format_tab_badge is not None:
+        return _hd_format_tab_badge(private=private, muted=muted, pinned=pinned)
     parts: List[str] = []
     if pinned:
         parts.append("📌")
@@ -1720,6 +2106,8 @@ def load_host_prefs(base_profile_dir: str) -> Dict[str, Any]:
         "strip_tracking_params": True,
         "force_dark_origins": [],
         "mute_background_tabs": False,
+        "fingerprint_guard": DEFAULT_FINGERPRINT_GUARD,
+        "cookie_auto_reject": DEFAULT_COOKIE_AUTO_REJECT,
         "custom_workspaces": [],
         "doh_preset": "off",
     }
@@ -1741,6 +2129,10 @@ def load_host_prefs(base_profile_dir: str) -> Dict[str, Any]:
             out["strip_tracking_params"] = data["strip_tracking_params"]
         if isinstance(data.get("mute_background_tabs"), bool):
             out["mute_background_tabs"] = data["mute_background_tabs"]
+        if isinstance(data.get("fingerprint_guard"), bool):
+            out["fingerprint_guard"] = data["fingerprint_guard"]
+        if isinstance(data.get("cookie_auto_reject"), bool):
+            out["cookie_auto_reject"] = data["cookie_auto_reject"]
         if isinstance(data.get("force_dark_origins"), list):
             out["force_dark_origins"] = [
                 str(o).strip() for o in data["force_dark_origins"] if isinstance(o, str) and str(o).strip()
@@ -1988,6 +2380,9 @@ PALETTE_COMMANDS: List[Dict[str, str]] = [
     {"kind": "cmd", "id": "export_diagnostics", "label": "📦 Export Anonymized Diagnostics (.zip)", "keywords": "diagnostics export zip support bundle anonymized logs"},
     {"kind": "cmd", "id": "manage_workspaces", "label": "🗂 Manage Custom Workspaces (Add / Rename)", "keywords": "workspace custom add rename create manage"},
     {"kind": "cmd", "id": "dev_tools", "label": "🧰 Offline Dev Tools (JWT / Base64 / JSON / XML)", "keywords": "devtools jwt base64 json xml format decode encode"},
+    {"kind": "cmd", "id": "offline_reader", "label": "📖 Offline Vault Reader (P4 XL-Engine · xeno://offline · Rust Ctrl+Alt+R)", "keywords": "offline reader vault xl cache p4 ctrl+alt+r"},
+    {"kind": "cmd", "id": "verify_integrity", "label": "🔐 Verify Host DLL/Module Integrity (SHA-256)", "keywords": "integrity sha256 manifest verify dll security"},
+    {"kind": "cmd", "id": "privacy_summary", "label": "🛡 Privacy & Shield Toggles Summary", "keywords": "privacy cookie fingerprint burn ephemeral summary"},
 ]
 
 
@@ -2282,6 +2677,12 @@ def _run_unified_win32_host_sta(
             adblock_engine = _AdblockEngineCls(state_path=os.path.join(profile_dir, "adblock_v2.json"))
         except Exception as exc:
             print(f"[xeno-host] AdblockEngine v2 init error: {exc}", flush=True)
+
+    burn_registry: Any = None
+    try:
+        burn_registry = create_burn_on_close_registry()
+    except Exception as exc:
+        print(f"[xeno-host] BurnOnCloseRegistry init error: {exc}", flush=True)
 
     reading_list_store: Any = (
         _ReadingListStoreCls(storage_path=os.path.join(profile_dir, "reading_list.json"))
@@ -3094,6 +3495,8 @@ def _run_unified_win32_host_sta(
     force_dark_origins: set[str] = set(host_prefs.get("force_dark_origins") or [])
     strip_trackers_enabled = [bool(host_prefs.get("strip_tracking_params", True))]
     mute_background_tabs_enabled = [bool(host_prefs.get("mute_background_tabs", False))]
+    fingerprint_guard_enabled = [bool(host_prefs.get("fingerprint_guard", DEFAULT_FINGERPRINT_GUARD))]
+    cookie_auto_reject_enabled = [bool(host_prefs.get("cookie_auto_reject", DEFAULT_COOKIE_AUTO_REJECT))]
     security_headers_by_origin: Dict[str, Dict[str, str]] = {}
     vault_totp_secrets: Dict[str, str] = {}
     split_wv_holder: Dict[str, Any] = {"wv": None, "ws": None}
@@ -3398,10 +3801,13 @@ def _run_unified_win32_host_sta(
             "trackers_stripped_total": int(tracker_stripped_total[0]),
             "strip_tracking_params": bool(strip_trackers_enabled[0]),
             "mute_background_tabs": bool(mute_background_tabs_enabled[0]),
+            "fingerprint_guard": bool(fingerprint_guard_enabled[0]),
+            "cookie_auto_reject": bool(cookie_auto_reject_enabled[0]),
             "auto_sleep_minutes": int(host_prefs.get("auto_sleep_minutes", 10)),
             "force_dark_origins": len(force_dark_origins),
             "profile_dir": profile_dir,
             "dpi_scale": round(float(dpi_scale), 2),
+            "gui_resources": collect_gui_resources(),
         }
         return render_diagnostics_page(info_map)
 
@@ -5105,6 +5511,20 @@ def _run_unified_win32_host_sta(
                         except Exception:
                             pass
                         try:
+                            if cookie_auto_reject_enabled[0]:
+                                core.AddScriptToExecuteOnDocumentCreatedAsync(
+                                    build_cookie_auto_reject_script(True)
+                                )
+                        except Exception:
+                            pass
+                        try:
+                            if fingerprint_guard_enabled[0]:
+                                core.AddScriptToExecuteOnDocumentCreatedAsync(
+                                    build_fingerprint_guard_script(True)
+                                )
+                        except Exception:
+                            pass
+                        try:
                             dl_dir = os.path.join(profile_dir, "downloads")
                             if daily is not None:
                                 dl_dir = str(daily.get_setting("download_dir") or "") or dl_dir
@@ -5233,7 +5653,17 @@ def _run_unified_win32_host_sta(
                                     ):
                                         tab["_err_page_for"] = target_url
                                         try:
-                                            core.NavigateToString(build_offline_error_html(target_url, err_status))
+                                            _off_res = render_offline_reader_view(
+                                                target_url,
+                                                vault_or_path=_default_offline_vault_path(profile_dir),
+                                                emit_png=False,
+                                            )
+                                            _err_html = (
+                                                str(_off_res.get("safe_html") or "")
+                                                if _off_res.get("ok")
+                                                else build_offline_error_html(target_url, err_status)
+                                            )
+                                            core.NavigateToString(_err_html)
                                         except Exception as err_exc:
                                             print(f"[xeno-host] error page failed: {err_exc}", flush=True)
                                         return
@@ -5801,6 +6231,32 @@ def _run_unified_win32_host_sta(
             try:
                 if cur["wv"] is not None and cur["wv"].CoreWebView2 is not None:
                     cur["wv"].CoreWebView2.NavigateToString(_build_current_diagnostics_html())
+            except Exception:
+                pass
+            return
+        if u.lower().startswith("xeno://offline"):
+            cur = tlist[_cur_idx()]
+            cur["last_active_ts"] = time.time()
+            cur["url"] = "xeno://offline"
+            cur["title"] = "XENO — Offline Reader"
+            cur["_err_page_for"] = ""
+            url_box.Text = "xeno://offline"
+            _update_lock("xeno://offline")
+            _update_star_btn("xeno://offline")
+            if cur.get("sleeping"):
+                wake_tab(cur, current_ws[0])
+                return
+            try:
+                if cur["wv"] is not None and cur["wv"].CoreWebView2 is not None:
+                    _q_off = urllib.parse.parse_qs(urllib.parse.urlparse(u).query).get("url", [""])[0]
+                    _off_view = render_offline_reader_view(
+                        _q_off,
+                        vault_or_path=_default_offline_vault_path(profile_dir),
+                        emit_png=False,
+                    )
+                    cur["wv"].CoreWebView2.NavigateToString(
+                        str(_off_view.get("safe_html") or build_offline_error_html(_q_off, "not_found"))
+                    )
             except Exception:
                 pass
             return
@@ -6398,6 +6854,12 @@ def _run_unified_win32_host_sta(
                     open_workspaces_dialog()
                 elif cid == "dev_tools":
                     open_dev_tools_dialog()
+                elif cid == "offline_reader":
+                    open_offline_reader_dialog()
+                elif cid == "verify_integrity":
+                    verify_integrity_interactive()
+                elif cid == "privacy_summary":
+                    open_privacy_summary_dialog()
                 elif cid and cid.startswith("ws_"):
                     switch_workspace(cid[3:])
 
@@ -6495,6 +6957,89 @@ def _run_unified_win32_host_sta(
                     core.ExecuteScriptAsync(_pf_build_force_dark_toggle_js(enabled))
                 except Exception:
                     pass
+
+    def open_offline_reader_dialog(_s: Any = None, _e: Any = None) -> None:
+        vault_path = _default_offline_vault_path(profile_dir)
+        cached_urls = list_offline_reader_urls(vault_path)
+        if not cached_urls:
+            MessageBox.Show(
+                f"No cached pages found in XVM vault:\n{vault_path}",
+                "XENO Offline Reader (P4 XL-Engine)",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information,
+            )
+            return
+        d = _dialog_form("XENO Offline Vault Reader (P4 XL-Engine)", 680, 420)
+        lb = ListBox()
+        lb.Dock = DockStyle.Fill
+        lb.BackColor = c_bg
+        lb.ForeColor = c_text
+        lb.Font = f_mono
+        lb.BorderStyle = BorderStyle.FixedSingle
+        for cu in cached_urls:
+            lb.Items.Add(cu)
+        if lb.Items.Count > 0:
+            lb.SelectedIndex = 0
+        bot = Panel()
+        bot.Dock = DockStyle.Bottom
+        bot.Height = px(44)
+
+        def _open_selected(_s2: Any = None, _e2: Any = None) -> None:
+            sel = lb.SelectedIndex
+            if not (0 <= sel < len(cached_urls)):
+                return
+            target_u = cached_urls[sel]
+            view = render_offline_reader_view(target_u, vault_or_path=vault_path, emit_png=False)
+            d.Close()
+            core = _active_core()
+            if core is not None:
+                try:
+                    core.NavigateToString(str(view.get("safe_html") or build_offline_error_html(target_u, "not_found")))
+                except Exception:
+                    pass
+
+        b_op = make_btn("Open Cached Page", 150, fg=c_emerald, height=30)
+        b_op.SetBounds(px(10), px(7), px(150), px(30))
+        b_op.Click += _open_selected
+        b_cl = make_btn("Close", 90, fg=c_muted, height=30)
+        b_cl.SetBounds(px(570), px(7), px(90), px(30))
+        b_cl.Click += lambda _s2, _e2: d.Close()
+        bot.Controls.Add(b_op)
+        bot.Controls.Add(b_cl)
+        d.CancelButton = b_cl
+        lb.DoubleClick += _open_selected
+        d.Controls.Add(lb)
+        d.Controls.Add(bot)
+        d.ShowDialog(form)
+
+    def verify_integrity_interactive(_s: Any = None, _e: Any = None) -> None:
+        app_root = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+        kdir = os.path.join(app_root, "kernels")
+        targets: List[str] = []
+        if os.path.isdir(kdir):
+            for fn in sorted(os.listdir(kdir)):
+                if fn.lower().endswith((".dll", ".so", ".dylib")):
+                    targets.append(os.path.join(kdir, fn))
+        if not targets:
+            MessageBox.Show("No kernel binaries found to verify.", "XENO Integrity", MessageBoxButtons.OK, MessageBoxIcon.Information)
+            return
+        try:
+            manifest = generate_host_integrity_manifest(targets, base_dir=app_root)
+            result = verify_host_integrity_manifest(manifest, base_dir=app_root)
+            report = render_integrity_report(result)
+            MessageBox.Show(
+                report["text"],
+                "XENO Integrity Verification (SHA-256)",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information if result.get("ok") else MessageBoxIcon.Warning,
+            )
+        except Exception as exc:
+            MessageBox.Show(str(exc), "XENO Integrity Verification", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+
+    def open_privacy_summary_dialog(_s: Any = None, _e: Any = None) -> None:
+        burn_count = len(getattr(burn_registry, "registered", ())) if burn_registry is not None else 0
+        report = render_privacy_toggles_report(host_prefs, ephemeral=False, burn_targets=burn_count)
+        MessageBox.Show(report["text"], "XENO Privacy & Shield Summary", MessageBoxButtons.OK, MessageBoxIcon.Information)
 
     def export_diagnostics_interactive(_s: Any = None, _e: Any = None) -> None:
         if _diag_export_zip is None:
@@ -6773,7 +7318,7 @@ def _run_unified_win32_host_sta(
             force_dark=(orig in force_dark_origins),
             tracker_stripped=tracker_stripped_by_origin.get(orig, 0),
         )
-        d = _dialog_form("XENO Site Info & Shield", 460, 380)
+        d = _dialog_form("XENO Site Info & Shield", 460, 400)
         p_main = Panel()
         p_main.Dock = DockStyle.Fill
         p_main.Padding = Padding(px(14), px(12), px(14), px(12))
@@ -6808,13 +7353,21 @@ def _run_unified_win32_host_sta(
         lbl_stats.SetBounds(px(14), px(68), px(420), px(82))
         lbl_stats.Font = f_small
         lbl_stats.ForeColor = c_amber if homo_audit.get("suspicious") else c_muted
-        lbl_stats.Text = (
-            f"Ads/trackers blocked (site): {info['blocked_count']}  (total: {shield_blocked[0]})\n"
-            f"Tracking params stripped (site): {info['tracker_stripped']}  (total: {tracker_stripped_total[0]})\n"
-            f"Global Privacy Control: {'Sec-GPC: 1' if info['gpc_enabled'] else 'Off'}   ·   "
-            f"Zoom: {int(round(info['zoom'] * 100))}%"
-            f"{hdr_note}"
-        )
+        if _hd_format_site_info_text is not None:
+            lbl_stats.Text = _hd_format_site_info_text(
+                info,
+                sec_audit,
+                shield_blocked_total=int(shield_blocked[0]),
+                tracker_stripped_total=int(tracker_stripped_total[0]),
+            )
+        else:
+            lbl_stats.Text = (
+                f"Ads/trackers blocked (site): {info['blocked_count']}  (total: {shield_blocked[0]})\n"
+                f"Tracking params stripped (site): {info['tracker_stripped']}  (total: {tracker_stripped_total[0]})\n"
+                f"Global Privacy Control: {'Sec-GPC: 1' if info['gpc_enabled'] else 'Off'}   ·   "
+                f"Zoom: {int(round(info['zoom'] * 100))}%"
+                f"{hdr_note}"
+            )
 
         b_pause = make_btn(
             "Resume Shield" if info["adblock_paused"] else "Pause Shield",
@@ -6869,11 +7422,83 @@ def _run_unified_win32_host_sta(
 
         b_perms_open.Click += _open_perms_from_info
 
+        b_tls = make_btn("TLS Cert (#71)", 140, fg=c_emerald, height=30)
+        b_tls.SetBounds(px(14), px(246), px(140), px(30))
+
+        def _inspect_tls(_s2: Any = None, _e2: Any = None) -> None:
+            if not orig or not orig.lower().startswith("https://"):
+                MessageBox.Show("TLS inspection is available on https:// origins.", "XENO TLS Certificate", MessageBoxButtons.OK, MessageBoxIcon.Information)
+                return
+
+            def _tls_worker() -> None:
+                cert = inspect_site_tls_certificate(orig)
+                rep = render_tls_certificate_report(cert)
+                _ui_dispatch(
+                    form,
+                    lambda: MessageBox.Show(
+                        rep["text"],
+                        "XENO TLS Certificate Inspector",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Warning if cert.get("error") or cert.get("expired") else MessageBoxIcon.Information,
+                    ),
+                )
+
+            threading.Thread(target=_tls_worker, daemon=True).start()
+
+        b_tls.Click += _inspect_tls
+
+        b_storage = make_btn("Site Storage", 140, fg=c_amber, height=30)
+        b_storage.SetBounds(px(164), px(246), px(140), px(30))
+
+        def _inspect_storage(_s2: Any = None, _e2: Any = None) -> None:
+            core = _active_core()
+            if core is None or not orig or not orig.lower().startswith(("http://", "https://")):
+                MessageBox.Show("Site storage inspection requires an active http(s) tab.", "XENO Site Storage", MessageBoxButtons.OK, MessageBoxIcon.Information)
+                return
+            try:
+                js_insp = build_site_storage_inspect_script(orig)
+                task_s = core.ExecuteScriptAsync(js_insp)
+            except Exception as exc:
+                MessageBox.Show(str(exc), "XENO Site Storage", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+                return
+
+            def _on_storage(res_tk: Any) -> None:
+                try:
+                    snap = json.loads(str(res_tk.Result or "{}"))
+                    if not isinstance(snap, dict):
+                        snap = {"error": "Unexpected snapshot"}
+                except Exception as exc:
+                    snap = {"error": str(exc)}
+                rep = render_site_storage_report(orig, snap)
+
+                def _prompt_purge() -> None:
+                    ans = MessageBox.Show(
+                        rep["text"] + "\n\nPurge storage for this origin?",
+                        "XENO Site Storage Inspector",
+                        MessageBoxButtons.YesNo,
+                        MessageBoxIcon.Question,
+                    )
+                    if ans == DialogResult.Yes:
+                        try:
+                            core.ExecuteScriptAsync(build_site_storage_purge_script(orig))
+                        except Exception:
+                            pass
+
+                _ui_dispatch(form, _prompt_purge)
+
+            task_s.ContinueWith(System.Action[System.Threading.Tasks.Task[System.String]](_on_storage))
+
+        b_storage.Click += _inspect_storage
+
+        b_integrity = make_btn("Integrity", 118, fg=c_brass, height=30)
+        b_integrity.SetBounds(px(314), px(246), px(118), px(30))
+        b_integrity.Click += verify_integrity_interactive
+
         b_cl = make_btn("Close", 96, fg=c_muted, height=30)
-        b_cl.SetBounds(px(336), px(262), px(96), px(30))
+        b_cl.SetBounds(px(336), px(292), px(96), px(30))
         b_cl.Click += lambda _s2, _e2: d.Close()
         d.CancelButton = b_cl
-        for _ctrl_s in (lbl_conn, lbl_host, lbl_stats, b_pause, b_dark, b_zreset, b_qr, b_perms_open, b_cl):
+        for _ctrl_s in (lbl_conn, lbl_host, lbl_stats, b_pause, b_dark, b_zreset, b_qr, b_perms_open, b_tls, b_storage, b_integrity, b_cl):
             p_main.Controls.Add(_ctrl_s)
         d.ShowDialog(form)
 
@@ -7135,7 +7760,15 @@ def _run_unified_win32_host_sta(
             total_mb = _pf_estimate_tab_memory_mb(all_tab_dicts) if _pf_estimate_tab_memory_mb is not None else 0.0
             dups = _pf_find_duplicate_tabs(all_tab_dicts) if _pf_find_duplicate_tabs is not None else []
             dup_count = sum(max(0, len(g) - 1) for g in dups)
-            lbl_mem.Text = f"Tabs: {len(all_tab_dicts)}   ·   Est. RAM: {total_mb:.1f} MB   ·   Duplicate tabs: {dup_count}"
+            gui_res = collect_gui_resources()
+            if gui_res.get("supported"):
+                gui_txt = f"   ·   GDI: {gui_res['gdi_objects']}   ·   USER: {gui_res['user_objects']}"
+            else:
+                gui_txt = "   ·   GDI/USER: n/a"
+            lbl_mem.Text = (
+                f"Tabs: {len(all_tab_dicts)}   ·   Est. RAM: {total_mb:.1f} MB   ·   "
+                f"Duplicate tabs: {dup_count}{gui_txt}"
+            )
 
         def _dedupe(_s2: Any = None, _e2: Any = None) -> None:
             tl = _cur_tabs()
@@ -7239,25 +7872,28 @@ def _run_unified_win32_host_sta(
         tb.ForeColor = c_text
         tb.Font = f_mono
         tb.BorderStyle = BorderStyle.FixedSingle
-        lines_out: List[str] = []
-        for cat in _SHORTCUTS_CATALOG:
-            lines_out.append(f"=== {str(cat.get('category') or '').upper()} ===")
-            for item in cat.get("items") or []:
-                lines_out.append(f"  {str(item.get('keys') or ''):<22}  {item.get('action') or ''}")
-            lines_out.append("")
-        lines_out.append("=== V8.0 INTEGRATED HOST ===")
-        for ks, act_desc in (
-            ("Ctrl+Shift+D", "Toggle Force-Dark mode for current site"),
-            ("Ctrl+Shift+R", "Open Reading List"),
-            ("Ctrl+Shift+E", "Open Per-Domain Scratchpad Notes"),
-            ("Shift+Esc", "Open Tab Task Manager & Duplicates"),
-            ("Ctrl+Shift+S", "Capture Page Screenshot (PNG)"),
-            ("Ctrl+Shift+O", "Open Bookmark Folders Manager"),
-            ("Ctrl+Shift+V", "Paste-and-Go in Omnibox"),
-            ("Ctrl+/", "Show this Keyboard Shortcuts Cheat-Sheet"),
-        ):
-            lines_out.append(f"  {ks:<22}  {act_desc}")
-        tb.Text = "\r\n".join(lines_out)
+        if _hd_format_shortcuts_help_text is not None:
+            tb.Text = _hd_format_shortcuts_help_text(_SHORTCUTS_CATALOG)
+        else:
+            lines_out: List[str] = []
+            for cat in _SHORTCUTS_CATALOG:
+                lines_out.append(f"=== {str(cat.get('category') or '').upper()} ===")
+                for item in cat.get("items") or []:
+                    lines_out.append(f"  {str(item.get('keys') or ''):<22}  {item.get('action') or ''}")
+                lines_out.append("")
+            lines_out.append("=== V8.0 INTEGRATED HOST ===")
+            for ks, act_desc in (
+                ("Ctrl+Shift+D", "Toggle Force-Dark mode for current site"),
+                ("Ctrl+Shift+R", "Open Reading List"),
+                ("Ctrl+Shift+E", "Open Per-Domain Scratchpad Notes"),
+                ("Shift+Esc", "Open Tab Task Manager & Duplicates"),
+                ("Ctrl+Shift+S", "Capture Page Screenshot (PNG)"),
+                ("Ctrl+Shift+O", "Open Bookmark Folders Manager"),
+                ("Ctrl+Shift+V", "Paste-and-Go in Omnibox"),
+                ("Ctrl+/", "Show this Keyboard Shortcuts Cheat-Sheet"),
+            ):
+                lines_out.append(f"  {ks:<22}  {act_desc}")
+            tb.Text = "\r\n".join(lines_out)
         bot = Panel()
         bot.Dock = DockStyle.Bottom
         bot.Height = px(44)
@@ -8828,6 +9464,22 @@ def _run_unified_win32_host_sta(
         chk_mute_bg.ForeColor = c_text
         chk_mute_bg.Checked = bool(mute_background_tabs_enabled[0])
         panel.Controls.Add(chk_mute_bg)
+        y += 28
+
+        chk_cookie_reject = CheckBox()
+        chk_cookie_reject.Text = "Auto-reject cookie banners (strictly reject-only)"
+        chk_cookie_reject.SetBounds(px(210), px(y), px(440), px(24))
+        chk_cookie_reject.ForeColor = c_text
+        chk_cookie_reject.Checked = bool(cookie_auto_reject_enabled[0])
+        panel.Controls.Add(chk_cookie_reject)
+        y += 28
+
+        chk_fp_guard = CheckBox()
+        chk_fp_guard.Text = "Fingerprint guard (canvas/WebGL/audio/CPU, opt-in)"
+        chk_fp_guard.SetBounds(px(210), px(y), px(440), px(24))
+        chk_fp_guard.ForeColor = c_text
+        chk_fp_guard.Checked = bool(fingerprint_guard_enabled[0])
+        panel.Controls.Add(chk_fp_guard)
         y += 32
 
         lbl_ab_rules = Label()
@@ -9308,9 +9960,20 @@ def _run_unified_win32_host_sta(
             host_prefs["strip_tracking_params"] = strip_trackers_enabled[0]
             mute_background_tabs_enabled[0] = bool(chk_mute_bg.Checked)
             host_prefs["mute_background_tabs"] = mute_background_tabs_enabled[0]
+            cookie_auto_reject_enabled[0] = bool(chk_cookie_reject.Checked)
+            host_prefs["cookie_auto_reject"] = cookie_auto_reject_enabled[0]
+            fingerprint_guard_enabled[0] = bool(chk_fp_guard.Checked)
+            host_prefs["fingerprint_guard"] = fingerprint_guard_enabled[0]
             _sel_doh_p = str(cb_doh_preset.SelectedItem or "off").strip().lower()
             host_prefs["doh_preset"] = _sel_doh_p if _sel_doh_p in DOH_PRESETS else "off"
             save_host_prefs(profile_dir, host_prefs)
+            _cur_core_s = _active_core()
+            if _cur_core_s is not None:
+                try:
+                    _cur_core_s.ExecuteScriptAsync(build_cookie_auto_reject_script(cookie_auto_reject_enabled[0]))
+                    _cur_core_s.ExecuteScriptAsync(build_fingerprint_guard_script(fingerprint_guard_enabled[0]))
+                except Exception:
+                    pass
             if adblock_engine is not None:
                 try:
                     existing_r = set(adblock_engine.list_custom_rules())
@@ -10384,6 +11047,11 @@ def _run_unified_win32_host_sta(
             except Exception:
                 pass
             history_sqlite_holder[0] = None
+        if burn_registry is not None:
+            try:
+                burn_registry.burn()
+            except Exception:
+                pass
         _fav_inflight.clear()
         for _bmp_collection in (
             list(_fav_bmp_cache.values()),

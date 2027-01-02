@@ -84,6 +84,9 @@ _hiddenimports = [
     "xeno_sync_v3",
     "xeno_diagnostics_export",
     "xeno_modules",
+    "xeno_offline_reader",
+    "xeno_privacy_v9",
+    "xeno_host_dialogs",
     "session_recorder",
     "prefs_store",
 ]

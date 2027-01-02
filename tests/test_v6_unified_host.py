@@ -138,6 +138,8 @@ def test_v62_workspaces_isolation_bookmarks_and_host_prefs(tmp_path):
         "strip_tracking_params": True,
         "force_dark_origins": [],
         "mute_background_tabs": False,
+        "fingerprint_guard": False,
+        "cookie_auto_reject": True,
         "custom_workspaces": [],
         "doh_preset": "off",
     }
