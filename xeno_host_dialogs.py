@@ -14,13 +14,20 @@ Includes:
       * Privacy toggles summary (#265 / #273 / #277)
       * Diagnostics & GDI/USER handle summary (#285)
       * Integrity verification report (#278)
+  - New v10.0 HTML & text dialog formatters (strict CSP, XSS-escaped):
+      * Process memory budget report (#83)
+      * Cold-start timing report (#84)
+      * Crash dump ring-buffer viewer (#90)
+      * Unified knowledge search results (#297)
+      * Profiles summary (#98)
+      * Domain switcher quick list (#218)
 """
 
 from __future__ import annotations
 
 import html
 import time
-from typing import Any, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 __all__ = [
     "CSP_HEADER_VALUE",
@@ -48,10 +55,21 @@ __all__ = [
     "format_diagnostics_gui_summary_html",
     "format_integrity_report_text",
     "format_integrity_report_html",
+    "format_memory_budget_text",
+    "format_memory_budget_html",
+    "format_cold_start_text",
+    "format_cold_start_html",
+    "format_crash_dumps_text",
+    "format_crash_dumps_html",
+    "format_unified_search_text",
+    "format_unified_search_html",
+    "format_profiles_summary_text",
+    "format_profiles_summary_html",
+    "format_domain_switcher_text",
 ]
 
 CSP_HEADER_VALUE = (
-    "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+    "default-src 'none'; style-src 'unsafe-inline'; img-src data:;"
 )
 
 DEFAULT_HOST_SHORTCUTS: Tuple[Tuple[str, str], ...] = (
@@ -89,10 +107,17 @@ def _esc(value: Any) -> str:
     return html.escape(str(value if value is not None else ""), quote=True)
 
 
+def _is_safe_http_url(raw_url: str) -> bool:
+    stripped = str(raw_url or "").strip()
+    if not stripped or any(ord(ch) < 32 or ord(ch) == 127 for ch in stripped):
+        return False
+    return stripped.lower().startswith(("http://", "https://"))
+
+
 def _wrap_html(title: str, body: str) -> str:
     return (
-        "<!doctype html><html><head><meta charset='utf-8'>"
-        f"<meta http-equiv='Content-Security-Policy' content=\"{CSP_HEADER_VALUE}\">"
+        '<!doctype html><html><head><meta charset="utf-8">'
+        f'<meta http-equiv="Content-Security-Policy" content="{CSP_HEADER_VALUE}">'
         f"<title>{_esc(title)}</title>"
         f"<style>{_BASE_CSS}</style></head><body>{body}</body></html>"
     )
@@ -360,7 +385,7 @@ def build_offline_error_html(url: str, error_status: str = "") -> str:
     )
     retry = (
         f'<a class="btn" href="{safe_url}">Retry</a>'
-        if raw_url.strip().lower().startswith(("http://", "https://"))
+        if _is_safe_http_url(raw_url)
         else ""
     )
     body = (
@@ -813,3 +838,542 @@ def format_integrity_report_html(result: Mapping[str, Any]) -> str:
         f"{_list_card('Errors', errors, 'err')}"
     )
     return _wrap_html("Integrity Verification", body)
+
+
+# ---------------------------------------------------------------------------
+# v10.0 Dialog Report Formatters (text + strict CSP, XSS-escaped HTML)
+# ---------------------------------------------------------------------------
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        num = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if num != num or num in (float("inf"), float("-inf")):
+        return default
+    return num
+
+
+def _memory_budget_fields(report: Mapping[str, Any]) -> Dict[str, Any]:
+    supported = bool(report.get("supported", True))
+    rss_bytes_raw = report.get("rss_bytes")
+    if rss_bytes_raw is not None:
+        rss_bytes = safe_byte_count(rss_bytes_raw)
+        rss_mb = rss_bytes / (1024.0 * 1024.0)
+    else:
+        rss_mb = max(0.0, _safe_float(report.get("rss_mb"), 0.0))
+        rss_bytes = int(round(rss_mb * 1024.0 * 1024.0))
+    xvm_bytes = safe_byte_count(report.get("xvm_bytes"))
+    budget_mb = max(0.0, _safe_float(report.get("budget_mb"), 150.0))
+    raw_tabs = report.get("tab_count")
+    tab_count: Optional[int] = None
+    if raw_tabs is not None and not isinstance(raw_tabs, bool):
+        try:
+            tab_count = max(0, int(raw_tabs))
+        except (TypeError, ValueError):
+            tab_count = None
+    headroom_mb = _safe_float(report.get("headroom_mb"), budget_mb - rss_mb)
+    if not supported:
+        status, badge_cls = "UNAVAILABLE", "muted"
+    elif report.get("error"):
+        status, badge_cls = "ERROR", "err"
+    else:
+        ok = bool(report.get("ok", rss_mb <= budget_mb))
+        status, badge_cls = ("WITHIN BUDGET", "ok") if ok else ("OVER BUDGET", "warn")
+    per_tab_mb = (rss_mb / tab_count) if (tab_count is not None and tab_count > 0) else None
+    raw_items = report.get("processes") if "processes" in report else report.get("entries")
+    items: List[Mapping[str, Any]] = [
+        item for item in (raw_items or ()) if isinstance(item, Mapping)
+    ] if isinstance(raw_items, (list, tuple)) else []
+    return {
+        "supported": supported,
+        "status": status,
+        "badge_cls": badge_cls,
+        "rss_bytes": rss_bytes,
+        "rss_mb": rss_mb,
+        "xvm_bytes": xvm_bytes,
+        "budget_mb": budget_mb,
+        "headroom_mb": headroom_mb,
+        "tab_count": tab_count,
+        "per_tab_mb": per_tab_mb,
+        "items": items,
+        "error": str(report.get("error") or ""),
+        "note": str(report.get("note") or ""),
+    }
+
+
+def format_memory_budget_text(report: Mapping[str, Any]) -> str:
+    """Format a plain-text process tree RSS & memory budget report (#83)."""
+    f = _memory_budget_fields(report)
+    lines = [
+        f"=== MEMORY BUDGET [{f['status']}] ===",
+        f"  Total RSS:       {f['rss_mb']:.2f} MiB ({_format_bytes(f['rss_bytes'])})",
+        f"  Budget:          {f['budget_mb']:.2f} MiB",
+        f"  Headroom:        {f['headroom_mb']:+.2f} MiB",
+        f"  XVM Arena:       {_format_bytes(f['xvm_bytes'])}",
+    ]
+    if f["tab_count"] is not None:
+        lines.append(f"  Tab count:       {f['tab_count']}")
+    if f["per_tab_mb"] is not None:
+        lines.append(f"  Avg per tab:     {f['per_tab_mb']:.2f} MiB")
+    if f["items"]:
+        lines.append("  Breakdown:")
+        for item in f["items"]:
+            label = str(item.get("name") or item.get("tab") or item.get("pid") or "item")
+            if "rss_bytes" in item:
+                val_str = _format_bytes(safe_byte_count(item.get("rss_bytes")))
+            else:
+                val_str = f"{_safe_float(item.get('rss_mb'), 0.0):.2f} MiB"
+            level = str(item.get("level") or "").strip()
+            suffix = f" [{level.upper()}]" if level else ""
+            lines.append(f"    - {label}: {val_str}{suffix}")
+    if f["note"]:
+        lines.append(f"  Note:            {f['note']}")
+    if f["error"]:
+        lines.append(f"  Error:           {f['error']}")
+    return "\n".join(lines)
+
+
+def format_memory_budget_html(report: Mapping[str, Any]) -> str:
+    """Format a strict-CSP, XSS-escaped HTML memory budget report (#83)."""
+    f = _memory_budget_fields(report)
+    rows = [
+        ("Total RSS", f"{f['rss_mb']:.2f} MiB ({_esc(_format_bytes(f['rss_bytes']))})"),
+        ("Budget", f"{f['budget_mb']:.2f} MiB"),
+        ("Headroom", f"{f['headroom_mb']:+.2f} MiB"),
+        ("XVM Arena", _esc(_format_bytes(f["xvm_bytes"]))),
+    ]
+    if f["tab_count"] is not None:
+        rows.append(("Tab count", str(f["tab_count"])))
+    if f["per_tab_mb"] is not None:
+        rows.append(("Avg per tab", f"{f['per_tab_mb']:.2f} MiB"))
+    if f["note"]:
+        rows.append(("Note", _esc(f["note"])))
+    rows_html = "".join(f"<tr><th>{_esc(k)}</th><td>{v}</td></tr>" for k, v in rows)
+
+    err_html = ""
+    if f["error"]:
+        err_html = f"<div class='card'><span class='badge err'>ERROR</span> {_esc(f['error'])}</div>"
+
+    breakdown_html = ""
+    if f["items"]:
+        b_rows: List[str] = []
+        for item in f["items"]:
+            label = _esc(item.get("name") or item.get("tab") or item.get("pid") or "item")
+            if "rss_bytes" in item:
+                val_str = _esc(_format_bytes(safe_byte_count(item.get("rss_bytes"))))
+            else:
+                val_str = f"{_safe_float(item.get('rss_mb'), 0.0):.2f} MiB"
+            level = str(item.get("level") or "").strip().lower()
+            if level in ("crit", "critical"):
+                badge = f" <span class='badge err'>{_esc(level.upper())}</span>"
+            elif level == "warn":
+                badge = f" <span class='badge warn'>{_esc(level.upper())}</span>"
+            elif level:
+                badge = f" <span class='badge muted'>{_esc(level.upper())}</span>"
+            else:
+                badge = ""
+            b_rows.append(f"<tr><th><code>{label}</code></th><td>{val_str}{badge}</td></tr>")
+        breakdown_html = f"<div class='card'><h2>Breakdown</h2><table>{''.join(b_rows)}</table></div>"
+
+    body = (
+        f"<h1>Memory Budget <span class='badge {f['badge_cls']}'>{_esc(f['status'])}</span></h1>"
+        f"{err_html}"
+        f"<div class='card'><table>{rows_html}</table></div>"
+        f"{breakdown_html}"
+    )
+    return _wrap_html("Memory Budget", body)
+
+
+def _cold_start_fields(
+    summary: Mapping[str, Any],
+    *,
+    budget_ms: Optional[float] = None,
+) -> Dict[str, Any]:
+    raw_phases = summary.get("phases")
+    phases: List[Tuple[str, float]] = []
+    if isinstance(raw_phases, Mapping):
+        for name, val in raw_phases.items():
+            phases.append((str(name), max(0.0, _safe_float(val, 0.0))))
+    elif isinstance(raw_phases, (list, tuple)):
+        for item in raw_phases:
+            if isinstance(item, Mapping):
+                pname = str(item.get("phase") or item.get("name") or "phase")
+                pval = item.get("ms")
+                if pval is None:
+                    pval = item.get("elapsed_ms")
+                if pval is None:
+                    pval = item.get("duration_ms")
+                phases.append((pname, max(0.0, _safe_float(pval, 0.0))))
+    total_raw = summary.get("total_ms")
+    if total_raw is None:
+        total_ms = sum(ms for _n, ms in phases)
+    else:
+        total_ms = max(0.0, _safe_float(total_raw, 0.0))
+    eff_budget = max(
+        0.0,
+        _safe_float(
+            budget_ms if budget_ms is not None else summary.get("budget_ms"),
+            400.0,
+        ),
+    )
+    if summary.get("error"):
+        status, badge_cls = "ERROR", "err"
+    else:
+        raw_ok = summary.get("meets_budget", summary.get("ok"))
+        ok = (total_ms <= eff_budget) if (budget_ms is not None or raw_ok is None) else bool(raw_ok)
+        status, badge_cls = ("PASS", "ok") if ok else ("OVER BUDGET", "warn")
+    return {
+        "total_ms": total_ms,
+        "budget_ms": eff_budget,
+        "headroom_ms": eff_budget - total_ms,
+        "phases": phases,
+        "status": status,
+        "badge_cls": badge_cls,
+        "error": str(summary.get("error") or ""),
+    }
+
+
+def format_cold_start_text(
+    summary: Mapping[str, Any],
+    *,
+    budget_ms: Optional[float] = None,
+) -> str:
+    """Format a plain-text cold-start phase timing report (#84)."""
+    f = _cold_start_fields(summary, budget_ms=budget_ms)
+    lines = [
+        f"=== COLD START TIMING [{f['status']}] ===",
+        f"  Total elapsed:   {f['total_ms']:.2f} ms",
+        f"  Budget:          {f['budget_ms']:.2f} ms",
+        f"  Headroom:        {f['headroom_ms']:+.2f} ms",
+    ]
+    if f["phases"]:
+        lines.append("  Phases:")
+        for name, ms in f["phases"]:
+            lines.append(f"    - {name:<24} {ms:.2f} ms")
+    else:
+        lines.append("  No phases recorded.")
+    if f["error"]:
+        lines.append(f"  Error:           {f['error']}")
+    return "\n".join(lines)
+
+
+def format_cold_start_html(
+    summary: Mapping[str, Any],
+    *,
+    budget_ms: Optional[float] = None,
+) -> str:
+    """Format a strict-CSP, XSS-escaped HTML cold-start timing report (#84)."""
+    f = _cold_start_fields(summary, budget_ms=budget_ms)
+    phase_rows = "".join(
+        f"<tr><th><code>{_esc(name)}</code></th><td>{ms:.2f} ms</td></tr>"
+        for name, ms in f["phases"]
+    )
+    phase_html = phase_rows or "<tr><td colspan='2'>No phases recorded.</td></tr>"
+    err_html = ""
+    if f["error"]:
+        err_html = f"<div class='card'><span class='badge err'>ERROR</span> {_esc(f['error'])}</div>"
+    body = (
+        f"<h1>Cold-Start Timing <span class='badge {f['badge_cls']}'>{_esc(f['status'])}</span></h1>"
+        f"{err_html}"
+        "<div class='card'><table>"
+        f"<tr><th>Total elapsed</th><td>{f['total_ms']:.2f} ms</td></tr>"
+        f"<tr><th>Budget</th><td>{f['budget_ms']:.2f} ms</td></tr>"
+        f"<tr><th>Headroom</th><td>{f['headroom_ms']:+.2f} ms</td></tr>"
+        "</table></div>"
+        f"<div class='card'><h2>Phases</h2><table>{phase_html}</table></div>"
+    )
+    return _wrap_html("Cold-Start Timing", body)
+
+
+def _dump_entry_fields(entry: Mapping[str, Any]) -> Dict[str, str]:
+    ts = str(entry.get("timestamp") or entry.get("ts") or entry.get("created_at") or "unknown")
+    name = str(entry.get("filename") or entry.get("name") or entry.get("path") or "crash.json")
+    kind = str(entry.get("exception") or entry.get("type") or entry.get("kind") or "Error")
+    msg = str(entry.get("message") or entry.get("reason") or entry.get("summary") or "")
+    minidump = str(entry.get("minidump") or entry.get("dump_path") or "")
+    redacted = "redacted" if entry.get("redacted", True) else "unredacted"
+    return {
+        "ts": ts,
+        "name": name,
+        "kind": kind,
+        "msg": msg,
+        "minidump": minidump,
+        "redacted": redacted,
+    }
+
+
+def format_crash_dumps_text(
+    dumps: Sequence[Mapping[str, Any]],
+    *,
+    dump_dir: str = "",
+    max_files: Optional[int] = None,
+) -> str:
+    """Format a plain-text summary of crash ring-buffer dumps (#90)."""
+    cap_note = f" (max {int(max_files)})" if max_files is not None else ""
+    lines = [f"=== CRASH DUMPS ({len(dumps)} file(s){cap_note}) ==="]
+    if dump_dir:
+        lines.append(f"  Directory:       {dump_dir}")
+    if not dumps:
+        lines.append("  No crash dumps recorded.")
+        return "\n".join(lines)
+    for entry in dumps:
+        d = _dump_entry_fields(entry)
+        lines.append(f"  - [{d['ts']}] {d['name']} ({d['kind']}, {d['redacted']})")
+        if d["msg"]:
+            lines.append(f"      {d['msg']}")
+        if d["minidump"]:
+            lines.append(f"      minidump: {d['minidump']}")
+    return "\n".join(lines)
+
+
+def format_crash_dumps_html(
+    dumps: Sequence[Mapping[str, Any]],
+    *,
+    dump_dir: str = "",
+    max_files: Optional[int] = None,
+) -> str:
+    """Format a strict-CSP, XSS-escaped HTML crash dump viewer (#90)."""
+    meta_parts: List[str] = [f"{len(dumps)} dump(s)"]
+    if max_files is not None:
+        meta_parts.append(f"ring cap: {int(max_files)}")
+    if dump_dir:
+        meta_parts.append(f"dir: <code>{_esc(dump_dir)}</code>")
+    meta_html = f"<div class='meta'>{' &middot; '.join(meta_parts)}</div>"
+
+    if not dumps:
+        card_html = "<div class='card'>No crash dumps recorded.</div>"
+    else:
+        rows: List[str] = []
+        for entry in dumps:
+            d = _dump_entry_fields(entry)
+            badge_cls = "ok" if d["redacted"] == "redacted" else "warn"
+            detail = f"<div><code>{_esc(d['name'])}</code> <span class='badge {badge_cls}'>{_esc(d['redacted'].upper())}</span></div>"
+            if d["msg"]:
+                detail += f"<div class='meta'>{_esc(d['msg'])}</div>"
+            if d["minidump"]:
+                detail += f"<div class='meta'>minidump: <code>{_esc(d['minidump'])}</code></div>"
+            rows.append(
+                f"<tr><th>{_esc(d['ts'])}<div class='meta'>{_esc(d['kind'])}</div></th><td>{detail}</td></tr>"
+            )
+        card_html = f"<div class='card'><table>{''.join(rows)}</table></div>"
+
+    body = f"<h1>Crash Dumps</h1>{meta_html}{card_html}"
+    return _wrap_html("Crash Dumps", body)
+
+
+def format_unified_search_text(
+    query: str,
+    results: Sequence[Mapping[str, Any]],
+) -> str:
+    """Format federated unified knowledge search results as plain text (#297)."""
+    q = str(query or "").strip()
+    lines = [f"=== UNIFIED SEARCH: {q or '(all)'} ({len(results)} result(s)) ==="]
+    if not results:
+        lines.append("  No matching entries found.")
+        return "\n".join(lines)
+    for item in results:
+        kind = str(item.get("kind") or "item").upper()
+        title = str(item.get("title") or item.get("url") or "Untitled")
+        url = str(item.get("url") or "")
+        snippet = str(item.get("snippet") or "")
+        score_raw = item.get("score")
+        score_part = f" [{_safe_float(score_raw, 0.0):.2f}]" if score_raw is not None else ""
+        lines.append(f"  [{kind}]{score_part} {title}")
+        if url:
+            lines.append(f"    {url}")
+        if snippet:
+            lines.append(f"    {snippet}")
+    return "\n".join(lines)
+
+
+def format_unified_search_html(
+    query: str,
+    results: Sequence[Mapping[str, Any]],
+) -> str:
+    """Format federated unified knowledge search results as strict-CSP HTML (#297)."""
+    q = str(query or "").strip()
+    meta_html = f"<div class='meta'>Query: <code>{_esc(q or '(all)')}</code> &middot; {len(results)} result(s)</div>"
+    if not results:
+        content = "<div class='card'>No matching entries found.</div>"
+    else:
+        rows: List[str] = []
+        for item in results:
+            kind = _esc(str(item.get("kind") or "item").upper())
+            title = _esc(item.get("title") or item.get("url") or "Untitled")
+            raw_url = str(item.get("url") or "")
+            safe_url_text = _esc(raw_url)
+            snippet = _esc(item.get("snippet") or "")
+            score_raw = item.get("score")
+            score_html = (
+                f" <span class='badge muted'>{_safe_float(score_raw, 0.0):.2f}</span>"
+                if score_raw is not None
+                else ""
+            )
+            url_html = ""
+            if raw_url:
+                if _is_safe_http_url(raw_url):
+                    url_html = f"<div><a href=\"{safe_url_text}\"><code>{safe_url_text}</code></a></div>"
+                else:
+                    url_html = f"<div><code>{safe_url_text}</code></div>"
+            snip_html = f"<div class='meta'>{snippet}</div>" if snippet else ""
+            rows.append(
+                f"<tr><th><span class='badge ok'>{kind}</span>{score_html}</th>"
+                f"<td><strong>{title}</strong>{url_html}{snip_html}</td></tr>"
+            )
+        content = f"<div class='card'><table>{''.join(rows)}</table></div>"
+
+    body = f"<h1>Unified Search</h1>{meta_html}{content}"
+    return _wrap_html("Unified Search", body)
+
+
+def _normalize_profile_entry(item: Any, active_profile: str) -> Dict[str, Any]:
+    if isinstance(item, Mapping):
+        slug = str(item.get("slug") or item.get("id") or item.get("name") or "default")
+        name = str(item.get("name") or slug)
+        path = str(item.get("path") or item.get("dir") or "")
+        is_active = bool(item.get("active")) or (bool(active_profile) and slug == active_profile)
+        is_default = bool(item.get("is_default")) or slug == "default"
+        size_bytes = safe_byte_count(item.get("size_bytes")) if "size_bytes" in item else None
+    else:
+        slug = str(item)
+        name = slug
+        path = ""
+        is_active = bool(active_profile) and slug == active_profile
+        is_default = slug == "default"
+        size_bytes = None
+    return {
+        "slug": slug,
+        "name": name,
+        "path": path,
+        "is_active": is_active,
+        "is_default": is_default,
+        "size_bytes": size_bytes,
+    }
+
+
+def format_profiles_summary_text(
+    profiles: Sequence[Any],
+    *,
+    active_profile: str = "",
+    root_dir: str = "",
+) -> str:
+    """Format a plain-text browser profiles summary (#98)."""
+    lines = [f"=== PROFILES ({len(profiles)}) ==="]
+    if root_dir:
+        lines.append(f"  Root dir:        {root_dir}")
+    if active_profile:
+        lines.append(f"  Active profile:  {active_profile}")
+    if not profiles:
+        lines.append("  No profiles found.")
+        return "\n".join(lines)
+    for raw in profiles:
+        p = _normalize_profile_entry(raw, active_profile)
+        flags: List[str] = []
+        if p["is_active"]:
+            flags.append("ACTIVE")
+        if p["is_default"]:
+            flags.append("DEFAULT")
+        flag_str = f" [{', '.join(flags)}]" if flags else ""
+        size_str = f" ({_format_bytes(p['size_bytes'])})" if p["size_bytes"] is not None else ""
+        lines.append(f"  - {p['slug']} ({p['name']}){flag_str}{size_str}")
+        if p["path"]:
+            lines.append(f"      {p['path']}")
+    return "\n".join(lines)
+
+
+def format_profiles_summary_html(
+    profiles: Sequence[Any],
+    *,
+    active_profile: str = "",
+    root_dir: str = "",
+) -> str:
+    """Format a strict-CSP, XSS-escaped HTML browser profiles summary (#98)."""
+    meta_parts = [f"{len(profiles)} profile(s)"]
+    if active_profile:
+        meta_parts.append(f"active: <code>{_esc(active_profile)}</code>")
+    if root_dir:
+        meta_parts.append(f"root: <code>{_esc(root_dir)}</code>")
+    meta_html = f"<div class='meta'>{' &middot; '.join(meta_parts)}</div>"
+
+    if not profiles:
+        card_html = "<div class='card'>No profiles found.</div>"
+    else:
+        rows: List[str] = []
+        for raw in profiles:
+            p = _normalize_profile_entry(raw, active_profile)
+            badges = ""
+            if p["is_active"]:
+                badges += " <span class='badge ok'>ACTIVE</span>"
+            if p["is_default"]:
+                badges += " <span class='badge muted'>DEFAULT</span>"
+            size_html = (
+                f" &middot; {_esc(_format_bytes(p['size_bytes']))}"
+                if p["size_bytes"] is not None
+                else ""
+            )
+            path_html = f"<div class='meta'><code>{_esc(p['path'])}</code></div>" if p["path"] else ""
+            rows.append(
+                f"<tr><th><code>{_esc(p['slug'])}</code></th>"
+                f"<td>{_esc(p['name'])}{badges}{size_html}{path_html}</td></tr>"
+            )
+        card_html = f"<div class='card'><table>{''.join(rows)}</table></div>"
+
+    body = f"<h1>Profiles Summary</h1>{meta_html}{card_html}"
+    return _wrap_html("Profiles Summary", body)
+
+
+def format_domain_switcher_text(
+    groups_or_tabs: Any,
+    query: str = "",
+) -> str:
+    """Format open tabs grouped by domain/origin for quick switching (#218)."""
+    grouped: List[Tuple[str, List[Mapping[str, Any]]]] = []
+    if isinstance(groups_or_tabs, Mapping):
+        for domain, tabs in groups_or_tabs.items():
+            if isinstance(tabs, (list, tuple)):
+                grouped.append(
+                    (str(domain), [t for t in tabs if isinstance(t, Mapping)])
+                )
+    elif isinstance(groups_or_tabs, (list, tuple)):
+        if groups_or_tabs and all(
+            isinstance(item, Mapping) and isinstance(item.get("tabs"), (list, tuple))
+            for item in groups_or_tabs
+        ):
+            for grp in groups_or_tabs:
+                domain = str(grp.get("domain") or grp.get("origin") or "(other)")
+                grouped.append(
+                    (domain, [t for t in grp["tabs"] if isinstance(t, Mapping)])
+                )
+        else:
+            buckets: Dict[str, List[Mapping[str, Any]]] = {}
+            for tab in groups_or_tabs:
+                if not isinstance(tab, Mapping):
+                    continue
+                domain = str(tab.get("domain") or tab.get("origin") or "(other)")
+                buckets.setdefault(domain, []).append(tab)
+            grouped = list(buckets.items())
+
+    total_tabs = sum(len(tabs) for _d, tabs in grouped)
+    q = str(query or "").strip()
+    header_filter = f" filter={q!r}" if q else ""
+    lines = [f"=== DOMAIN SWITCHER ({total_tabs} tab(s), {len(grouped)} domain(s){header_filter}) ==="]
+    if total_tabs == 0:
+        lines.append("  No matching open tabs.")
+        return "\n".join(lines)
+
+    for domain, tabs in grouped:
+        lines.append(f"  [{domain}] ({len(tabs)})")
+        for tab in tabs:
+            marker = "*" if tab.get("active") else " "
+            idx = tab.get("index", tab.get("id"))
+            idx_str = f"#{idx} " if idx is not None else ""
+            title = str(tab.get("title") or tab.get("url") or "Untitled")
+            url = str(tab.get("url") or "")
+            lines.append(f"    {marker} {idx_str}{title}")
+            if url:
+                lines.append(f"        {url}")
+    return "\n".join(lines)

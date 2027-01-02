@@ -182,7 +182,7 @@ jobs:
         run: |
           pip install -q ruff mypy
           python -m ruff check .
-          python -m mypy --explicit-package-bases --ignore-missing-imports --no-error-summary *.py modules/*.py tools/analyze_session_logs.py
+          python -m mypy --explicit-package-bases --ignore-missing-imports --no-error-summary *.py modules/*.py tools/analyze_session_logs.py tools/check_ci_budgets.py
       - name: Run pytest (with native xl-c99 + xeno-media tANS-11)
         run: |
           pip install -q pytest pillow pyyaml
@@ -264,6 +264,19 @@ jobs:
           cargo +stable-x86_64-pc-windows-gnu build --release
           .\target\release\xeno-shell.exe --self-check
           .\target\release\xeno-shell.exe --smoke-gui
+      - name: Check xeno-shell.exe size budget
+        shell: pwsh
+        run: |
+          $summaryPath = Join-Path $env:RUNNER_TEMP "xeno_shell_budget.md"
+          python tools/check_ci_budgets.py --shell-exe native_host_rs/target/release/xeno-shell.exe --shell-max-bytes 960000 --markdown $summaryPath
+          $rc = $LASTEXITCODE
+          if (Test-Path $summaryPath) {
+            Get-Content $summaryPath
+            if ($env:GITHUB_STEP_SUMMARY) {
+              Get-Content $summaryPath | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
+            }
+          }
+          exit $rc
 
   bench-ftlc-linux:
     name: Differential C99 & FTLC benchmark (Linux)
@@ -271,6 +284,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
       - name: Download & verify pinned FTLC 0.4.28
         run: |
           curl -fsSL "https://github.com/rysana-os/ftlc/releases/download/0.4.28/ftlc-x64-linux" -o /tmp/ftlc
@@ -294,31 +310,15 @@ jobs:
           /tmp/bench_gcc | tee /tmp/out_gcc.txt
           echo "=== FTLC 0.4.28 -O3 ==="
           /tmp/bench_ftlc | tee /tmp/out_ftlc.txt
-          python3 - <<'PYEOF'
-          import os
-          def parse(p):
-              d = {}
-              for line in open(p, encoding="utf-8"):
-                  parts = line.strip().split("|")
-                  if parts[0] == "BENCH" and len(parts) == 4:
-                      d[parts[1]] = (float(parts[2]), parts[3])
-              return d
-          g, f = parse("/tmp/out_gcc.txt"), parse("/tmp/out_ftlc.txt")
-          lines = [
-              "### C99 Kernel Benchmark: GCC `-O3` vs FTLC `0.4.28 -O3` (Linux x86-64)",
-              "",
-              "| Kernel | GCC `-O3` | FTLC `-O3` | Ratio (GCC/FTLC) |",
-              "|---|---:|---:|---:|",
-          ]
-          for k in g:
-              gm, gt = g[k]
-              fm, ft = f[k]
-              ratio = gm / fm if fm > 0 else 0.0
-              lines.append(f"| `{k}` | {gm:.2f} ms ({gt}) | {fm:.2f} ms ({ft}) | **{ratio:.2f}×** |")
-          report = "\n".join(lines) + "\n"
-          print(report)
-          summary = os.environ.get("GITHUB_STEP_SUMMARY")
-          if summary:
-              with open(summary, "a", encoding="utf-8") as fh:
-                  fh.write(report)
-          PYEOF
+          rc=0
+          python tools/check_ci_budgets.py \
+            --gcc-out /tmp/out_gcc.txt \
+            --ftlc-out /tmp/out_ftlc.txt \
+            --markdown /tmp/bench_summary.md || rc=$?
+          if [ -f /tmp/bench_summary.md ]; then
+            cat /tmp/bench_summary.md
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              cat /tmp/bench_summary.md >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+          exit "$rc"
