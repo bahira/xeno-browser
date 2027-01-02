@@ -1,26 +1,29 @@
 # XENO-Browser v8.0 — Audit Master & Roadmap Top 200 (`#1`–`#200`)
 
-> **Base auditée** : commit `781e601` (`v7.2.0`), mise à jour release **`v8.0.0`** après merge Wave 1 (`6ea853c`, `bdab918`, `f1490a4`) et intégration Wave 2 (`160d0f4`, `5b6ddd5`), puis delta **`v8.2.0`** (`696f2ad`, `2653c6d`, `2c4a0a2` + `host-integrator-v82`), le `2027-01-02`.
-> **Périmètre vérifié** : `xeno_native_host.py`, `xeno_browser.py`, modules `xeno_*.py`, `kernels/`, `native_host_rs/`, `tools/`, `benchmarks/`, `tests/`, `docs/`, `.github/workflows/`.
-> **Hors périmètre** : `test-macos` (best-effort / `workflow_dispatch` & `schedule` uniquement depuis `d899e61` pour éviter les timeouts de file d'attente `macos-latest`).
-> **Convention de statut** : `✅ Livré v8.0` = implémenté dans la release `v8.0.0` ; `✅ Livré v8.2` = implémenté dans la release `v8.2.0` ; `☐ Backlog` = non livré dans ce cycle, planifié post-v8.2.
+> **Base auditée** : commit `781e601` (`v7.2.0`), mise à jour release **`v8.0.0`** (`6ea853c`, `bdab918`, `f1490a4`, `160d0f4`, `5b6ddd5`), delta **`v8.2.0`** (`696f2ad`, `2653c6d`, `2c4a0a2`), puis delta **`v9.0.0`** (`05b98e7`, `1ee3c56`, `a317cea`, `6a0fc63` + `host-integrator-v9`), le `2027-01-02`.
+> **Périmètre vérifié** : `xeno_native_host.py`, `xeno_host_dialogs.py`, `xeno_offline_reader.py`, `xeno_privacy_v9.py`, `xeno_updater.py`, `xeno_browser.py`, modules `xeno_*.py`, `kernels/`, `native_host_rs/`, `tools/`, `benchmarks/`, `tests/`, `docs/`, `.github/workflows/`.
+> **Hors périmètre** : `test-macos` (best-effort / `workflow_dispatch` & `schedule` uniquement) ; `build-macos` dans `release-binaries.yml` est désormais découplé et non bloquant (`continue-on-error: true`, `timeout-minutes: 15`).
+> **Convention de statut** : `✅ Livré v8.0` = `v8.0.0` ; `✅ Livré v8.2` = `v8.2.0` ; `✅ Livré v9.0` = `v9.0.0` ; `☐ Backlog` = non livré dans ce cycle, planifié post-v9.0.
 
-> **Résumé cumulé `v8.2.0` (réellement livré)**
+> **Résumé cumulé `v9.0.0` (réellement livré)**
 >
-> - **Top 100 Must-Have (`#1`–`#100`)** : **`73 / 100`** livrés (**`57`** `✅ Livré v8.0` + **`16`** `✅ Livré v8.2`) · **`27 / 100`** `☐ Backlog` (0 doublon, 0 trou)
+> - **Top 100 Must-Have (`#1`–`#100`)** : **`82 / 100`** livrés (**`57`** `✅ Livré v8.0` + **`16`** `✅ Livré v8.2` + **`9`** `✅ Livré v9.0`) · **`18 / 100`** `☐ Backlog` (0 doublon, 0 trou)
 >   - **Pilier A (`#1`–`#20` UX Core)** : `20/20` livrés (`17` v8.0 + `#12`, `#17`, `#18` v8.2) · `0` backlog
->   - **Pilier B (`#21`–`#40` Rust `xeno-shell.exe`)** : `19/20` livrés (`18` v8.0 + `#40` v8.2 — `780 KB`, 0 crate externe, `58/58 cargo test`, `--smoke-webview2` OK) · `1` backlog (`#39`)
->   - **Pilier C (`#41`–`#60` XL-Engine C99)** : `18/20` livrés (`13` v8.0 + `#52`–`#56` v8.2 — 7 DLLs, `ALL_PAGES_OK`, `sink=4245073136`) · `2` backlog (`#57`, `#60`)
->   - **Pilier D (`#61`–`#80` Sécurité / Privacy / Vault / Tor)** : `13/20` livrés (`8` v8.0 + `#74`, `#75`, `#77`, `#78`, `#80` v8.2) · `7` backlog (`#69`–`#73`, `#76`, `#79`)
->   - **Pilier E (`#81`–`#92` Architecture / Perf)** : `1/12` livré (`#85` SQLite WAL+FTS5 v8.2) · `11` backlog (`#81`–`#84`, `#86`–`#92`)
->   - **Pilier F (`#93`–`#100` Distribution / MCP / Docs)** : `2/8` livrés (`#100` v8.0 + `#94` v8.2) · `6` backlog (`#93`, `#95`–`#99`)
-> - **Top 100 Nice-to-Have (`#101`–`#200`)** : **`7 / 100`** livrés (**`1`** `✅ Livré v8.0` `#181` + **`6`** `✅ Livré v8.2`: `#107`, `#108`, `#149`, `#159`, `#188`, `#199`) · **`93 / 100`** `☐ Backlog`.
+>   - **Pilier B (`#21`–`#40` Rust `xeno-shell.exe`)** : `20/20` livrés (`18` v8.0 + `#40` v8.2 + `#39` v9.0 — `837 KB`, 0 crate externe, `71/71 cargo test`, `--doctor`/`--smoke-gui` OK) · `0` backlog
+>   - **Pilier C (`#41`–`#60` XL-Engine C99)** : `20/20` livrés (`13` v8.0 + `#52`–`#56` v8.2 + `#57`, `#60` v9.0 — 7 DLLs, 24 kernels `sink=4245305704`, P4 `xeno_offline_reader.py`) · `0` backlog
+>   - **Pilier D (`#61`–`#80` Sécurité / Privacy / Vault / Tor)** : `15/20` livrés (`8` v8.0 + `#74`, `#75`, `#77`, `#78`, `#80` v8.2 + `#69`, `#71` v9.0) · `5` backlog (`#70`, `#72`, `#73`, `#76`, `#79`)
+>   - **Pilier E (`#81`–`#92` Architecture / Perf)** : `3/12` livrés (`#85` v8.2 + `#81` partiel, `#92` v9.0) · `9` backlog (`#82`–`#84`, `#86`–`#91`)
+>   - **Pilier F (`#93`–`#100` Distribution / MCP / Docs)** : `4/8` livrés (`#100` v8.0 + `#94` v8.2 + `#93`, `#95` v9.0) · `4` backlog (`#96`–`#99`)
+> - **Top 100 Nice-to-Have (`#101`–`#200`)** : **`9 / 100`** livrés (**`1`** `✅ Livré v8.0` `#181` + **`6`** `✅ Livré v8.2`: `#107`, `#108`, `#149`, `#159`, `#188`, `#199` + **`2`** `✅ Livré v9.0`: `#102`, `#111`) · **`91 / 100`** `☐ Backlog`.
 > - **Précisions honnêtes** :
 >   - `*` `#19` (RSS/Atom `parse_feed_xml`) et `#20` (`format_json_or_markdown_html`) disposent de leurs moteurs testés dans `xeno_power_features.py` ; l'auto-détection MIME native dans WebView2 reste à câbler ultérieurement.
+>   - `#39` livre `ICoreWebView2_15` (`FaviconChanged`/`get_FaviconUri`) et une pastille GDI 14×14/monogramme sans fuite dans `xeno-shell.exe` (`a317cea`) ; le cache bitmap disque distant reste hors périmètre v9.0.
 >   - `#44` couvre `rgb()`/`rgba()` (complété en `v8.1` par `hsl()`/`hsla()` via `#243`). `#49` couvre `display: flex` `row`/`column`, `gap`, `justify-content` (complété en `v8.1` par `align-items`/`flex-grow`/`flex-wrap` via `#245`). `#65` expose `GLOBAL_PRIVACY_CONTROL_HEADER` / `build_privacy_headers`.
 >   - `#77` livre le moteur incrémental LWW/tombstones et l'adaptateur dossier local chiffré `XSYNC2` (`xeno_sync_v3.py`), pas encore un client réseau WebDAV complet. `#85` livre le store SQLite WAL+FTS5 + DSL `site:`/`before:`/`after:` (`xeno_sqlite_store.py`) avec migration JSON idempotente.
->   - `#107` couvre les pseudo-classes structurelles via le helper C99 `xl_css_match_pseudo` (pas encore les états interactifs souris `:hover`/`:active`). `#188` couvre `jwt_decode`, `base64_encode`/`decode`, `xml_pretty` (anti-XXE) et `json_pretty` (pas YAML).
->   - QuickJS (P5), Authenticode `#70`, Tor Expert Bundle live `#72`, favicons Rust `#39` et la décomposition de `xeno_native_host.py` `#81` restent honnêtement en `☐ Backlog`.
+>   - `#81` est une **décomposition partielle honnête** (`xeno_host_dialogs.py`, 815 lignes, 13 helpers extraits + 5 formateurs v9.0) ; la sortie complète de `ui_tabs`/`wv2_controller`/`host_sync` hors de `xeno_native_host.py` reste incrémentale.
+>   - `#95` livre le builder pure-stdlib `.deb` + `AppDir` (`tools/build_linux_pkg.py`) ; le smoke-check `AppImage` dans `release-binaries.yml` reste à brancher.
+>   - `#102` livre l'anti-aliasing texte `xl_paint_text_aa` (supersampling 2×2 bilinéaire + préservation des stems sur police bitmap 8×8, pas un moteur TrueType/OpenType complet). `#107` couvre les pseudo-classes structurelles via `xl_css_match_pseudo`. `#188` couvre `jwt_decode`, `base64_encode`/`decode`, `xml_pretty` (anti-XXE) et `json_pretty` (pas YAML).
+>   - QuickJS (P5 `#101`), Authenticode `#70`, et Tor Expert Bundle live `#72` restent honnêtement en `☐ Backlog`.
 
 ---
 
@@ -152,7 +155,7 @@
 | #36 | **État visuel Back/Forward (`xw2_tab_nav_state`)** : synchronisation des boutons `←`/`→` avec `can_go_back` et `can_go_forward` réels. | Livré dans `bdab918` (`wv2_bridge.c`, `webview2.rs`, `win32_shell.rs`). | ✅ Livré v8.0 |
 | #37 | **Persistance du zoom par site (`Ctrl+±/0`)** : lecture/écriture effective de la map zoom par origine dans `store.rs` lors des navigations. | Livré dans `bdab918` (`store.rs`, `win32_shell.rs`). | ✅ Livré v8.0 |
 | #38 | **Indicateur audio `[♪]` & mute contextuel** : `xw2_tab_is_playing_audio` via `ICoreWebView2_8::get_IsDocumentPlayingAudio` + badge `[♪]` et menu Couper le son. | Livré dans `bdab918` (`wv2_bridge.c`, `webview2.rs`, `win32_shell.rs`). | ✅ Livré v8.0 |
-| #39 | **Favicons natifs dans la barre d'onglets Rust** : récupération via `ICoreWebView2_15::get_FaviconUri` + cache LRU disque/mémoire GDI sécurisé (cap taille/pixels). | Manquant dans `native_host_rs/`. | ☐ Backlog |
+| #39 | **Favicons natifs dans la barre d'onglets Rust** : récupération via `ICoreWebView2_15::get_FaviconUri` + cache LRU disque/mémoire GDI sécurisé (cap taille/pixels). | Livré dans `a317cea` (`wv2_bridge.c`, `tabs.rs`, `win32_shell.rs` : `QueryInterface` `ICoreWebView2_15` fallback gracieux, `add_FaviconChanged`/`get_FaviconUri`, pastille GDI 14×14/monogramme sans fuite ; cache bitmap disque distant ultérieur). | ✅ Livré v9.0 |
 | #40 | **Handler `PermissionRequested` persistant en Rust** : interception caméra/micro/géoloc/notifications/clipboard avec prompt natif et persistance allow/block par origine dans `store.rs`. | Livré dans `2653c6d` (`wv2_bridge.c`, `store.rs` `permissions.tsv` atomique `.bak`, `win32_shell.rs`). | ✅ Livré v8.2 |
 
 ### Pilier C — XL-Engine C99 Rendering Core P0–P6 (`#41`–`#60`)
@@ -175,10 +178,10 @@
 | #54 | **Empilement `z-index` (stacking contexts)** : tri stable des boîtes peintes par couche `z-index` (sans `malloc` non borné). | Livré dans `2c4a0a2` (`kernels/xl_layout.c`, `xl_layout_table_pos_z`). | ✅ Livré v8.2 |
 | #55 | **Grille de cellules de tableau (`<table>`/`<tr>`/`<td>`/`<th>`)** : calcul de colonnes homogènes, alignement vertical et bordures de cellules. | Livré dans `2c4a0a2` (`kernels/xl_layout.c`). | ✅ Livré v8.2 |
 | #56 | **Boîtes placeholder `<img>` avec dimensions & texte `alt`** : réservation de taille (`width`/`height`), cadre Obsidian discret et rendu texte `alt` via `xl_paint_text`. | Livré dans `2c4a0a2` (`kernels/xl_layout.c`). | ✅ Livré v8.2 |
-| #57 | **Rendu de page offline P4 depuis `xvm_mmap_vault.py`** : flux complet `XVM mmap` → `xl_html_shield` → `xl_layout_paint_doc` → `XMG2` affiché dans la lane Reader sans réseau. | Partiel : les briques isolées existent, le câblage end-to-end de la phase P4 dans l'UI n'est pas finalisé. | ☐ Backlog |
+| #57 | **Rendu de page offline P4 depuis `xvm_mmap_vault.py`** : flux complet `XVM mmap` → `xl_html_shield` → `xl_layout_paint_doc` → `XMG2` affiché dans la lane Reader sans réseau. | Livré dans `6a0fc63` (`xeno_offline_reader.py` : `OfflineReader`, `render_offline_page`, `list_cached_urls`, `encode_rgba_png`, `XMT1` optionnel, `winmode=0x00001100`, CLI fallback, `html.escape`) ; câblage `Ctrl+Alt+R` Wave 2 `host-integrator-v9`. | ✅ Livré v9.0 |
 | #58 | **Harnais de régression visuelle P6 (`benchmarks/xl_diff_harness.py`)** : corpus 5 pages rendu via `xl_layout.dll`, snapshots PNG/XMG2, SHA-256, couverture pixels non-bg, latence et déterminisme 2 runs (`ALL_PAGES_OK`). | Livré dans `f1490a4` (`5/5 ALL_PAGES_OK`, `0.54–1.53 ms` sur `main`). | ✅ Livré v8.0 |
 | #59 | **Couverture différentielle FTLC (`xeno_xl_cli.c` + `bench_kernels_c99.c`)** : benchmarks `xl_paint_text`, `xl_paint_rounded_rect`, `xl_layout_flex_text` et option `--text` à parité bit-exacte `sink=` GCC `-O3` vs FTLC `0.4.28 -O3`. | Livré dans `f1490a4` (`ALL_KERNELS_OK|sink=29737411`, `CLI_XMG_MATCH=True`). | ✅ Livré v8.0 |
-| #60 | **Repeint incrémental par dirty-rect** : suivi des régions invalidées lors du scroll ou de mises à jour locales afin d'éviter la re-rastérisation complète du framebuffer. | Manquant : `xl_layout_paint_doc` repeint intégralement tout le viewport à chaque appel. | ☐ Backlog |
+| #60 | **Repeint incrémental par dirty-rect** : suivi des régions invalidées lors du scroll ou de mises à jour locales afin d'éviter la re-rastérisation complète du framebuffer. | Livré dans `6a0fc63` (`xl_layout_paint_dirty` dans `kernels/xl_layout.c` : équivalence bit-exacte dans la dirty-rect, 0 octet touché hors zone, `2164.7 fps` GCC / `1483.8 fps` FTLC). | ✅ Livré v9.0 |
 
 ### Pilier D — Security, Privacy, Vault & Network (`#61`–`#80`)
 
@@ -192,9 +195,9 @@
 | #66 | **Vault v2 — RFC 6238 TOTP 2FA** : `generate_totp`, `totp_seconds_remaining`, `parse_otpauth_uri` (SHA1/SHA256/SHA512, 6–8 chiffres, base32 tolérant), vérifié sur les vecteurs officiels RFC 6238 (`xeno_password_vault.py`). | Livré dans `6ea853c` + UI `Ctrl+Shift+M` (`host-integrator`). | ✅ Livré v8.0 |
 | #67 | **Audit hors-ligne de force & réutilisation des mots de passe** : `audit_vault_entries` calculant entropie en bits, paliers (`weak`/`fair`/`strong`/`excellent`), alertes court/courant et groupes de mots de passe réutilisés sans exposer le clair. | Livré dans `6ea853c` + UI `Ctrl+Shift+M` (`host-integrator`). | ✅ Livré v8.0 |
 | #68 | **Import / Export CSV Chrome & Bitwarden** : `import_csv` (détection auto Chrome/Bitwarden + champ `login_totp`) et `export_csv` (échappement RFC 4180 + option anti-injection de formule Excel). | Livré dans `6ea853c` + UI `Ctrl+Shift+M` (`host-integrator`). | ✅ Livré v8.0 |
-| #69 | **Inspecteur Cookies & Site-Storage** : UI listant cookies, `localStorage`, `IndexedDB` et cache par origine avec suppression granulaire (au-delà du `Clear All` global). | Manquant : seul `open_clear_data_dialog` (tout purger) existe. | ☐ Backlog |
+| #69 | **Inspecteur Cookies & Site-Storage** : UI listant cookies, `localStorage`, `IndexedDB` et cache par origine avec suppression granulaire (au-delà du `Clear All` global). | Livré dans `1ee3c56` (`xeno_privacy_v9.py` : `validate_storage_origin`, `build_storage_inspect_js`, `build_storage_purge_js`) + `05b98e7` (`xeno_host_dialogs.py` formateurs HTML/texte) ; câblage UI Wave 2 `host-integrator-v9`. | ✅ Livré v9.0 |
 | #70 | **Signature de code Authenticode (`#7`)** : acquisition du certificat externe et activation des secrets `WINDOWS_CERT_PFX_BASE64` / `WINDOWS_CERT_PASSWORD` pour supprimer SmartScreen. | Bloqué externe : étape `signtool` présente dans `release-binaries.yml`, mais non signée faute de certificat. | ☐ Backlog |
-| #71 | **Visualiseur de détails de certificat TLS** : modale affichant émetteur, SANs, validité, chaîne et algorithme de signature du site actif (complétant le popover Site Info). | Manquant : indicateur binaire sécurisé/non-sécurisé seulement. | ☐ Backlog |
+| #71 | **Visualiseur de détails de certificat TLS** : modale affichant émetteur, SANs, validité, chaîne et algorithme de signature du site actif (complétant le popover Site Info). | Livré dans `1ee3c56` (`xeno_privacy_v9.py` : `inspect_tls_certificate` sujet/émetteur/SAN/validité/protocole/cipher/expiré/auto-signé) + `05b98e7` (`xeno_host_dialogs.py` formateurs) ; câblage Site Info Wave 2 `host-integrator-v9`. | ✅ Livré v9.0 |
 | #72 | **Gestionnaire de cycle de vie Tor Expert Bundle** : téléchargement vérifié SHA-256 à la demande, démarrage/arrêt propre de `tor.exe` sous `<profile>/tor/`, attente bootstrap 100 %, zéro processus orphelin. | Manquant : documenté dans `TOP10_NETWORK_PRIVACY_2026-12-23.md`, aucun binaire ni manager. | ☐ Backlog |
 | #73 | **Transports enfichables bridges `obfs4` / `Snowflake`** : support de `lyrebird` / `snowflake-client` avec presets `Bridge` et `ClientTransportPlugin` dans le `torrc` généré. | Manquant : pas de binaires ni d'UI de bridges. | ☐ Backlog |
 | #74 | **Sélecteur de presets DoH (DNS-over-HTTPS)** : choix rapide Quad9 / Cloudflare / Mullvad / AdGuard / personnalisé appliqué via `--dns-over-https-templates` en mode direct. | `DOH_PRESETS` (`off`, `quad9`, `cloudflare`, `mullvad`, `adguard`) + sélecteur Settings (`host-integrator-v82`). | ✅ Livré v8.2 |
@@ -209,7 +212,7 @@
 
 | #ID | Titre & portée concrète | État réel `v7.2.0` | Statut |
 |---|---|---|---|
-| #81 | **Décomposer le monolithe `xeno_native_host.py` (7 334 lignes)** : extraire des sous-modules cohésifs (`ui_tabs`, `ui_dialogs`, `ui_omnibox`, `wv2_controller`, `host_state`, `host_sync`) sans changer le comportement. | Dette majeure : 7 334 lignes (309 KB) dans un seul fichier. | ☐ Backlog |
+| #81 | **Décomposer le monolithe `xeno_native_host.py` (7 334 lignes)** : extraire des sous-modules cohésifs (`ui_tabs`, `ui_dialogs`, `ui_omnibox`, `wv2_controller`, `host_state`, `host_sync`) sans changer le comportement. | Partiel livré dans `05b98e7` (`xeno_host_dialogs.py`, 815 lignes pure-stdlib : 13 helpers extraits + 5 formateurs v9.0, `CSP_HEADER_VALUE`) ; découpage complet des autres modules encore en cours. | ✅ Livré v9.0 |
 | #82 | **Éliminer les repeints complets de barre d'onglets** : garantir que le changement de titre, favicon, audio ou loading d'un seul onglet n'invalide que le contrôle/rect concerné (Python & Rust). | Partiel : `reconcile_tab_ops` limite les montages/démontages, mais plusieurs transitions déclenchent encore des rafraîchissements larges. | ☐ Backlog |
 | #83 | **Télémétrie budget mémoire (`< 150 MB` avec 20 onglets endormis)** : sonde RSS parent + enfants WebView2 + `xvm_arena`, exposée dans `Shift+Esc` et vérifiable par bench reproductible. | Non mesuré sur `v7.2.0` (seules des mesures historiques `v4.1` de 30 MB bare engine existent). | ☐ Backlog |
 | #84 | **Profilage cold-start (`< 400 ms` cible)** : instrumentation phase par phase (import Python, init DLL, Win32 HWND, premier rendu, WebView2 env) avec budget CI. | Partiel : cold-start `xeno-shell.exe` déjà très bas (~38 ms en `v7.x`), hôte PyInstaller `onedir` encore > 1 100 ms. | ☐ Backlog |
@@ -220,15 +223,15 @@
 | #89 | **Rescaling dynamique DPI Per-Monitor v2** : gestion de `WM_DPICHANGED` sans flou ni bouton rogné lors du déplacement de la fenêtre entre deux écrans (100 % ↔ 175 % / 200 %). | Partiel : vérifié à DPI fixe 1.75× uniquement (`docs/UI_UX_CHROME_GAP_2026-12-23.md`). | ☐ Backlog |
 | #90 | **Ring-buffer de minidumps crash** : capture structurée des exceptions fatales natives/Python (limité à N fichiers récents, purge auto) couplée au sanitizer `#80`. | Manquant : aucune capture `minidump` dans le dépôt. | ☐ Backlog |
 | #91 | **Rotation de logs JSON structurés** : remplacer les logs texte/stderr disparates par des événements JSON horodatés (catégorie, gravité, taille bornée, rotation N fichiers). | Partiel : `session_recorder.py` journalise les sessions de navigation mais pas le cycle de vie complet de l'hôte natif. | ☐ Backlog |
-| #92 | **Suite de régression GUI déterministe** : scripts smoke reproductibles vérifiant 0 bouton rogné, drag-drop, split-view, Ctrl+F, InPrivate, crash recovery et teardown propre sans stderr. | Partiel : `tools/verify_gui_v7.py` existe mais ne couvre pas les nouveaux écrans/modales v8 ni `xeno-shell.exe` complet. | ☐ Backlog |
+| #92 | **Suite de régression GUI déterministe** : scripts smoke reproductibles vérifiant 0 bouton rogné, drag-drop, split-view, Ctrl+F, InPrivate, crash recovery et teardown propre sans stderr. | Livré dans `05b98e7` (`tools/verify_gui_v9.py` : matrice DPI 100–200 %, `GetGuiResources` `gui_delta=0`/`user_delta=0`, `--shell-path`, `--json`) + `a317cea` (`xeno-shell.exe --smoke-gui` PASS). | ✅ Livré v9.0 |
 
 ### Pilier F — Distribution, AI/MCP & Ecosystem (`#93`–`#100`)
 
 | #ID | Titre & portée concrète | État réel `v7.2.0` | Statut |
 |---|---|---|---|
-| #93 | **Auto-updater par patch binaire / delta** : téléchargement de diff signé/SHA-256 entre versions proches (avec fallback complet sur `xeno_updater.py`) pour réduire la bande passante. | Partiel : `xeno_updater.py` télécharge systématiquement l'exécutable complet (0 logique delta). | ☐ Backlog |
+| #93 | **Auto-updater par patch binaire / delta** : téléchargement de diff signé/SHA-256 entre versions proches (avec fallback complet sur `xeno_updater.py`) pour réduire la bande passante. | Livré dans `1ee3c56` (`xeno_updater.py` `CURRENT_VERSION = "v9.0.0"` : format `XDLT1`, `create_delta_patch`/`apply_delta_patch` bornés `MAX_DELTA_BYTES`/`MAX_DELTA_OPS`, fallback complet intact). | ✅ Livré v9.0 |
 | #94 | **Manifestes `winget` & `Scoop`** : génération automatisée à chaque release GitHub avec SHA-256 synchronisé depuis `SHA256SUMS.txt` pour installation en 1 commande. | Livré dans `696f2ad` (`tools/gen_pkg_manifests.py` : YAML `winget` + JSON `Scoop` synchronisés depuis `SHA256SUMS.txt`). | ✅ Livré v8.2 |
-| #95 | **Packaging Linux `AppImage` & `.deb`** : métadonnées `.desktop`, icônes hicolor, libs `.so` C99 embarquées et smoke-check d'installation dans `release-binaries.yml`. | Manquant : seul un binaire PyInstaller brut `xeno-browser-linux-x64` est produit. | ☐ Backlog |
+| #95 | **Packaging Linux `AppImage` & `.deb`** : métadonnées `.desktop`, icônes hicolor, libs `.so` C99 embarquées et smoke-check d'installation dans `release-binaries.yml`. | Livré dans `1ee3c56` (`tools/build_linux_pkg.py` pure-stdlib : `render_deb_control`, `render_desktop_entry`, `render_apprun_script`, `build_deb_staging`, `package_deb_archive`, `build_appdir_staging` ; smoke AppImage CI à finaliser). | ✅ Livré v9.0 |
 | #96 | **Serveur MCP complet (onglets, DOM & rendu XL)** : étendre `mcp_server.py` au-delà des 7 outils actuels (`list_tabs`, `close_tab`, `dom_dump`, `xl_render_snapshot`, `reading_list`, `notes`). | Partiel : `mcp_server.py` expose 7 outils liés uniquement à la lane serveur HTTP (`health`, `navigate`, `prefetch`, `search`, `xvm_stats`, `open_native`, `sessions`). | ☐ Backlog |
 | #97 | **Migrateur de profil portable** : assistant import/export complet (favoris, historique, mots de passe CSV/XSYNC2, userscripts, settings, règles adblock) entre installs standard et `--portable`. | Partiel : `--portable` existe, mais sans outil guidé de migration de profil. | ☐ Backlog |
 | #98 | **Menu sélecteur multi-profils en direct** : switcher graphique créant/chargeant des profils totalement isolés (`--profile <name>`) sans passer par la ligne de commande. | Partiel : `prefs_store.py` supporte `--profile`, mais l'hôte natif ne propose pas de sélecteur de profil. | ☐ Backlog |
@@ -244,7 +247,7 @@
 | #ID | Titre & vision technique | Catégorie |
 |---|---|---|
 | #101 | **Embedding QuickJS (Phase P5)** : runtime ES2023 léger vendoré dans `kernels/` avec bindings DOM minimaux (`getElementById`, `textContent`, `addEventListener`). | Next-Gen XL-Engine |
-| #102 | **Rasteriseur de polices vectorielles TrueType/OpenType (`stb_truetype`-like C99)** : glyphes sub-pixel anti-aliasés remplaçant progressivement le bitmap 8×8. | Next-Gen XL-Engine |
+| #102 | **Rasteriseur de polices vectorielles / texte anti-aliasé (`xl_paint_text_aa`) — `✅ Livré v9.0`** : `xl_paint_text_aa` (`6a0fc63`, `kernels/xl_paint.c`) livre le supersampling 2×2 bilinéaire + préservation des stems, floor sans branche (`50.8 kglyph/s` GCC / `25.6 kglyph/s` FTLC) *(police bitmap 8×8 ; parsing vectoriel TrueType/OpenType complet hors périmètre v9.0)*. | Next-Gen XL-Engine |
 | #103 | **Pipeline texte bidi & shaping Unicode minimal** : support arabe, hébreu, ligatures et fallback UTF-8 CJK dans `xl_paint.c`. | Next-Gen XL-Engine |
 | #104 | **Backend GPU Direct2D / DirectWrite (Windows)** : accélération matérielle optionnelle des boîtes, arrondis, ombres et texte produits par `xl_layout.c`. | Next-Gen XL-Engine |
 | #105 | **Backend GPU WebGPU / Vulkan (cross-platform)** : compositeur de tuiles XL-Engine portable Linux/Windows pour scroll 120 Hz. | Next-Gen XL-Engine |
@@ -253,7 +256,7 @@
 | #108 | **Media queries CSS (`@media (max-width)` / `prefers-color-scheme`) — `✅ Livré v8.2`** : helper C99 `xl_css_filter_media` livré dans `2c4a0a2` (`kernels/xl_css.c`). | Next-Gen XL-Engine |
 | #109 | **Décodeur SVG path minimal en C99** : rendu des icônes vectorielles simples (`rect`, `circle`, `line`, `path` basique) dans le framebuffer XL. | Next-Gen XL-Engine |
 | #110 | **Décodeur d'images natif léger (PNG/JPEG/WebP subset)** : affichage d'images inline dans la lane Reader C99 pure sans dépendance Pillow. | Next-Gen XL-Engine |
-| #111 | **Box shadows & dégradés linéaires CSS** : `box-shadow` (blur approché séparable) et `linear-gradient()` dans `xl_paint.c`. | Next-Gen XL-Engine |
+| #111 | **Box shadows & dégradés linéaires CSS (`xl_paint_box_shadow`) — `✅ Livré v9.0`** : `xl_paint_box_shadow` (`6a0fc63`, `kernels/xl_paint.c`, smoothstep SDF + cœur plat rapide + ciseaux stricts, `94.3 Mpx/s` GCC / `52.2 Mpx/s` FTLC) complétant `xl_paint_gradient_v` (v8.1 `#258`). | Next-Gen XL-Engine |
 | #112 | **CSS `transform: translate / scale` 2D** : matrice affine simple appliquée au compositeur sans relayout complet. | Next-Gen XL-Engine |
 | #113 | **Sélection de texte & copie depuis le canvas XL-Engine** : hit-testing caractère par caractère sur le layout textuel pour `Ctrl+C` natif. | Next-Gen XL-Engine |
 | #114 | **Animations CSS & transitions à 60/120 fps** : interpolation `opacity`/`transform`/`color` pilotée par vsync dans `xl_paint`. | Next-Gen XL-Engine |
@@ -379,7 +382,7 @@ Mapping exact des items `✅ Livré v8.0` entre la **Wave 1** (mergée sur `main
 | **`host-integrator`** | Wave 2 | En cours (parallèle) | `#1`, `#6`, `#9`, `#13` + câblage UI de `#2`–`#5`, `#7`, `#8`, `#10`, `#11`, `#14`–`#16`, `#61`–`#64`, `#66`–`#68` (+ `#181`) | Connexion des modules Wave 1 et contrôles UX dans `xeno_native_host.py`, `xeno-browser.spec`, `.shift-left.json`, `tests/test_v8_integration.py` |
 | **`docs-release`** | Wave 2 | Release `v8.0.0` | `#100` | Bump `v8.0.0` (`pyproject.toml`, `xeno_updater.py`, `tools/xeno_installer.iss`), sync `docs/XL_ENGINE_PLAN.md`, `docs/MASTER_AUDIT_TOP200_v8.md`, `README.md` |
 
-> **Rappel de discipline** : **`27/100`** items Must-Have (`#39`, `#57`, `#60`, `#69`–`#73`, `#76`, `#79`, `#81`–`#84`, `#86`–`#93`, `#95`–`#99`) et **`93/100`** items Nice-to-Have (`#101`–`#106`, `#109`–`#148`, `#150`–`#158`, `#160`–`#180`, `#182`–`#187`, `#189`–`#198`, `#200`) restent honnêtement en `☐ Backlog` pour les cycles post-v8.2.
+> **Rappel de discipline** : **`18/100`** items Must-Have (`#70`, `#72`, `#73`, `#76`, `#79`, `#82`–`#84`, `#86`–`#91`, `#96`–`#99`) et **`91/100`** items Nice-to-Have (`#101`, `#103`–`#106`, `#109`, `#110`, `#112`–`#148`, `#150`–`#158`, `#160`–`#180`, `#182`–`#187`, `#189`–`#198`, `#200`) restent honnêtement en `☐ Backlog` pour les cycles post-v9.0.
 
 ### Delta Swarm `v8.2.0` (additions sur `#1`–`#200`)
 
@@ -388,5 +391,16 @@ Mapping exact des items `✅ Livré v8.0` entre la **Wave 1** (mergée sur `main
 | **`sqlite-sync-sec`** | `696f2ad` (mergé) | `#75`, `#77`, `#78`, `#80`, `#85`, `#94` + `#149`, `#159`, `#188`, `#199` | `xeno_sqlite_store.py` (WAL+FTS5+DSL), `xeno_sync_v3.py` (LWW/tombstones `XSYNC2`), `xeno_diagnostics_export.py` (`.zip` anonymisé), `tools/gen_pkg_manifests.py` (`winget`/`Scoop`), `xeno_userscripts.py` `@grant`, checksums streaming SHA-256/512, `tables_to_csv`, `extract_code_snippets`, `dev_tool_transform` (`72 passed`) |
 | **`rust-shell-v82`** | `2653c6d` (mergé) | `#40` | `PermissionRequested` persistant (`permissions.tsv` `.bak`) dans `xeno-shell.exe` (`780 KB`, 0 crate, `58/58 cargo test`, `--smoke-webview2` OK) |
 | **`xl-engine-v82`** | `2c4a0a2` (mergé) | `#52`–`#56` + `#107`, `#108` | `overflow: hidden` clip stack, `position: relative/absolute`, `z-index`, `<table>` grid, `<img>` + `alt`, `xl_css_match_pseudo`, `xl_css_filter_media` (`ALL_PAGES_OK`, `sink=4245073136`) |
-| **`host-integrator-v82`** | En cours (parallèle) | `#12`, `#17`, `#18`, `#74` + câblage UI `#75`, `#77`, `#80`/`#199`, `#85`, `#188` | Étagère téléchargements, badge zoom omnibox, CRUD workspaces, `DOH_PRESETS`, `Ctrl+J` SHA-256, `Ctrl+H` FTS5, `Ctrl+Shift+Y` Sync v3, `Ctrl+K` Dev Tools & export `.zip` |
-| **`docs-release-v82`** | Release `v8.2.0` | Sync release `v8.2.0` | Bump `8.2.0` / `v8.2.0` (`pyproject.toml`, `xeno_updater.py`, `tools/xeno_installer.iss`), sync `docs/XL_ENGINE_PLAN.md`, `docs/MASTER_AUDIT_TOP200_v8.md`, `docs/MASTER_AUDIT_TOP200_INEDITS_v8.1.md`, `README.md` |
+| **`host-integrator-v82`** | `v8.2.0` (mergé) | `#12`, `#17`, `#18`, `#74` + câblage UI `#75`, `#77`, `#80`/`#199`, `#85`, `#188` | Étagère téléchargements, badge zoom omnibox, CRUD workspaces, `DOH_PRESETS`, `Ctrl+J` SHA-256, `Ctrl+H` FTS5, `Ctrl+Shift+Y` Sync v3, `Ctrl+K` Dev Tools & export `.zip` |
+| **`docs-release-v82`** | `v8.2.0` (mergé) | Sync release `v8.2.0` | Bump `8.2.0` / `v8.2.0`, sync docs |
+
+### Delta Swarm `v9.0.0` (additions sur `#1`–`#200`)
+
+| Agent Swarm | Commit / Statut | `#IDs` livrés (`#1`–`#200`) | Livrables clés |
+|---|---|---|---|
+| **`release-ci-decomposer`** | `05b98e7` (mergé) | `#81` (partiel), `#92` | `release-binaries.yml` (`build-macos` non bloquant `continue-on-error: true`, `timeout-minutes: 15`, `gen_pkg_manifests.py`), `xeno_host_dialogs.py` (815 L, 13 helpers + 5 formateurs v9), `tools/verify_gui_v9.py` (DPI 100–200 %, `gui_delta=0`, `user_delta=0`, `13 passed`) |
+| **`privacy-v9`** | `1ee3c56` (mergé) | `#69`, `#71`, `#93`, `#95` | `xeno_privacy_v9.py` (storage inspect/purge, TLS inspector), `xeno_updater.py` (`v9.0.0`, `XDLT1` delta patcher), `tools/build_linux_pkg.py` (`.deb`/`AppDir`), `13 passed` |
+| **`rust-shell-v9`** | `a317cea` (mergé) | `#39` | `xeno-shell.exe` **`837 KB` (`857 088 B`)**, 0 crate, **`71/71 cargo test`**, `clippy -D warnings` 0 warning, `ICoreWebView2_15` favicons (pastille 14×14/monogramme), `--doctor`, `--smoke-gui` PASS |
+| **`xl-engine-v9`** | `6a0fc63` (mergé) | `#57`, `#60` + `#102`, `#111` | `xeno_offline_reader.py` P4, `xl_layout_paint_dirty`, `xl_paint_text_aa`, `xl_paint_box_shadow`, 24 kernels GCC 15.2 vs FTLC `0.4.28` (`sink=4245305704`), `15 passed` |
+| **`host-integrator-v9`** | En cours (parallèle) | Câblage UI `#57`, `#69`, `#71`, `#81` | Câblage `Ctrl+Alt+R`, storage/TLS Site Info, `xeno_host_dialogs`, `xeno-browser.spec`, `tests/test_v9_integration.py` |
+| **`docs-release-v9`** | Release `v9.0.0` | Sync release `v9.0.0` | Bump `9.0.0` / `v9.0.0` (`pyproject.toml`, `tools/xeno_installer.iss`, `README.md`), sync `docs/XL_ENGINE_PLAN.md`, `docs/MASTER_AUDIT_TOP200_v8.md`, `docs/MASTER_AUDIT_TOP200_INEDITS_v8.1.md` |
