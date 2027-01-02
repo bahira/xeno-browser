@@ -273,7 +273,14 @@ static int xl_contains_ci(const uint8_t *hay, size_t hlen, const char *needle, s
     return 0;
 }
 
-XENO_KERNEL_API int xl_url_is_blocked(const uint8_t *url, size_t n) {
+static int xl_extract_url_host_and_path(
+    const uint8_t *url,
+    size_t n,
+    const uint8_t **host_out,
+    size_t *hlen_out,
+    const uint8_t **path_out,
+    size_t *plen_out
+) {
     if (!url) return 0;
     while (n > 0u && xl_is_ascii_ws(url[0])) {
         url++;
@@ -334,6 +341,31 @@ XENO_KERNEL_API int xl_url_is_blocked(const uint8_t *url, size_t n) {
     }
     if (hlen == 0u) return 0;
 
+    *host_out = host;
+    *hlen_out = hlen;
+
+    size_t pstart = auth_end;
+    if (pstart < n && (url[pstart] == '/' || url[pstart] == '\\')) {
+        size_t pend = pstart;
+        while (pend < n && url[pend] != '?' && url[pend] != '#') pend++;
+        *path_out = url + pstart;
+        *plen_out = pend - pstart;
+    } else {
+        *path_out = NULL;
+        *plen_out = 0u;
+    }
+    return 1;
+}
+
+XENO_KERNEL_API int xl_url_is_blocked(const uint8_t *url, size_t n) {
+    const uint8_t *host = NULL;
+    size_t hlen = 0u;
+    const uint8_t *path = NULL;
+    size_t plen = 0u;
+    if (!xl_extract_url_host_and_path(url, n, &host, &hlen, &path, &plen)) {
+        return 0;
+    }
+
     /* Fast allowlist: localhost, 127.0.0.1, and [::1] skip all checks;
        githubassets.com skips AD_DOMAINS only so /pagead/ path checks still run. */
     if ((hlen == 9u && xl_host_ends_with(host, hlen, "localhost", 9u)) ||
@@ -365,12 +397,7 @@ XENO_KERNEL_API int xl_url_is_blocked(const uint8_t *url, size_t n) {
     }
 
     /* Check path portion for YouTube/Web ad endpoints */
-    size_t pstart = auth_end;
-    if (pstart < n && (url[pstart] == '/' || url[pstart] == '\\')) {
-        size_t pend = pstart;
-        while (pend < n && url[pend] != '?' && url[pend] != '#') pend++;
-        const uint8_t *path = url + pstart;
-        size_t plen = pend - pstart;
+    if (path && plen > 0u) {
         static const char *const AD_PATHS[] = {
             "/pagead/", "/api/stats/ads", "/ptracking", "/adserver", "/doubleclick", "/ads/js/"
         };
@@ -382,4 +409,83 @@ XENO_KERNEL_API int xl_url_is_blocked(const uint8_t *url, size_t n) {
         }
     }
     return 0;
+}
+
+/* Matches newline-delimited ABP-style domain/exception rules (||domain^, @@||allow^).
+ * Exception rules (@@||...) always override matching block rules.
+ * Returns 1 if blocked, 0 if allowed or invalid input. */
+XENO_KERNEL_API int xl_url_rules_match(
+    const uint8_t *url,
+    size_t url_n,
+    const uint8_t *rules,
+    size_t rules_n
+) {
+    if (!url || !rules || url_n == 0u || rules_n == 0u) return 0;
+
+    const uint8_t *host = NULL;
+    size_t hlen = 0u;
+    const uint8_t *path = NULL;
+    size_t plen = 0u;
+    if (!xl_extract_url_host_and_path(url, url_n, &host, &hlen, &path, &plen)) {
+        return 0;
+    }
+
+    int blocked = 0;
+    size_t i = 0u;
+    while (i < rules_n) {
+        size_t line_s = i;
+        while (i < rules_n && rules[i] != '\n' && rules[i] != '\r') i++;
+        size_t line_e = i;
+        while (i < rules_n && (rules[i] == '\n' || rules[i] == '\r')) i++;
+
+        while (line_s < line_e && xl_is_ascii_ws(rules[line_s])) line_s++;
+        while (line_e > line_s && xl_is_ascii_ws(rules[line_e - 1u])) line_e--;
+        size_t ln = line_e - line_s;
+        if (ln == 0u) continue;
+
+        const uint8_t *ln_p = rules + line_s;
+        if (ln_p[0] == '!' || ln_p[0] == '#' || ln_p[0] == '[') continue;
+
+        int is_exc = 0;
+        if (ln >= 2u && ln_p[0] == '@' && ln_p[1] == '@') {
+            is_exc = 1;
+            ln_p += 2u;
+            ln -= 2u;
+        }
+        if (ln < 3u || ln_p[0] != '|' || ln_p[1] != '|') continue;
+        ln_p += 2u;
+        ln -= 2u;
+
+        size_t dom_end = 0u;
+        while (dom_end < ln && ln_p[dom_end] != '^' && ln_p[dom_end] != '/' &&
+               ln_p[dom_end] != '$' && !xl_is_ascii_ws(ln_p[dom_end])) {
+            dom_end++;
+        }
+        size_t dlen = dom_end;
+        while (dlen > 0u && ln_p[dlen - 1u] == '.') dlen--;
+        if (dlen == 0u) continue;
+
+        if (!xl_host_ends_with(host, hlen, (const char *)ln_p, dlen)) continue;
+
+        /* Optional path fragment after domain (e.g. ||example.com/ads^) */
+        int matched = 1;
+        if (dom_end < ln && ln_p[dom_end] == '/') {
+            size_t ps = dom_end;
+            size_t pe = ps;
+            while (pe < ln && ln_p[pe] != '^' && ln_p[pe] != '$') pe++;
+            size_t pat_plen = pe - ps;
+            if (pat_plen > 0u) {
+                if (!path || plen < pat_plen ||
+                    !xl_contains_ci(path, plen, (const char *)(ln_p + ps), pat_plen)) {
+                    matched = 0;
+                }
+            }
+        }
+
+        if (matched) {
+            if (is_exc) return 0;
+            blocked = 1;
+        }
+    }
+    return blocked;
 }

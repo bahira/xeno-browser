@@ -281,6 +281,98 @@ int main(void) {
     g_sink += (size_t)flex_sum + flex_vis;
     printf("BENCH|xl_layout_flex_text|%.3f|%.1f fps\n", t_flex, 60.0 / (t_flex / 1000.0));
 
+    /* 11. xl_css_eval_calc (v8.1) */
+    const char *calc_expr = "calc((100% - 2rem) / 2 + 12px * 3)";
+    size_t calc_len = strlen(calc_expr);
+    t0 = now_ms();
+    size_t calc_sum = 0u;
+    for (int i = 0; i < 100000; i++) {
+        float v = xl_css_eval_calc((const uint8_t *)calc_expr, calc_len, 800.0f, 16.0f);
+        calc_sum += (size_t)(int)(v * 100.0f + 0.5f);
+    }
+    double t_calc = now_ms() - t0;
+    assert(calc_sum > 0u);
+    g_sink += calc_sum;
+    printf("BENCH|xl_css_eval_calc|%.3f|%.0f ops/ms\n", t_calc, 100000.0 / (t_calc > 0.0 ? t_calc : 0.001));
+
+    /* 12. xl_paint_gradient_v (v8.1) */
+    t0 = now_ms();
+    int grad_sum = 0;
+    for (int i = 0; i < 100; i++) {
+        grad_sum += xl_paint_gradient_v(
+            fb, fb_w, fb_h,
+            (float)((i * 7) % 400), (float)((i * 5) % 200),
+            640.0f, 400.0f,
+            0xE01A2232u, 0xC0F2C97Du
+        );
+    }
+    double t_grad = now_ms() - t0;
+    assert(grad_sum == 100);
+    g_sink += (size_t)grad_sum + (size_t)fb[(100u * fb_w + 100u) * 4u];
+    printf("BENCH|xl_paint_gradient_v|%.3f|%.1f Mpx/s\n", t_grad, (100.0 * 640.0 * 400.0 / 1e6) / ((t_grad > 0.0 ? t_grad : 0.001) / 1000.0));
+
+    /* 13. xl_paint_scroll_blit (v8.1) */
+    t0 = now_ms();
+    int sb_sum = 0;
+    for (int i = 0; i < 200; i++) {
+        sb_sum += xl_paint_scroll_blit(fb, fb_w, fb_h, (i & 1) ? -24 : 24);
+    }
+    double t_sb = now_ms() - t0;
+    assert(sb_sum == 200 * 24);
+    g_sink += (size_t)sb_sum;
+    printf("BENCH|xl_paint_scroll_blit|%.3f|%.1f Mpx/s\n", t_sb, (200.0 * (double)fb_w * (double)(fb_h - 24u) / 1e6) / ((t_sb > 0.0 ? t_sb : 0.001) / 1000.0));
+
+    /* 14. xl_layout_hit_test (v8.1) */
+    float htx[256], hty[256], htw[256], hth[256];
+    uint8_t htv[256];
+    for (size_t i = 0u; i < 256u; i++) {
+        htx[i] = (float)((i * 17u) % 800u);
+        hty[i] = (float)((i * 13u) % 600u);
+        htw[i] = 120.0f;
+        hth[i] = 60.0f;
+        htv[i] = (uint8_t)((i % 5u) != 0u);
+    }
+    t0 = now_ms();
+    size_t ht_sum = 0u;
+    for (int i = 0; i < 50000; i++) {
+        int32_t hit = xl_layout_hit_test(
+            htx, hty, htw, hth, htv, 256u,
+            (float)((i * 29) % 900), (float)((i * 31) % 650)
+        );
+        ht_sum += (size_t)(hit + 1);
+    }
+    double t_ht = now_ms() - t0;
+    assert(ht_sum > 0u);
+    g_sink += ht_sum;
+    printf("BENCH|xl_layout_hit_test|%.3f|%.0f ops/ms\n", t_ht, 50000.0 / (t_ht > 0.0 ? t_ht : 0.001));
+
+    /* 15. xl_url_rules_match (v8.1) */
+    const char *abp_rules =
+        "! Sample ABP rules\n"
+        "||doubleclick.net^\n"
+        "||googlesyndication.com^\n"
+        "||tracker.example.org^\n"
+        "||ads.test.net/banner^\n"
+        "@@||safe.tracker.example.org^\n";
+    size_t abp_n = strlen(abp_rules);
+    const char *volatile u_r1 = "https://sub.doubleclick.net/pixel";
+    const char *volatile u_r2 = "https://safe.tracker.example.org/ok";
+    const char *volatile u_r3 = "https://github.com/bahira/xeno-browser";
+    const size_t u_l1 = strlen(u_r1);
+    const size_t u_l2 = strlen(u_r2);
+    const size_t u_l3 = strlen(u_r3);
+    t0 = now_ms();
+    size_t rm_sum = 0u;
+    for (int i = 0; i < 50000; i++) {
+        rm_sum += (size_t)xl_url_rules_match((const uint8_t *)u_r1, u_l1, (const uint8_t *)abp_rules, abp_n);
+        rm_sum += (size_t)xl_url_rules_match((const uint8_t *)u_r2, u_l2, (const uint8_t *)abp_rules, abp_n);
+        rm_sum += (size_t)xl_url_rules_match((const uint8_t *)u_r3, u_l3, (const uint8_t *)abp_rules, abp_n);
+    }
+    double t_rm = now_ms() - t0;
+    assert(rm_sum == 50000u);
+    g_sink += rm_sum;
+    printf("BENCH|xl_url_rules_match|%.3f|%.0f ops/ms\n", t_rm, 150000.0 / (t_rm > 0.0 ? t_rm : 0.001));
+
     free(html); free(dom_out); free(css); free(css_out); free(fb);
     free(sh_out); free(m_in); free(m_out); free(m_dst);
     free(lh); free(lm); free(lyt); free(lyb); free(lvis);

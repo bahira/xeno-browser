@@ -52,6 +52,13 @@ XENO_KERNEL_API size_t xl_html_shield_strip(
 
 XENO_KERNEL_API int xl_url_is_blocked(const uint8_t *url, size_t n);
 
+XENO_KERNEL_API int xl_url_rules_match(
+    const uint8_t *url,
+    size_t url_n,
+    const uint8_t *rules,
+    size_t rules_n
+);
+
 /* kernels/xl_dom.c */
 XENO_KERNEL_API size_t xl_dom_dump(const uint8_t *html, size_t n, uint8_t *out, size_t out_cap);
 
@@ -95,6 +102,30 @@ XENO_KERNEL_API int xl_css_parse_color(
     const uint8_t *s,
     size_t n,
     uint32_t *out
+);
+
+XENO_KERNEL_API float xl_css_eval_calc(
+    const uint8_t *expr,
+    size_t n,
+    float parent_px,
+    float rem_px
+);
+
+XENO_KERNEL_API size_t xl_css_match_style_ex(
+    const uint8_t *css,
+    size_t css_n,
+    const uint8_t *tag,
+    size_t tag_n,
+    const uint8_t *elem_id,
+    size_t id_n,
+    const uint8_t *classes,
+    size_t cls_n,
+    const uint8_t *ancestor_path,
+    size_t anc_n,
+    const uint8_t *attrs,
+    size_t attrs_n,
+    uint8_t *out,
+    size_t out_cap
 );
 
 /* kernels/xl_paint.c */
@@ -146,6 +177,57 @@ XENO_KERNEL_API int xl_paint_rounded_rect(
     uint32_t rgba
 );
 
+XENO_KERNEL_API int xl_paint_boxes_clipped(
+    uint8_t *fb,
+    uint32_t fb_w,
+    uint32_t fb_h,
+    const float *x,
+    const float *y,
+    const float *w,
+    const float *h,
+    const uint32_t *rgba,
+    size_t n_boxes,
+    float clip_x,
+    float clip_y,
+    float clip_w,
+    float clip_h
+);
+
+XENO_KERNEL_API size_t xl_paint_text_clipped(
+    uint8_t *fb,
+    uint32_t fb_w,
+    uint32_t fb_h,
+    float x,
+    float y,
+    const uint8_t *text,
+    size_t len,
+    uint32_t rgba,
+    uint32_t scale,
+    float clip_x,
+    float clip_y,
+    float clip_w,
+    float clip_h
+);
+
+XENO_KERNEL_API int xl_paint_scroll_blit(
+    uint8_t *fb,
+    uint32_t fb_w,
+    uint32_t fb_h,
+    int32_t dy
+);
+
+XENO_KERNEL_API int xl_paint_gradient_v(
+    uint8_t *fb,
+    uint32_t fb_w,
+    uint32_t fb_h,
+    float x,
+    float y,
+    float w,
+    float h,
+    uint32_t top_rgba,
+    uint32_t bot_rgba
+);
+
 /* kernels/xl_layout.c (XL-Engine P2 — DOM + CSS -> block/inline box layout) */
 XENO_KERNEL_API size_t xl_layout_collapse_margins(
     const float *mt,
@@ -183,6 +265,17 @@ XENO_KERNEL_API int xl_layout_paint_doc(
     uint32_t fb_h,
     float scroll_y,
     size_t *visible_out
+);
+
+XENO_KERNEL_API int32_t xl_layout_hit_test(
+    const float *x,
+    const float *y,
+    const float *w,
+    const float *h,
+    const uint8_t *visible,
+    size_t n,
+    float px,
+    float py
 );
 
 /* kernels/xeno_media_codec.c */

@@ -106,11 +106,90 @@ static void print_usage(void) {
     fprintf(
         stderr,
         "Usage:\n"
-        "  xeno-xl-cli dom    <file.html>\n"
-        "  xeno-xl-cli css    <file.css>\n"
-        "  xeno-xl-cli shield <file.html>\n"
-        "  xeno-xl-cli render <file.html> <out.xmg|out.ppm> [--css f.css] [--size WxH] [--scroll Y] [--text label]\n"
+        "  xeno-xl-cli dom       <file.html>\n"
+        "  xeno-xl-cli css       <file.css>\n"
+        "  xeno-xl-cli shield    <file.html>\n"
+        "  xeno-xl-cli inspect   <file.html> [--css f.css] [--size WxH] [--scroll Y]\n"
+        "  xeno-xl-cli svg-boxes <file.html> [-o out.svg | out.svg] [--css f.css] [--size WxH] [--scroll Y]\n"
+        "  xeno-xl-cli render    <file.html> [-o out.xmg|out.ppm | out.xmg|out.ppm] [--css f.css] [--size WxH] [--scroll Y] [--text label]\n"
     );
+}
+
+static int parse_layout_args(
+    int argc, char **argv, int start_idx,
+    const char **out_path,
+    const char **css_path,
+    const char **overlay_text,
+    uint32_t *w_out,
+    uint32_t *h_out,
+    float *scroll_y_out
+) {
+    for (int i = start_idx; i < argc; i++) {
+        const char *a = argv[i];
+        if ((strcmp(a, "-o") == 0 || strcmp(a, "--out") == 0) && i + 1 < argc) {
+            if (out_path) *out_path = argv[++i];
+            else i++;
+        } else if (strcmp(a, "--css") == 0 && i + 1 < argc) {
+            if (css_path) *css_path = argv[++i];
+            else i++;
+        } else if (strcmp(a, "--size") == 0 && i + 1 < argc) {
+            if (!parse_size_arg(argv[++i], w_out, h_out)) {
+                fprintf(stderr, "Invalid --size (expected WxH)\n");
+                return 0;
+            }
+        } else if (strcmp(a, "--scroll") == 0 && i + 1 < argc) {
+            if (scroll_y_out) *scroll_y_out = (float)atof(argv[++i]);
+            else i++;
+        } else if (strcmp(a, "--text") == 0) {
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                if (overlay_text) *overlay_text = argv[++i];
+                else i++;
+            }
+        } else if (a[0] == '-') {
+            fprintf(stderr, "Unknown option: %s\n", a);
+            return 0;
+        } else if (out_path && !(*out_path)) {
+            *out_path = a;
+        } else {
+            fprintf(stderr, "Unexpected positional argument: %s\n", a);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int write_svg_boxes(
+    FILE *fp,
+    uint32_t w, uint32_t h,
+    float scroll_y,
+    const float *xs, const float *ys, const float *ws, const float *hs,
+    const uint32_t *cs, const uint8_t *vis,
+    size_t n
+) {
+    if (fprintf(
+            fp,
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%u\" height=\"%u\" viewBox=\"0 0 %u %u\">\n"
+            "<rect x=\"0\" y=\"0\" width=\"%u\" height=\"%u\" fill=\"#06070a\"/>\n",
+            (unsigned)w, (unsigned)h, (unsigned)w, (unsigned)h,
+            (unsigned)w, (unsigned)h) < 0) {
+        return 0;
+    }
+    for (size_t i = 0u; i < n; i++) {
+        if (!vis[i]) continue;
+        uint32_t rgb = cs[i] & 0x00FFFFFFu;
+        uint32_t a = (cs[i] >> 24) & 0xFFu;
+        float op = (float)a / 255.0f;
+        float by = ys[i] - scroll_y;
+        if (fprintf(
+                fp,
+                "<rect data-box=\"%zu\" x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" height=\"%.1f\" "
+                "fill=\"#%06x\" fill-opacity=\"%.2f\" stroke=\"#f2c97d\" stroke-width=\"1\"/>\n",
+                i, (double)xs[i], (double)by, (double)ws[i], (double)hs[i],
+                (unsigned)rgb, (double)op) < 0) {
+            return 0;
+        }
+    }
+    return (fprintf(fp, "</svg>\n") >= 0) ? 1 : 0;
 }
 
 int main(int argc, char **argv) {
@@ -164,30 +243,90 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    if (strcmp(cmd, "render") == 0) {
-        if (argc < 4) { print_usage(); return 2; }
+    if (strcmp(cmd, "inspect") == 0 || strcmp(cmd, "svg-boxes") == 0) {
+        int is_svg = (strcmp(cmd, "svg-boxes") == 0);
         const char *html_path = argv[2];
-        const char *out_path = argv[3];
+        const char *out_path = NULL;
+        const char *css_path = NULL;
+        uint32_t w = 1200u, h = 800u;
+        float scroll_y = 0.0f;
+
+        if (!parse_layout_args(argc, argv, 3, is_svg ? &out_path : NULL, &css_path, NULL, &w, &h, &scroll_y)) {
+            print_usage();
+            return 2;
+        }
+
+        size_t hn = 0u, cn = 0u;
+        uint8_t *html = read_entire_file(html_path, &hn);
+        if (!html) { fprintf(stderr, "Cannot read %s\n", html_path); return 1; }
+        uint8_t *css = css_path ? read_entire_file(css_path, &cn) : NULL;
+
+        size_t cap = 4096u;
+        float *xs = (float *)malloc(cap * sizeof(float));
+        float *ys = (float *)malloc(cap * sizeof(float));
+        float *ws = (float *)malloc(cap * sizeof(float));
+        float *hs = (float *)malloc(cap * sizeof(float));
+        uint32_t *cs = (uint32_t *)malloc(cap * sizeof(uint32_t));
+        uint8_t *vis = (uint8_t *)malloc(cap);
+        if (!xs || !ys || !ws || !hs || !cs || !vis) {
+            free(xs); free(ys); free(ws); free(hs); free(cs); free(vis);
+            free(css); free(html);
+            return 1;
+        }
+
+        size_t total = xl_layout_doc_boxes(
+            html, hn, css, cn, (float)w, scroll_y, (float)h,
+            xs, ys, ws, hs, cs, vis, cap
+        );
+        size_t count = (total < cap) ? total : cap;
+        size_t n_vis = 0u;
+        for (size_t i = 0u; i < count; i++) {
+            if (vis[i]) n_vis++;
+        }
+
+        int ok = 1;
+        if (is_svg) {
+            if (out_path) {
+                FILE *fp = fopen(out_path, "wb");
+                if (!fp) {
+                    ok = 0;
+                } else {
+                    ok = write_svg_boxes(fp, w, h, scroll_y, xs, ys, ws, hs, cs, vis, count);
+                    if (fclose(fp) != 0) ok = 0;
+                }
+                printf("XL_CLI_SVG|viewport=%ux%u|boxes=%zu|visible=%zu|ok=%d\n",
+                       (unsigned)w, (unsigned)h, total, n_vis, ok);
+            } else {
+                ok = write_svg_boxes(stdout, w, h, scroll_y, xs, ys, ws, hs, cs, vis, count);
+            }
+        } else {
+            printf("XL_CLI_INSPECT|viewport=%ux%u|boxes=%zu|visible=%zu\n",
+                   (unsigned)w, (unsigned)h, total, n_vis);
+            size_t show = (count < 256u) ? count : 256u;
+            for (size_t i = 0u; i < show; i++) {
+                printf("BOX|i=%zu|x=%.1f|y=%.1f|w=%.1f|h=%.1f|rgba=0x%08X|vis=%u\n",
+                       i, (double)xs[i], (double)ys[i], (double)ws[i], (double)hs[i],
+                       (unsigned)cs[i], (unsigned)vis[i]);
+            }
+        }
+
+        free(xs); free(ys); free(ws); free(hs); free(cs); free(vis);
+        free(css); free(html);
+        return ok ? 0 : 1;
+    }
+
+    if (strcmp(cmd, "render") == 0) {
+        const char *html_path = argv[2];
+        const char *out_path = NULL;
         const char *css_path = NULL;
         const char *overlay_text = NULL;
         uint32_t w = 1200u, h = 800u;
         float scroll_y = 0.0f;
 
-        for (int i = 4; i < argc; i++) {
-            if (strcmp(argv[i], "--css") == 0 && i + 1 < argc) {
-                css_path = argv[++i];
-            } else if (strcmp(argv[i], "--size") == 0 && i + 1 < argc) {
-                if (!parse_size_arg(argv[++i], &w, &h)) {
-                    fprintf(stderr, "Invalid --size (expected WxH)\n");
-                    return 2;
-                }
-            } else if (strcmp(argv[i], "--scroll") == 0 && i + 1 < argc) {
-                scroll_y = (float)atof(argv[++i]);
-            } else if (strcmp(argv[i], "--text") == 0) {
-                if (i + 1 < argc && argv[i + 1][0] != '-') {
-                    overlay_text = argv[++i];
-                }
-            }
+        if (!parse_layout_args(argc, argv, 3, &out_path, &css_path, &overlay_text, &w, &h, &scroll_y) ||
+            !out_path || out_path[0] == '\0') {
+            print_usage();
+            return 2;
         }
 
         size_t hn = 0u, cn = 0u;
