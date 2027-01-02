@@ -64,6 +64,11 @@ extern "C" {
     fn xw2_tab_open_devtools(wv_ptr: *mut c_void);
     fn xw2_tab_close(ctrl_ptr: *mut c_void, wv_ptr: *mut c_void);
     fn xw2_env_release(env_ptr: *mut c_void);
+    fn xw2_set_shield_paused(paused: i32);
+}
+
+pub fn set_shield_paused(paused: bool) {
+    unsafe { xw2_set_shield_paused(i32::from(paused)) };
 }
 
 fn to_wide_nul(s: &str) -> Vec<u16> {

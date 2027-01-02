@@ -41,11 +41,14 @@ pub enum TabHit {
     NewTab,
 }
 
+pub const MAX_CLOSED_TABS: usize = 25;
+
 #[derive(Debug, Clone)]
 pub struct ClosedTab {
     pub title: String,
     pub url: String,
     pub pinned: bool,
+    pub closed_ts: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -241,15 +244,29 @@ impl TabStrip {
     }
 
     /// Uses the statically linked C99 `xl_xvm_pick_victim` kernel to choose the best
-    /// idle candidate tab (non-active, non-pinned, non-audio, non-sleeping) to put to sleep.
-    pub fn pick_tab_to_sleep(&self, now_tick: f32, idle_secs: f32) -> Option<usize> {
+    /// idle candidate tab (non-active, non-pinned, non-audio, non-sleeping, non-whitelisted)
+    /// to put to sleep.
+    pub fn pick_tab_to_sleep_with<F>(
+        &self,
+        now_tick: f32,
+        idle_secs: f32,
+        mut is_whitelisted: F,
+    ) -> Option<usize>
+    where
+        F: FnMut(&str) -> bool,
+    {
         let mut candidate_indices = Vec::new();
         let mut last_ticks = Vec::new();
         let mut hits = Vec::new();
         let mut raw_kbs = Vec::new();
 
         for (idx, tab) in self.tabs.iter().enumerate() {
-            if idx == self.active_idx || tab.pinned || tab.is_playing_audio || tab.sleeping {
+            if idx == self.active_idx
+                || tab.pinned
+                || tab.is_playing_audio
+                || tab.sleeping
+                || is_whitelisted(&tab.url)
+            {
                 continue;
             }
             if now_tick - tab.last_active_tick < idle_secs {
@@ -265,16 +282,95 @@ impl TabStrip {
         candidate_indices.get(rel).copied()
     }
 
+    #[cfg(test)]
     pub fn sleep_idle_tabs(&mut self, now_tick: f32, idle_secs: f32, max_to_sleep: usize) -> Vec<u64> {
+        self.sleep_idle_tabs_with(now_tick, idle_secs, max_to_sleep, |_| false)
+    }
+
+    pub fn sleep_idle_tabs_with<F>(
+        &mut self,
+        now_tick: f32,
+        idle_secs: f32,
+        max_to_sleep: usize,
+        mut is_whitelisted: F,
+    ) -> Vec<u64>
+    where
+        F: FnMut(&str) -> bool,
+    {
         let mut slept = Vec::new();
         for _ in 0..max_to_sleep {
-            let Some(victim_idx) = self.pick_tab_to_sleep(now_tick, idle_secs) else {
+            let Some(victim_idx) = self.pick_tab_to_sleep_with(now_tick, idle_secs, &mut is_whitelisted) else {
                 break;
             };
             self.set_sleeping(victim_idx, true);
             slept.push(self.tabs[victim_idx].id);
         }
         slept
+    }
+
+    #[cfg(test)]
+    pub fn duplicate_count(&self) -> usize {
+        let mut seen: Vec<&str> = Vec::new();
+        let mut dups = 0_usize;
+        for tab in &self.tabs {
+            let u = tab.url.trim();
+            if seen.contains(&u) {
+                dups += 1;
+            } else {
+                seen.push(u);
+            }
+        }
+        dups
+    }
+
+    /// Removes duplicate non-pinned tabs sharing the exact same URL, keeping the active/first copy.
+    pub fn deduplicate_tabs(&mut self) -> Vec<Tab> {
+        let active_id = self.tabs.get(self.active_idx).map(|t| t.id);
+        let mut kept_urls: Vec<String> = Vec::new();
+        // Reserve active tab's URL first so we never drop the active tab in favor of a duplicate.
+        if let Some(tab) = self.tabs.get(self.active_idx) {
+            kept_urls.push(tab.url.trim().to_owned());
+        }
+        // Reserve pinned tabs' URLs too.
+        for tab in &self.tabs {
+            if tab.pinned {
+                let u = tab.url.trim().to_owned();
+                if !kept_urls.contains(&u) {
+                    kept_urls.push(u);
+                }
+            }
+        }
+        let mut removed = Vec::new();
+        let mut seen_kept: Vec<String> = Vec::new();
+        let mut i = 0;
+        while i < self.tabs.len() {
+            let is_active = active_id == Some(self.tabs[i].id);
+            let is_pinned = self.tabs[i].pinned;
+            let u = self.tabs[i].url.trim().to_owned();
+            if is_active || is_pinned {
+                if !seen_kept.contains(&u) {
+                    seen_kept.push(u);
+                }
+                i += 1;
+            } else if kept_urls.contains(&u) || seen_kept.contains(&u) {
+                if self.tabs.len() > 1 {
+                    let c = self.tabs.remove(i);
+                    self.push_closed(&c);
+                    removed.push(c);
+                } else {
+                    i += 1;
+                }
+            } else {
+                seen_kept.push(u);
+                i += 1;
+            }
+        }
+        if let Some(aid) = active_id {
+            if let Some(pos) = self.tabs.iter().position(|t| t.id == aid) {
+                self.active_idx = pos;
+            }
+        }
+        removed
     }
 
     pub fn toggle_mute(&mut self, idx: usize) -> Option<bool> {
@@ -308,8 +404,26 @@ impl TabStrip {
         Some(self.add_tab(&title, &url, pinned, !pinned, true))
     }
 
+    pub fn closed_tabs(&self) -> &[ClosedTab] {
+        &self.closed_tabs
+    }
+
+    pub fn clear_closed_tabs(&mut self) {
+        self.closed_tabs.clear();
+    }
+
     pub fn reopen_closed(&mut self) -> Option<u64> {
         let rec = self.closed_tabs.pop()?;
+        Some(self.add_tab(&rec.title, &rec.url, rec.pinned, false, true))
+    }
+
+    /// Reopens a closed tab by index from newest (`0` = most recently closed).
+    pub fn reopen_closed_at(&mut self, idx_from_newest: usize) -> Option<u64> {
+        if idx_from_newest >= self.closed_tabs.len() {
+            return None;
+        }
+        let pos = self.closed_tabs.len() - 1 - idx_from_newest;
+        let rec = self.closed_tabs.remove(pos);
         Some(self.add_tab(&rec.title, &rec.url, rec.pinned, false, true))
     }
 
@@ -367,8 +481,9 @@ impl TabStrip {
                 title: tab.title.clone(),
                 url: tab.url.clone(),
                 pinned: tab.pinned,
+                closed_ts: crate::store::now_unix_secs(),
             });
-            if self.closed_tabs.len() > 32 {
+            while self.closed_tabs.len() > MAX_CLOSED_TABS {
                 self.closed_tabs.remove(0);
             }
         }
@@ -631,5 +746,59 @@ mod tests {
         assert!(!strip.tabs[1].sleeping);
         assert_ne!(slept[0], audio_id);
         assert!(!strip.tabs[4].sleeping);
+    }
+
+    #[test]
+    fn closed_tabs_picker_caps_at_25_and_restores_by_index() {
+        let mut strip = TabStrip::new();
+        strip.add_tab("Keep", "https://keep.example", false, false, true);
+        for i in 0..30 {
+            strip.add_tab(&format!("T{i}"), &format!("https://t{i}.example"), false, false, false);
+            strip.close_tab(1, false);
+        }
+        assert_eq!(strip.closed_tabs().len(), MAX_CLOSED_TABS);
+        assert_eq!(strip.closed_tabs().last().unwrap().title, "T29");
+        // index 1 from newest = T28
+        let restored = strip.reopen_closed_at(1).unwrap();
+        assert_eq!(strip.active_tab().unwrap().id, restored);
+        assert_eq!(strip.active_tab().unwrap().title, "T28");
+        assert_eq!(strip.closed_tabs().len(), MAX_CLOSED_TABS - 1);
+        strip.clear_closed_tabs();
+        assert!(strip.closed_tabs().is_empty());
+    }
+
+    #[test]
+    fn sleep_idle_tabs_with_skips_never_sleep_whitelist() {
+        let mut strip = TabStrip::new();
+        strip.add_tab("Local", "http://localhost:3000/app", false, false, false);
+        strip.add_tab("Meet", "https://meet.google.com/xyz", false, false, false);
+        let normal_id = strip.add_tab("Blog", "https://blog.example/post", false, false, false);
+        strip.add_tab("Active", "https://act.example/", false, false, true);
+
+        let slept = strip.sleep_idle_tabs_with(1200.0, 300.0, 3, |u| {
+            u.contains("localhost") || u.contains("meet.google.com")
+        });
+        assert_eq!(slept, vec![normal_id]);
+        assert!(!strip.tabs[0].sleeping);
+        assert!(!strip.tabs[1].sleeping);
+        assert!(strip.tabs[2].sleeping);
+    }
+
+    #[test]
+    fn deduplicate_tabs_preserves_active_and_pinned() {
+        let mut strip = TabStrip::new();
+        let pin_id = strip.add_tab("Pin", "https://a.example/", true, false, false);
+        strip.add_tab("DupPin", "https://a.example/", false, false, false);
+        strip.add_tab("Dup1", "https://b.example/", false, false, false);
+        let act_id = strip.add_tab("ActiveB", "https://b.example/", false, false, true);
+        strip.add_tab("Unique", "https://c.example/", false, false, false);
+
+        assert_eq!(strip.duplicate_count(), 2);
+        let removed = strip.deduplicate_tabs();
+        assert_eq!(removed.len(), 2);
+        assert_eq!(strip.tabs().len(), 3);
+        assert_eq!(strip.tabs()[0].id, pin_id);
+        assert_eq!(strip.active_tab().unwrap().id, act_id);
+        assert_eq!(strip.duplicate_count(), 0);
     }
 }

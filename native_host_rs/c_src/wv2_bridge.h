@@ -84,6 +84,7 @@ void xw2_tab_exec_script(void *wv_ptr, const wchar_t *js);
 void xw2_tab_open_devtools(void *wv_ptr);
 void xw2_tab_close(void *ctrl_ptr, void *wv_ptr);
 void xw2_env_release(void *env_ptr);
+void xw2_set_shield_paused(int paused);
 
 #ifdef __cplusplus
 }

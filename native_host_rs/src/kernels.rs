@@ -1,4 +1,4 @@
-//! Safe Rust bindings over all 6 statically linked C99 XENO-Browser kernels.
+//! Safe Rust bindings over all 7 statically linked C99 XENO-Browser kernels.
 
 use std::fmt;
 

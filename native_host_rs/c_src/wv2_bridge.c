@@ -36,6 +36,11 @@ typedef HRESULT (STDAPICALLTYPE *create_env_fn)(
 
 static HMODULE g_loader = NULL;
 static create_env_fn g_create_env = NULL;
+static volatile LONG g_shield_paused = 0;
+
+void xw2_set_shield_paused(int paused) {
+    InterlockedExchange(&g_shield_paused, paused ? 1 : 0);
+}
 
 static const wchar_t *const XW2_AD_PATTERNS[] = {
     L"*://*.doubleclick.net/*",
@@ -394,6 +399,7 @@ static HRESULT STDMETHODCALLTYPE sh_invoke(
     (void)sender;
     xw2_shield_handler *h = (xw2_shield_handler *)self;
     if (!args || !h->sink.env) return S_OK;
+    if (InterlockedCompareExchange(&g_shield_paused, 0, 0) != 0) return S_OK;
     ICoreWebView2WebResourceRequest *req = NULL;
     if (FAILED(ICoreWebView2WebResourceRequestedEventArgs_get_Request(args, &req)) || !req) {
         return S_OK;

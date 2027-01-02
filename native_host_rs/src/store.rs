@@ -1,6 +1,7 @@
-//! Zero-dependency atomic persistence for XENO Rust shell:
-//! bookmarks (per workspace), history, downloads, settings, force-dark origins,
-//! session tabs, and per-origin zoom.
+//! Zero-dependency atomic persistence with `.bak` crash recovery for XENO Rust shell:
+//! bookmarks (per workspace), history (with visit counts for frecency), downloads,
+//! settings, force-dark origins, session tabs, per-origin zoom, never-sleep whitelist,
+//! per-site adblock allowlist, reading list, named session snapshots, and domain notes.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -10,6 +11,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const DEFAULT_SEARCH_ENGINE: &str = "https://www.google.com/search?q={q}";
 pub const DEFAULT_HOMEPAGE: &str = "xeno://newtab";
 pub const DEFAULT_AUTO_SLEEP_MINUTES: u32 = 15;
+pub const DEFAULT_NEVER_SLEEP_HOSTS: [&str; 5] = [
+    "localhost",
+    "127.0.0.1",
+    "[::1]",
+    "meet.google.com",
+    "discord.com",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bookmark {
@@ -20,8 +28,24 @@ pub struct Bookmark {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryEntry {
     pub ts: u64,
+    pub visits: u32,
     pub title: String,
     pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadingItem {
+    pub ts: u64,
+    pub title: String,
+    pub url: String,
+    pub read: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSnapshot {
+    pub name: String,
+    pub created_ts: u64,
+    pub tabs: Vec<SessionTab>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,13 +111,54 @@ fn unesc_field(s: &str) -> String {
     out
 }
 
+fn bak_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".bak");
+    PathBuf::from(name)
+}
+
+fn is_valid_text_payload(bytes: &[u8]) -> Option<String> {
+    if bytes.contains(&0) {
+        return None;
+    }
+    String::from_utf8(bytes.to_vec()).ok()
+}
+
 fn atomic_write(path: &Path, content: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    if let Ok(existing) = fs::read(path) {
+        if !existing.is_empty() && is_valid_text_payload(&existing).is_some() {
+            let bak = bak_path(path);
+            let bak_tmp = bak.with_extension("bak.tmp");
+            if fs::write(&bak_tmp, &existing).is_ok() {
+                let _ = fs::rename(&bak_tmp, &bak);
+            }
+        }
+    }
     let tmp = path.with_extension("tmp");
     fs::write(&tmp, content.as_bytes())?;
     fs::rename(&tmp, path)
+}
+
+fn read_text_with_recovery(path: &Path) -> (Option<String>, bool) {
+    if let Ok(bytes) = fs::read(path) {
+        if let Some(txt) = is_valid_text_payload(&bytes) {
+            return (Some(txt), false);
+        }
+    }
+    let bak = bak_path(path);
+    if let Ok(bak_bytes) = fs::read(&bak) {
+        if let Some(txt) = is_valid_text_payload(&bak_bytes) {
+            let tmp = path.with_extension("tmp");
+            if fs::write(&tmp, txt.as_bytes()).is_ok() {
+                let _ = fs::rename(&tmp, path);
+            }
+            return (Some(txt), true);
+        }
+    }
+    (None, false)
 }
 
 pub fn now_unix_secs() -> u64 {
@@ -120,6 +185,64 @@ pub fn origin_key(url: &str) -> Option<String> {
         return None;
     }
     Some(format!("{}{}", &low[..scheme_len], host))
+}
+
+/// Extracts lowercase hostname (preserving `[::1]` for IPv6, stripping port).
+pub fn extract_host(url: &str) -> Option<String> {
+    let s = url.trim();
+    let low = s.to_ascii_lowercase();
+    let rest = if low.starts_with("https://") {
+        &s[8..]
+    } else if low.starts_with("http://") {
+        &s[7..]
+    } else {
+        return None;
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = rest[..end].trim();
+    // Strip optional userinfo (`user:pass@host`)
+    let host_port = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+    if host_port.is_empty() {
+        return None;
+    }
+    if host_port.starts_with('[') {
+        let close = host_port.find(']')?;
+        return Some(host_port[..=close].to_ascii_lowercase());
+    }
+    let host = host_port.split(':').next().unwrap_or(host_port).trim();
+    if host.is_empty() {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
+}
+
+fn normalize_host_entry(raw: &str) -> Option<String> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    if s.starts_with("http://") || s.starts_with("https://") {
+        return extract_host(&s);
+    }
+    if s.starts_with('[') {
+        let close = s.find(']')?;
+        return Some(s[..=close].to_owned());
+    }
+    let host = s
+        .split('/')
+        .next()
+        .unwrap_or(&s)
+        .split(':')
+        .next()
+        .unwrap_or(&s)
+        .trim();
+    (!host.is_empty()).then(|| host.to_owned())
+}
+
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    let d = domain.to_ascii_lowercase();
+    h == d || h.ends_with(&format!(".{d}"))
 }
 
 pub fn default_bookmarks(ws_id: &str) -> Vec<Bookmark> {
@@ -153,14 +276,24 @@ pub struct ShellStore {
     pub downloads: Vec<DownloadEntry>,
     pub zoom_by_origin: HashMap<String, f64>,
     pub force_dark_origins: HashSet<String>,
+    pub never_sleep_hosts: HashSet<String>,
+    pub adblock_paused_hosts: HashSet<String>,
+    pub reading_list: Vec<ReadingItem>,
+    pub snapshots: Vec<SessionSnapshot>,
+    pub domain_notes: HashMap<String, String>,
     pub settings: ShellSettings,
+    pub recovered_files: usize,
 }
 
 impl ShellStore {
     pub fn load(root: PathBuf) -> Self {
+        let mut recovered = 0_usize;
         let mut bookmarks = HashMap::new();
         for ws in ["perso", "travail", "dev"] {
-            let loaded = Self::load_bookmarks_file(&root.join(format!("bookmarks_{ws}.tsv")));
+            let (loaded, rec) = Self::load_bookmarks_file(&root.join(format!("bookmarks_{ws}.tsv")));
+            if rec {
+                recovered += 1;
+            }
             bookmarks.insert(
                 ws.to_owned(),
                 if loaded.is_empty() {
@@ -170,11 +303,21 @@ impl ShellStore {
                 },
             );
         }
-        let history = Self::load_history_file(&root.join("history.tsv"));
-        let downloads = Self::load_downloads_file(&root.join("downloads.tsv"));
-        let zoom_by_origin = Self::load_zoom_file(&root.join("zoom.tsv"));
-        let force_dark_origins = Self::load_force_dark_file(&root.join("force_dark.tsv"));
-        let settings = Self::load_settings_file(&root.join("settings.tsv"));
+        let (history, r_h) = Self::load_history_file(&root.join("history.tsv"));
+        let (downloads, r_d) = Self::load_downloads_file(&root.join("downloads.tsv"));
+        let (zoom_by_origin, r_z) = Self::load_zoom_file(&root.join("zoom.tsv"));
+        let (force_dark_origins, r_fd) = Self::load_force_dark_file(&root.join("force_dark.tsv"));
+        let (never_sleep_hosts, r_ns) = Self::load_never_sleep_file(&root.join("never_sleep.tsv"));
+        let (adblock_paused_hosts, r_ab) = Self::load_host_set_file(&root.join("adblock_allowlist.tsv"));
+        let (reading_list, r_rl) = Self::load_reading_list_file(&root.join("reading_list.tsv"));
+        let (snapshots, r_sn) = Self::load_snapshots_file(&root.join("snapshots.tsv"));
+        let (domain_notes, r_dn) = Self::load_domain_notes_file(&root.join("domain_notes.tsv"));
+        let (settings, r_st) = Self::load_settings_file(&root.join("settings.tsv"));
+        for flag in [r_h, r_d, r_z, r_fd, r_ns, r_ab, r_rl, r_sn, r_dn, r_st] {
+            if flag {
+                recovered += 1;
+            }
+        }
         Self {
             root,
             bookmarks,
@@ -182,17 +325,60 @@ impl ShellStore {
             downloads,
             zoom_by_origin,
             force_dark_origins,
+            never_sleep_hosts,
+            adblock_paused_hosts,
+            reading_list,
+            snapshots,
+            domain_notes,
             settings,
+            recovered_files: recovered,
         }
+    }
+
+    /// Returns `(primary_files_present, valid_bak_files_present)`.
+    pub fn bak_health(&self) -> (usize, usize) {
+        let names = [
+            "bookmarks_perso.tsv",
+            "bookmarks_travail.tsv",
+            "bookmarks_dev.tsv",
+            "history.tsv",
+            "downloads.tsv",
+            "zoom.tsv",
+            "force_dark.tsv",
+            "never_sleep.tsv",
+            "adblock_allowlist.tsv",
+            "reading_list.tsv",
+            "snapshots.tsv",
+            "domain_notes.tsv",
+            "settings.tsv",
+            "session.tsv",
+        ];
+        let mut primary_ok = 0_usize;
+        let mut bak_ok = 0_usize;
+        for name in names {
+            let p = self.root.join(name);
+            if let Ok(b) = fs::read(&p) {
+                if is_valid_text_payload(&b).is_some() {
+                    primary_ok += 1;
+                }
+            }
+            let bp = bak_path(&p);
+            if let Ok(b) = fs::read(&bp) {
+                if is_valid_text_payload(&b).is_some() {
+                    bak_ok += 1;
+                }
+            }
+        }
+        (primary_ok, bak_ok)
     }
 
     pub fn root_dir(&self) -> &Path {
         &self.root
     }
 
-    fn load_bookmarks_file(path: &Path) -> Vec<Bookmark> {
-        let Ok(txt) = fs::read_to_string(path) else {
-            return Vec::new();
+    fn load_bookmarks_file(path: &Path) -> (Vec<Bookmark>, bool) {
+        let (Some(txt), rec) = read_text_with_recovery(path) else {
+            return (Vec::new(), false);
         };
         let mut out = Vec::new();
         for line in txt.lines() {
@@ -207,7 +393,7 @@ impl ShellStore {
                 }
             }
         }
-        out
+        (out, rec)
     }
 
     pub fn save_bookmarks(&self, ws_id: &str) {
@@ -251,23 +437,33 @@ impl ShellStore {
         true
     }
 
-    fn load_history_file(path: &Path) -> Vec<HistoryEntry> {
-        let Ok(txt) = fs::read_to_string(path) else {
-            return Vec::new();
+    fn load_history_file(path: &Path) -> (Vec<HistoryEntry>, bool) {
+        let (Some(txt), rec) = read_text_with_recovery(path) else {
+            return (Vec::new(), false);
         };
         let mut out = Vec::new();
         for line in txt.lines() {
-            let mut it = line.splitn(3, '\t');
-            if let (Some(ts_s), Some(t), Some(u)) = (it.next(), it.next(), it.next()) {
-                let ts = ts_s.parse::<u64>().unwrap_or(0);
+            let parts: Vec<&str> = line.splitn(4, '\t').collect();
+            if parts.len() == 4 {
+                let ts = parts[0].parse::<u64>().unwrap_or(0);
+                let visits = parts[1].parse::<u32>().unwrap_or(1).max(1);
                 out.push(HistoryEntry {
                     ts,
-                    title: unesc_field(t),
-                    url: unesc_field(u),
+                    visits,
+                    title: unesc_field(parts[2]),
+                    url: unesc_field(parts[3]),
+                });
+            } else if parts.len() == 3 {
+                let ts = parts[0].parse::<u64>().unwrap_or(0);
+                out.push(HistoryEntry {
+                    ts,
+                    visits: 1,
+                    title: unesc_field(parts[1]),
+                    url: unesc_field(parts[2]),
                 });
             }
         }
-        out
+        (out, rec)
     }
 
     pub fn record_visit(&mut self, title: &str, url: &str) {
@@ -275,11 +471,18 @@ impl ShellStore {
         if !(u.starts_with("http://") || u.starts_with("https://")) {
             return;
         }
+        let prev_visits = self
+            .history
+            .iter()
+            .find(|h| h.url == u)
+            .map(|h| h.visits)
+            .unwrap_or(0);
         self.history.retain(|h| h.url != u);
         self.history.insert(
             0,
             HistoryEntry {
                 ts: now_unix_secs(),
+                visits: prev_visits.saturating_add(1),
                 title: title.trim().to_owned(),
                 url: u.to_owned(),
             },
@@ -288,6 +491,8 @@ impl ShellStore {
         let mut buf = String::new();
         for h in &self.history {
             buf.push_str(&h.ts.to_string());
+            buf.push('\t');
+            buf.push_str(&h.visits.to_string());
             buf.push('\t');
             buf.push_str(&esc_field(&h.title));
             buf.push('\t');
@@ -302,9 +507,9 @@ impl ShellStore {
         let _ = atomic_write(&self.root.join("history.tsv"), "");
     }
 
-    fn load_downloads_file(path: &Path) -> Vec<DownloadEntry> {
-        let Ok(txt) = fs::read_to_string(path) else {
-            return Vec::new();
+    fn load_downloads_file(path: &Path) -> (Vec<DownloadEntry>, bool) {
+        let (Some(txt), rec) = read_text_with_recovery(path) else {
+            return (Vec::new(), false);
         };
         let mut out = Vec::new();
         for line in txt.lines() {
@@ -317,7 +522,7 @@ impl ShellStore {
                 });
             }
         }
-        out
+        (out, rec)
     }
 
     pub fn record_download(&mut self, uri: &str, path: &str) {
@@ -351,15 +556,336 @@ impl ShellStore {
         let _ = atomic_write(&self.root.join("downloads.tsv"), &buf);
     }
 
-    fn load_force_dark_file(path: &Path) -> HashSet<String> {
-        let Ok(txt) = fs::read_to_string(path) else {
-            return HashSet::new();
+    fn load_force_dark_file(path: &Path) -> (HashSet<String>, bool) {
+        Self::load_host_set_file(path)
+    }
+
+    fn load_host_set_file(path: &Path) -> (HashSet<String>, bool) {
+        let (Some(txt), rec) = read_text_with_recovery(path) else {
+            return (HashSet::new(), false);
         };
-        txt.lines()
+        let set = txt
+            .lines()
             .map(str::trim)
             .filter(|l| !l.is_empty())
             .map(unesc_field)
-            .collect()
+            .collect();
+        (set, rec)
+    }
+
+    fn save_host_set(&self, filename: &str, set: &HashSet<String>) {
+        let mut keys: Vec<&String> = set.iter().collect();
+        keys.sort();
+        let mut buf = String::new();
+        for k in keys {
+            buf.push_str(&esc_field(k));
+            buf.push('\n');
+        }
+        let _ = atomic_write(&self.root.join(filename), &buf);
+    }
+
+    fn load_never_sleep_file(path: &Path) -> (HashSet<String>, bool) {
+        let (Some(txt), rec) = read_text_with_recovery(path) else {
+            let defaults = DEFAULT_NEVER_SLEEP_HOSTS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect();
+            return (defaults, false);
+        };
+        let set: HashSet<String> = txt
+            .lines()
+            .filter_map(|l| normalize_host_entry(&unesc_field(l)))
+            .collect();
+        (set, rec)
+    }
+
+    pub fn is_never_sleep(&self, url: &str) -> bool {
+        let Some(host) = extract_host(url) else {
+            return false;
+        };
+        self.never_sleep_hosts
+            .iter()
+            .any(|d| host_matches_domain(&host, d))
+    }
+
+    #[cfg(test)]
+    pub fn add_never_sleep(&mut self, host_or_url: &str) -> bool {
+        let Some(h) = normalize_host_entry(host_or_url) else {
+            return false;
+        };
+        let inserted = self.never_sleep_hosts.insert(h);
+        if inserted {
+            self.save_host_set("never_sleep.tsv", &self.never_sleep_hosts);
+        }
+        inserted
+    }
+
+    #[cfg(test)]
+    pub fn remove_never_sleep(&mut self, host_or_url: &str) -> bool {
+        let Some(h) = normalize_host_entry(host_or_url) else {
+            return false;
+        };
+        let removed = self.never_sleep_hosts.remove(&h);
+        if removed {
+            self.save_host_set("never_sleep.tsv", &self.never_sleep_hosts);
+        }
+        removed
+    }
+
+    pub fn is_adblock_paused(&self, url: &str) -> bool {
+        let Some(host) = extract_host(url) else {
+            return false;
+        };
+        self.adblock_paused_hosts
+            .iter()
+            .any(|d| host_matches_domain(&host, d))
+    }
+
+    /// Toggles per-site adblock pause/allowlist for `url`'s host. Returns `true` if now paused.
+    pub fn toggle_adblock_paused(&mut self, url: &str) -> bool {
+        let Some(host) = extract_host(url) else {
+            return false;
+        };
+        let paused = if self.adblock_paused_hosts.remove(&host) {
+            false
+        } else {
+            self.adblock_paused_hosts.insert(host);
+            true
+        };
+        self.save_host_set("adblock_allowlist.tsv", &self.adblock_paused_hosts);
+        paused
+    }
+
+    fn load_reading_list_file(path: &Path) -> (Vec<ReadingItem>, bool) {
+        let (Some(txt), rec) = read_text_with_recovery(path) else {
+            return (Vec::new(), false);
+        };
+        let mut out = Vec::new();
+        for line in txt.lines() {
+            let parts: Vec<&str> = line.splitn(4, '\t').collect();
+            if parts.len() == 4 {
+                let url = unesc_field(parts[3]);
+                if url.starts_with("http://") || url.starts_with("https://") {
+                    out.push(ReadingItem {
+                        ts: parts[0].parse::<u64>().unwrap_or(0),
+                        read: parts[1] == "1",
+                        title: unesc_field(parts[2]),
+                        url,
+                    });
+                }
+            }
+        }
+        (out, rec)
+    }
+
+    pub fn add_reading_item(&mut self, title: &str, url: &str) -> bool {
+        let u = url.trim();
+        if !(u.starts_with("http://") || u.starts_with("https://")) {
+            return false;
+        }
+        if self.reading_list.iter().any(|r| r.url == u) {
+            return false;
+        }
+        let clean_title = if title.trim().is_empty() { u } else { title.trim() };
+        self.reading_list.insert(
+            0,
+            ReadingItem {
+                ts: now_unix_secs(),
+                title: clean_title.chars().take(120).collect(),
+                url: u.to_owned(),
+                read: false,
+            },
+        );
+        self.reading_list.truncate(200);
+        self.save_reading_list();
+        true
+    }
+
+    pub fn toggle_reading_done(&mut self, idx: usize) -> Option<bool> {
+        let item = self.reading_list.get_mut(idx)?;
+        item.read = !item.read;
+        let state = item.read;
+        self.save_reading_list();
+        Some(state)
+    }
+
+    pub fn remove_reading_item(&mut self, idx: usize) -> Option<ReadingItem> {
+        if idx >= self.reading_list.len() {
+            return None;
+        }
+        let item = self.reading_list.remove(idx);
+        self.save_reading_list();
+        Some(item)
+    }
+
+    fn save_reading_list(&self) {
+        let mut buf = String::new();
+        for r in &self.reading_list {
+            buf.push_str(&r.ts.to_string());
+            buf.push('\t');
+            buf.push(if r.read { '1' } else { '0' });
+            buf.push('\t');
+            buf.push_str(&esc_field(&r.title));
+            buf.push('\t');
+            buf.push_str(&esc_field(&r.url));
+            buf.push('\n');
+        }
+        let _ = atomic_write(&self.root.join("reading_list.tsv"), &buf);
+    }
+
+    fn load_snapshots_file(path: &Path) -> (Vec<SessionSnapshot>, bool) {
+        let (Some(txt), rec) = read_text_with_recovery(path) else {
+            return (Vec::new(), false);
+        };
+        let mut out: Vec<SessionSnapshot> = Vec::new();
+        for line in txt.lines() {
+            let parts: Vec<&str> = line.splitn(7, '\t').collect();
+            if parts.len() == 7 {
+                let name = unesc_field(parts[0]);
+                let created_ts = parts[1].parse::<u64>().unwrap_or(0);
+                let url = unesc_field(parts[6]);
+                if !(url.starts_with("http://")
+                    || url.starts_with("https://")
+                    || url == "xeno://newtab")
+                {
+                    continue;
+                }
+                let tab = SessionTab {
+                    ws_id: parts[2].to_owned(),
+                    pinned: parts[3] == "1",
+                    active: parts[4] == "1",
+                    title: unesc_field(parts[5]),
+                    url,
+                };
+                if let Some(snap) = out.iter_mut().find(|s| s.name == name) {
+                    snap.tabs.push(tab);
+                } else {
+                    out.push(SessionSnapshot {
+                        name,
+                        created_ts,
+                        tabs: vec![tab],
+                    });
+                }
+            }
+        }
+        (out, rec)
+    }
+
+    pub fn save_snapshot(&mut self, name: &str, tabs: &[SessionTab]) -> bool {
+        let clean = name.trim();
+        if clean.is_empty() || tabs.is_empty() {
+            return false;
+        }
+        let filtered: Vec<SessionTab> = tabs
+            .iter()
+            .filter(|t| {
+                t.url.starts_with("http://")
+                    || t.url.starts_with("https://")
+                    || t.url == "xeno://newtab"
+            })
+            .take(64)
+            .cloned()
+            .collect();
+        if filtered.is_empty() {
+            return false;
+        }
+        self.snapshots.retain(|s| s.name != clean);
+        self.snapshots.insert(
+            0,
+            SessionSnapshot {
+                name: clean.chars().take(64).collect(),
+                created_ts: now_unix_secs(),
+                tabs: filtered,
+            },
+        );
+        self.snapshots.truncate(32);
+        self.save_snapshots_file();
+        true
+    }
+
+    pub fn delete_snapshot(&mut self, idx: usize) -> bool {
+        if idx >= self.snapshots.len() {
+            return false;
+        }
+        self.snapshots.remove(idx);
+        self.save_snapshots_file();
+        true
+    }
+
+    fn save_snapshots_file(&self) {
+        let mut buf = String::new();
+        for s in &self.snapshots {
+            for t in &s.tabs {
+                buf.push_str(&esc_field(&s.name));
+                buf.push('\t');
+                buf.push_str(&s.created_ts.to_string());
+                buf.push('\t');
+                buf.push_str(&t.ws_id);
+                buf.push('\t');
+                buf.push(if t.pinned { '1' } else { '0' });
+                buf.push('\t');
+                buf.push(if t.active { '1' } else { '0' });
+                buf.push('\t');
+                buf.push_str(&esc_field(&t.title));
+                buf.push('\t');
+                buf.push_str(&esc_field(&t.url));
+                buf.push('\n');
+            }
+        }
+        let _ = atomic_write(&self.root.join("snapshots.tsv"), &buf);
+    }
+
+    fn load_domain_notes_file(path: &Path) -> (HashMap<String, String>, bool) {
+        let (Some(txt), rec) = read_text_with_recovery(path) else {
+            return (HashMap::new(), false);
+        };
+        let mut map = HashMap::new();
+        for line in txt.lines() {
+            let mut it = line.splitn(2, '\t');
+            if let (Some(h), Some(n)) = (it.next(), it.next()) {
+                let host = unesc_field(h).to_ascii_lowercase();
+                let note = unesc_field(n);
+                if !host.is_empty() && !note.is_empty() {
+                    map.insert(host, note);
+                }
+            }
+        }
+        (map, rec)
+    }
+
+    pub fn get_domain_note(&self, url: &str) -> &str {
+        extract_host(url)
+            .and_then(|h| self.domain_notes.get(&h))
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    pub fn set_domain_note(&mut self, url: &str, note: &str) -> bool {
+        let Some(host) = extract_host(url) else {
+            return false;
+        };
+        if note.trim().is_empty() {
+            self.domain_notes.remove(&host);
+        } else {
+            self.domain_notes.insert(host, note.to_owned());
+        }
+        self.save_domain_notes();
+        true
+    }
+
+    fn save_domain_notes(&self) {
+        let mut keys: Vec<&String> = self.domain_notes.keys().collect();
+        keys.sort();
+        let mut buf = String::new();
+        for k in keys {
+            if let Some(v) = self.domain_notes.get(k) {
+                buf.push_str(&esc_field(k));
+                buf.push('\t');
+                buf.push_str(&esc_field(v));
+                buf.push('\n');
+            }
+        }
+        let _ = atomic_write(&self.root.join("domain_notes.tsv"), &buf);
     }
 
     pub fn is_force_dark(&self, url: &str) -> bool {
@@ -385,20 +911,13 @@ impl ShellStore {
     }
 
     fn save_force_dark(&self) {
-        let mut keys: Vec<&String> = self.force_dark_origins.iter().collect();
-        keys.sort();
-        let mut buf = String::new();
-        for k in keys {
-            buf.push_str(&esc_field(k));
-            buf.push('\n');
-        }
-        let _ = atomic_write(&self.root.join("force_dark.tsv"), &buf);
+        self.save_host_set("force_dark.tsv", &self.force_dark_origins);
     }
 
-    fn load_settings_file(path: &Path) -> ShellSettings {
+    fn load_settings_file(path: &Path) -> (ShellSettings, bool) {
         let mut settings = ShellSettings::default();
-        let Ok(txt) = fs::read_to_string(path) else {
-            return settings;
+        let (Some(txt), rec) = read_text_with_recovery(path) else {
+            return (settings, false);
         };
         for line in txt.lines() {
             let mut it = line.splitn(2, '\t');
@@ -420,7 +939,7 @@ impl ShellStore {
                 }
             }
         }
-        settings
+        (settings, rec)
     }
 
     pub fn save_settings(&self) {
@@ -433,9 +952,9 @@ impl ShellStore {
         let _ = atomic_write(&self.root.join("settings.tsv"), &buf);
     }
 
-    fn load_zoom_file(path: &Path) -> HashMap<String, f64> {
-        let Ok(txt) = fs::read_to_string(path) else {
-            return HashMap::new();
+    fn load_zoom_file(path: &Path) -> (HashMap<String, f64>, bool) {
+        let (Some(txt), rec) = read_text_with_recovery(path) else {
+            return (HashMap::new(), false);
         };
         let mut map = HashMap::new();
         for line in txt.lines() {
@@ -448,7 +967,7 @@ impl ShellStore {
                 }
             }
         }
-        map
+        (map, rec)
     }
 
     pub fn get_zoom(&self, url: &str) -> f64 {
@@ -479,7 +998,7 @@ impl ShellStore {
     }
 
     pub fn load_session(&self) -> Vec<SessionTab> {
-        let Ok(txt) = fs::read_to_string(self.root.join("session.tsv")) else {
+        let (Some(txt), _) = read_text_with_recovery(&self.root.join("session.tsv")) else {
             return Vec::new();
         };
         let mut out = Vec::new();
@@ -632,6 +1151,154 @@ mod tests {
         let loaded = s.load_session();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].url, "xeno://newtab");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_host_handles_ipv6_ports_and_userinfo() {
+        assert_eq!(extract_host("https://GitHub.com:443/a"), Some("github.com".to_owned()));
+        assert_eq!(extract_host("http://127.0.0.1:8080/api"), Some("127.0.0.1".to_owned()));
+        assert_eq!(extract_host("http://[::1]:3000/test"), Some("[::1]".to_owned()));
+        assert_eq!(extract_host("https://user:pass@Example.ORG/x"), Some("example.org".to_owned()));
+        assert_eq!(extract_host("javascript:alert(1)"), None);
+    }
+
+    #[test]
+    fn never_sleep_defaults_and_custom_persistence() {
+        let dir = std::env::temp_dir().join(format!("xeno_rs_store_v81_ns_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut s = ShellStore::load(dir.clone());
+        assert!(s.is_never_sleep("http://localhost:5173/"));
+        assert!(s.is_never_sleep("http://127.0.0.1:8000/"));
+        assert!(s.is_never_sleep("http://[::1]:3000/"));
+        assert!(s.is_never_sleep("https://meet.google.com/abc-def"));
+        assert!(s.is_never_sleep("https://ptb.discord.com/channels"));
+        assert!(!s.is_never_sleep("https://example.com/"));
+
+        assert!(s.add_never_sleep("https://internal.corp:8443/app"));
+        assert!(s.is_never_sleep("https://sub.internal.corp/page"));
+        let mut s2 = ShellStore::load(dir.clone());
+        assert!(s2.is_never_sleep("https://internal.corp/"));
+        assert!(s2.remove_never_sleep("internal.corp"));
+        assert!(!ShellStore::load(dir.clone()).is_never_sleep("https://internal.corp/"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adblock_allowlist_persists_and_matches_subdomains() {
+        let dir = std::env::temp_dir().join(format!("xeno_rs_store_v81_ab_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut s = ShellStore::load(dir.clone());
+        assert!(!s.is_adblock_paused("https://news.example.com/"));
+        assert!(s.toggle_adblock_paused("https://example.com/article"));
+        assert!(s.is_adblock_paused("https://news.example.com/"));
+
+        let mut s2 = ShellStore::load(dir.clone());
+        assert!(s2.is_adblock_paused("https://example.com/"));
+        assert!(!s2.toggle_adblock_paused("https://example.com/"));
+        assert!(!ShellStore::load(dir.clone()).is_adblock_paused("https://example.com/"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reading_list_roundtrip_and_done_toggle() {
+        let dir = std::env::temp_dir().join(format!("xeno_rs_store_v81_rl_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut s = ShellStore::load(dir.clone());
+        assert!(s.add_reading_item("Rust Book", "https://doc.rust-lang.org/book/"));
+        assert!(!s.add_reading_item("Dup", "https://doc.rust-lang.org/book/"));
+        assert!(!s.add_reading_item("Bad", "javascript:alert(1)"));
+        assert_eq!(s.toggle_reading_done(0), Some(true));
+
+        let mut s2 = ShellStore::load(dir.clone());
+        assert_eq!(s2.reading_list.len(), 1);
+        assert!(s2.reading_list[0].read);
+        assert_eq!(s2.reading_list[0].title, "Rust Book");
+        assert!(s2.remove_reading_item(0).is_some());
+        assert!(ShellStore::load(dir.clone()).reading_list.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn named_session_snapshots_persist_and_delete() {
+        let dir = std::env::temp_dir().join(format!("xeno_rs_store_v81_sn_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut s = ShellStore::load(dir.clone());
+        let tabs = vec![
+            SessionTab {
+                ws_id: "dev".to_owned(),
+                pinned: true,
+                active: true,
+                title: "Repo".to_owned(),
+                url: "https://github.com/bahira/xeno-browser".to_owned(),
+            },
+            SessionTab {
+                ws_id: "perso".to_owned(),
+                pinned: false,
+                active: false,
+                title: "NTP".to_owned(),
+                url: "xeno://newtab".to_owned(),
+            },
+        ];
+        assert!(s.save_snapshot("Deep Work", &tabs));
+        let mut s2 = ShellStore::load(dir.clone());
+        assert_eq!(s2.snapshots.len(), 1);
+        assert_eq!(s2.snapshots[0].name, "Deep Work");
+        assert_eq!(s2.snapshots[0].tabs.len(), 2);
+        assert!(s2.delete_snapshot(0));
+        assert!(ShellStore::load(dir.clone()).snapshots.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn domain_notes_persist_and_clear_when_empty() {
+        let dir = std::env::temp_dir().join(format!("xeno_rs_store_v81_dn_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut s = ShellStore::load(dir.clone());
+        assert!(s.set_domain_note("https://github.com/a/b", "Line 1\nLine 2\tOK"));
+        let mut s2 = ShellStore::load(dir.clone());
+        assert_eq!(s2.get_domain_note("https://github.com/other"), "Line 1\nLine 2\tOK");
+        assert!(s2.set_domain_note("https://github.com/", "   "));
+        assert_eq!(ShellStore::load(dir.clone()).get_domain_note("https://github.com/"), "");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bak_recovery_restores_corrupt_primary_file() {
+        let dir = std::env::temp_dir().join(format!("xeno_rs_store_v81_bak_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut s = ShellStore::load(dir.clone());
+        s.settings.homepage = "https://one.example/".to_owned();
+        s.save_settings();
+        s.settings.homepage = "https://two.example/".to_owned();
+        s.save_settings();
+        let (prim, baks) = s.bak_health();
+        assert!(prim >= 1 && baks >= 1);
+
+        // Corrupt primary settings.tsv with invalid UTF-8 + NUL bytes.
+        let _ = fs::write(dir.join("settings.tsv"), b"\x00\xff\xfeCORRUPT");
+        let s2 = ShellStore::load(dir.clone());
+        assert!(s2.recovered_files >= 1);
+        assert_eq!(s2.settings.homepage, "https://one.example/");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_tracks_visit_count_and_reads_legacy_3_col_tsv() {
+        let dir = std::env::temp_dir().join(format!("xeno_rs_store_v81_hv_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let _ = fs::write(
+            dir.join("history.tsv"),
+            "1000\tLegacy\thttps://legacy.example/\n",
+        );
+        let mut s = ShellStore::load(dir.clone());
+        assert_eq!(s.history.len(), 1);
+        assert_eq!(s.history[0].visits, 1);
+        s.record_visit("Legacy", "https://legacy.example/");
+        s.record_visit("Legacy", "https://legacy.example/");
+        let s2 = ShellStore::load(dir.clone());
+        assert_eq!(s2.history[0].visits, 3);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -2,7 +2,7 @@
 name = "xeno-shell"
 version = "0.1.0"
 edition = "2021"
-description = "Ultra-light native Win32 Obsidian host shell for XENO-Browser with all 6 C99 kernels statically linked"
+description = "Ultra-light native Win32 Obsidian host shell for XENO-Browser with all 7 C99 kernels statically linked"
 
 [dependencies]
 

@@ -1,5 +1,5 @@
 //! Native Win32 Obsidian Dark Multi-Workspace, Multi-Tab WebView2 Browser Shell.
-//! Full v8 daily-driver parity in pure Rust + C99 COM + 7 static C99 kernels (zero Python, zero GIL).
+//! Full v8.1.0 daily-driver mastery in pure Rust + C99 COM + 7 static C99 kernels (zero Python, zero GIL).
 
 use std::collections::HashMap;
 use std::env;
@@ -10,7 +10,7 @@ use std::ptr;
 use std::time::{Duration, Instant};
 
 use crate::kernels;
-use crate::store::{now_unix_secs, Bookmark, HistoryEntry, SessionTab, ShellStore};
+use crate::store::{extract_host, now_unix_secs, Bookmark, HistoryEntry, SessionTab, ShellStore};
 use crate::tabs::{TabHit, TabStrip};
 #[cfg(feature_webview2)]
 use crate::webview2::{self, TabCreateCallbacks, WebViewEnv, WebViewTab};
@@ -25,6 +25,9 @@ const WS_SYSMENU: u32 = 0x0008_0000;
 const WS_MAXIMIZE: u32 = 0x0100_0000;
 const WS_VSCROLL: u32 = 0x0020_0000;
 const ES_AUTOHSCROLL: u32 = 0x0080;
+const ES_MULTILINE: u32 = 0x0004;
+const ES_AUTOVSCROLL: u32 = 0x0040;
+const ES_WANTRETURN: u32 = 0x1000;
 const LBS_NOTIFY: u32 = 0x0001;
 const CS_HREDRAW: u32 = 0x0002;
 const CS_VREDRAW: u32 = 0x0001;
@@ -54,7 +57,17 @@ const WM_RBUTTONUP: u32 = 0x0205;
 const WM_MBUTTONDOWN: u32 = 0x0207;
 const WM_MBUTTONUP: u32 = 0x0208;
 const WM_MOUSEWHEEL: u32 = 0x020A;
+const WM_XBUTTONDOWN: u32 = 0x020B;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_APPCOMMAND: u32 = 0x0319;
+const XBUTTON1: usize = 0x0001;
+const XBUTTON2: usize = 0x0002;
+const APPCOMMAND_BROWSER_BACKWARD: usize = 1;
+const APPCOMMAND_BROWSER_FORWARD: usize = 2;
+const APPCOMMAND_BROWSER_REFRESH: usize = 3;
+const APPCOMMAND_BROWSER_STOP: usize = 4;
+const APPCOMMAND_BROWSER_HOME: usize = 7;
+const MONITOR_DEFAULTTONEAREST: u32 = 2;
 
 const EN_CHANGE: usize = 0x0300;
 const LBN_DBLCLK: usize = 2;
@@ -80,6 +93,7 @@ const VK_1: usize = 0x31;
 const VK_9: usize = 0x39;
 const VK_B: usize = 0x42;
 const VK_D: usize = 0x44;
+const VK_E: usize = 0x45;
 const VK_F: usize = 0x46;
 const VK_H: usize = 0x48;
 const VK_J: usize = 0x4A;
@@ -89,6 +103,7 @@ const VK_M: usize = 0x4D;
 const VK_N: usize = 0x4E;
 const VK_P: usize = 0x50;
 const VK_R: usize = 0x52;
+const VK_S: usize = 0x53;
 const VK_T: usize = 0x54;
 const VK_W: usize = 0x57;
 const VK_F5: usize = 0x74;
@@ -147,6 +162,9 @@ const CMD_CLOSE_OTHERS: u32 = 106;
 const CMD_CLOSE: u32 = 107;
 const CMD_REOPEN: u32 = 108;
 const CMD_DETACH: u32 = 109;
+const CMD_TOGGLE_ADBLOCK: u32 = 110;
+const CMD_ADD_READING: u32 = 111;
+const CMD_READER: u32 = 112;
 const CMD_GROUP_BRASS: u32 = 121;
 const CMD_GROUP_CYAN: u32 = 122;
 const CMD_GROUP_EMERALD: u32 = 123;
@@ -158,6 +176,9 @@ const MID_OPEN: usize = 201;
 const MID_CLEAR: usize = 202;
 const MID_SAVE: usize = 203;
 const MID_CLOSE: usize = 204;
+const MID_ACT1: usize = 205;
+const MID_ACT2: usize = 206;
+const MID_ACT3: usize = 207;
 const MID_LIST: usize = 210;
 const MID_SEARCH: usize = 211;
 const OMNI_LIST_ID: usize = 301;
@@ -168,23 +189,29 @@ const WORKSPACES: [(&str, &str, u32); 3] = [
     ("dev", "D", rgb(52, 211, 153)),
 ];
 
-const SHORTCUT_LINES: [&str; 16] = [
+const SHORTCUT_LINES: [&str; 22] = [
     "Ctrl+T              New tab",
     "Ctrl+Shift+N        New InPrivate tab [P]",
     "Ctrl+W              Close current tab",
     "Ctrl+Shift+T        Reopen closed tab",
-    "Ctrl+L              Focus address bar",
-    "Ctrl+K              Command palette",
+    "Ctrl+Shift+H        Recently closed tabs picker (25)",
+    "Shift+Esc           Native Tab Task Manager",
+    "Ctrl+L              Focus address bar (calc + frecency)",
+    "Ctrl+K              Command palette & actions",
     "Ctrl+F              Find in page",
     "Ctrl+\\              Toggle Split-View dual pane",
     "Ctrl+Shift+D        Toggle Force Dark CSS",
+    "Ctrl+Shift+R        Reading List modal",
+    "Ctrl+Shift+E        Per-domain scratchpad notes",
+    "Ctrl+Shift+S        Named session snapshots",
+    "Ctrl+Alt+R          C99 XL-Engine Offline Reader",
     "Ctrl+P              Print current tab",
     "Ctrl+H              History modal",
     "Ctrl+J              Downloads modal",
     "Ctrl+,              Settings modal",
     "Ctrl+/              Keyboard shortcuts cheat-sheet",
     "Ctrl+M / Ctrl+D     Mute tab / Bookmark page",
-    "Ctrl+Tab / 1..9     Cycle / jump tabs (F11 Full, F12 Dev)",
+    "XBUTTON1/2, Alt+←/→ Back / Forward (F11 Full, F12 Dev)",
 ];
 
 #[repr(C)]
@@ -263,6 +290,15 @@ struct BitmapInfoHeader {
 struct BitmapInfo {
     bmi_header: BitmapInfoHeader,
     bmi_colors: [u32; 1],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MonitorInfo {
+    cb_size: u32,
+    rc_monitor: Rect,
+    rc_work: Rect,
+    dw_flags: u32,
 }
 
 type WndProcFn = unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize;
@@ -393,6 +429,8 @@ extern "system" {
         pv_attr: *const c_void,
         cb_attr: u32,
     ) -> i32;
+    fn MonitorFromRect(lprc: *const Rect, dw_flags: u32) -> *mut c_void;
+    fn GetMonitorInfoW(h_monitor: *mut c_void, lpmi: *mut MonitorInfo) -> i32;
     #[cfg(feature_webview2)]
     fn Sleep(ms: u32);
 }
@@ -461,6 +499,474 @@ fn format_search_url(engine: &str, query: &str) -> String {
     }
 }
 
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn split_url_parts(url: &str) -> (&str, &str, &str) {
+    let (before_hash, hash) = match url.find('#') {
+        Some(pos) => (&url[..pos], &url[pos..]),
+        None => (url, ""),
+    };
+    let (base, query) = match before_hash.find('?') {
+        Some(pos) => (&before_hash[..pos], &before_hash[pos + 1..]),
+        None => (before_hash, ""),
+    };
+    (base, query, hash)
+}
+
+fn find_query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k.eq_ignore_ascii_case(key) && !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn is_safe_http_url(url: &str) -> bool {
+    let low = url.trim().to_ascii_lowercase();
+    low.starts_with("http://") || low.starts_with("https://")
+}
+
+/// Unwraps known redirect wrappers safely (refuses non-http/https targets).
+pub fn unwrap_redirect_url(url: &str) -> String {
+    let mut cur = url.trim().to_owned();
+    for _ in 0..3 {
+        let Some(host) = extract_host(&cur) else {
+            break;
+        };
+        let (base, query, _hash) = split_url_parts(&cur);
+        if query.is_empty() {
+            break;
+        }
+        let path_low = base
+            .find("://")
+            .map(|p| &base[p + 3..])
+            .and_then(|rest| rest.find('/').map(|s| &rest[s..]))
+            .unwrap_or("/")
+            .to_ascii_lowercase();
+
+        let encoded_target = if (host == "google.com" || host.ends_with(".google.com"))
+            && path_low.starts_with("/url")
+        {
+            find_query_param(query, "q").or_else(|| find_query_param(query, "url"))
+        } else if (host == "l.facebook.com" || host == "lm.facebook.com")
+            && path_low.starts_with("/l.php")
+        {
+            find_query_param(query, "u")
+        } else if host == "out.reddit.com"
+            || host == "safelinks.protection.outlook.com"
+            || host.ends_with(".safelinks.protection.outlook.com")
+        {
+            find_query_param(query, "url")
+        } else {
+            None
+        };
+
+        let Some(raw_target) = encoded_target else {
+            break;
+        };
+        let decoded = percent_decode(raw_target);
+        let decoded_trim = decoded.trim();
+        if !is_safe_http_url(decoded_trim) {
+            // Refuse unsafe unwrapped target (javascript:, data:, file:, etc.)
+            break;
+        }
+        if decoded_trim == cur {
+            break;
+        }
+        cur = decoded_trim.to_owned();
+    }
+    cur
+}
+
+fn is_tracking_param(key: &str) -> bool {
+    let low = key.to_ascii_lowercase();
+    low.starts_with("utm_")
+        || matches!(
+            low.as_str(),
+            "fbclid" | "gclid" | "msclkid" | "mc_eid" | "igshid" | "si"
+        )
+}
+
+/// Strips tracking query parameters (`utm_*`, `fbclid`, `gclid`, `msclkid`, `mc_eid`, `igshid`, `si`).
+pub fn strip_tracking_params(url: &str) -> (String, usize) {
+    let (base, query, hash) = split_url_parts(url);
+    if query.is_empty() {
+        return (url.to_owned(), 0);
+    }
+    let mut kept: Vec<&str> = Vec::new();
+    let mut stripped = 0_usize;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let key = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
+        if is_tracking_param(key) {
+            stripped += 1;
+        } else {
+            kept.push(pair);
+        }
+    }
+    if stripped == 0 {
+        return (url.to_owned(), 0);
+    }
+    let out = if kept.is_empty() {
+        format!("{base}{hash}")
+    } else {
+        format!("{base}?{}{hash}", kept.join("&"))
+    };
+    (out, stripped)
+}
+
+/// Smart redirect unwrapper followed by tracking-param stripping.
+pub fn sanitize_nav_url(url: &str) -> (String, usize) {
+    if !is_safe_http_url(url) {
+        return (url.to_owned(), 0);
+    }
+    let unwrapped = unwrap_redirect_url(url);
+    strip_tracking_params(&unwrapped)
+}
+
+// Pure-Rust safe instant math evaluator (`+ - * / ( ) %`, `0x` hex -> dec). No eval/shell.
+struct CalcParser<'a> {
+    src: &'a [u8],
+    pos: usize,
+    depth: usize,
+    saw_hex: bool,
+    saw_op_or_hex: bool,
+}
+
+impl<'a> CalcParser<'a> {
+    fn skip_ws(&mut self) {
+        while self.pos < self.src.len() && self.src[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_expr(&mut self) -> Option<f64> {
+        let mut acc = self.parse_term()?;
+        loop {
+            self.skip_ws();
+            let Some(&op) = self.src.get(self.pos) else {
+                break;
+            };
+            if op != b'+' && op != b'-' {
+                break;
+            }
+            self.pos += 1;
+            self.saw_op_or_hex = true;
+            let rhs = self.parse_term()?;
+            acc = if op == b'+' { acc + rhs } else { acc - rhs };
+            if !acc.is_finite() {
+                return None;
+            }
+        }
+        Some(acc)
+    }
+
+    fn parse_term(&mut self) -> Option<f64> {
+        let mut acc = self.parse_unary()?;
+        loop {
+            self.skip_ws();
+            let Some(&op) = self.src.get(self.pos) else {
+                break;
+            };
+            if op != b'*' && op != b'/' && op != b'%' {
+                break;
+            }
+            self.pos += 1;
+            self.saw_op_or_hex = true;
+            let rhs = self.parse_unary()?;
+            acc = match op {
+                b'*' => acc * rhs,
+                b'/' => {
+                    if rhs.abs() == 0.0 {
+                        return None;
+                    }
+                    acc / rhs
+                }
+                b'%' => {
+                    if rhs.abs() == 0.0 {
+                        return None;
+                    }
+                    acc % rhs
+                }
+                _ => return None,
+            };
+            if !acc.is_finite() {
+                return None;
+            }
+        }
+        Some(acc)
+    }
+
+    fn parse_unary(&mut self) -> Option<f64> {
+        self.skip_ws();
+        self.depth += 1;
+        if self.depth > 32 {
+            return None;
+        }
+        let val = match self.src.get(self.pos).copied() {
+            Some(b'+') => {
+                self.pos += 1;
+                self.parse_unary()
+            }
+            Some(b'-') => {
+                self.pos += 1;
+                self.saw_op_or_hex = true;
+                self.parse_unary().map(|v| -v)
+            }
+            _ => self.parse_primary(),
+        };
+        self.depth -= 1;
+        val
+    }
+
+    fn parse_primary(&mut self) -> Option<f64> {
+        self.skip_ws();
+        if self.src.get(self.pos) == Some(&b'(') {
+            self.pos += 1;
+            self.saw_op_or_hex = true;
+            let v = self.parse_expr()?;
+            self.skip_ws();
+            if self.src.get(self.pos) != Some(&b')') {
+                return None;
+            }
+            self.pos += 1;
+            return Some(v);
+        }
+        // Hex literal: 0x...
+        if self.src.get(self.pos) == Some(&b'0')
+            && matches!(self.src.get(self.pos + 1), Some(b'x') | Some(b'X'))
+        {
+            self.pos += 2;
+            let start = self.pos;
+            let mut acc: u64 = 0;
+            while let Some(&b) = self.src.get(self.pos) {
+                if let Some(d) = hex_val(b) {
+                    acc = acc.checked_mul(16)?.checked_add(u64::from(d))?;
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+            if self.pos == start {
+                return None;
+            }
+            self.saw_hex = true;
+            self.saw_op_or_hex = true;
+            return Some(acc as f64);
+        }
+        // Decimal number
+        let start = self.pos;
+        let mut saw_dot = false;
+        while let Some(&b) = self.src.get(self.pos) {
+            if b.is_ascii_digit() {
+                self.pos += 1;
+            } else if b == b'.' && !saw_dot {
+                saw_dot = true;
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.pos == start {
+            return None;
+        }
+        let s = std::str::from_utf8(&self.src[start..self.pos]).ok()?;
+        let v = s.parse::<f64>().ok()?;
+        v.is_finite().then_some(v)
+    }
+}
+
+fn format_number_clean(v: f64) -> String {
+    if !v.is_finite() {
+        return String::new();
+    }
+    let clean = if v.abs() < 1e-12 { 0.0 } else { v };
+    if (clean - clean.round()).abs() < 1e-9 && clean.abs() < 1e15 {
+        format!("{:.0}", clean.round())
+    } else {
+        let s = format!("{clean:.8}");
+        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+    }
+}
+
+/// Evaluates safe arithmetic / hex expressions for the omnibox instant calculator.
+/// Returns `Some((dropdown_label, plain_result))` when valid.
+pub fn format_calc_result(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return None;
+    }
+    let expr = trimmed.strip_prefix('=').map(str::trim).unwrap_or(trimmed);
+    if expr.is_empty() || !expr.bytes().any(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut parser = CalcParser {
+        src: expr.as_bytes(),
+        pos: 0,
+        depth: 0,
+        saw_hex: false,
+        saw_op_or_hex: false,
+    };
+    let val = parser.parse_expr()?;
+    parser.skip_ws();
+    if parser.pos != parser.src.len() || !parser.saw_op_or_hex || !val.is_finite() {
+        return None;
+    }
+    let plain = format_number_clean(val);
+    if plain.is_empty() {
+        return None;
+    }
+    let label = if parser.saw_hex && val >= 0.0 && val <= (u64::MAX as f64) && (val - val.round()).abs() < 1e-9 {
+        let iv = val.round() as u64;
+        format!("[=] {plain}  (0x{iv:X})")
+    } else {
+        format!("[=] {plain}")
+    };
+    Some((label, plain))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppAction {
+    Back,
+    Forward,
+    Refresh,
+    Stop,
+    Home,
+}
+
+fn map_xbutton(w_param: usize) -> Option<AppAction> {
+    let btn = (w_param >> 16) & 0xFFFF;
+    match btn {
+        XBUTTON1 => Some(AppAction::Back),
+        XBUTTON2 => Some(AppAction::Forward),
+        _ => None,
+    }
+}
+
+fn map_appcommand(l_param: isize) -> Option<AppAction> {
+    let cmd = (((l_param >> 16) & 0xFFFF) as usize) & 0x0FFF;
+    match cmd {
+        APPCOMMAND_BROWSER_BACKWARD => Some(AppAction::Back),
+        APPCOMMAND_BROWSER_FORWARD => Some(AppAction::Forward),
+        APPCOMMAND_BROWSER_REFRESH => Some(AppAction::Refresh),
+        APPCOMMAND_BROWSER_STOP => Some(AppAction::Stop),
+        APPCOMMAND_BROWSER_HOME => Some(AppAction::Home),
+        _ => None,
+    }
+}
+
+fn clamp_rect_to_work_area(rc: Rect, work: Rect) -> Rect {
+    let work_w = (work.right - work.left).max(1);
+    let work_h = (work.bottom - work.top).max(1);
+    let w = (rc.right - rc.left).clamp(400.min(work_w), work_w);
+    let h = (rc.bottom - rc.top).clamp(300.min(work_h), work_h);
+    let left = rc.left.clamp(work.left, work.right - w);
+    let top = rc.top.clamp(work.top, work.bottom - h);
+    Rect {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
+    }
+}
+
+unsafe fn clamp_to_nearest_monitor(rc: Rect) -> Rect {
+    let hmon = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+    if hmon.is_null() {
+        return rc;
+    }
+    let mut mi = MonitorInfo {
+        cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+        ..MonitorInfo::default()
+    };
+    if GetMonitorInfoW(hmon, &mut mi) != 0 {
+        clamp_rect_to_work_area(rc, mi.rc_work)
+    } else {
+        rc
+    }
+}
+
+fn rgba_to_bgra_inplace(fb: &mut [u8]) {
+    for px in fb.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+}
+
+fn build_reader_html(
+    title: &str,
+    url: &str,
+    note: &str,
+    blocked_count: u64,
+    adblock_paused: bool,
+) -> String {
+    let t = html_escape(if title.trim().is_empty() {
+        "XENO Offline Reader"
+    } else {
+        title.trim()
+    });
+    let u = html_escape(url.trim());
+    let shield = if adblock_paused {
+        "PAUSED (allowlisted)"
+    } else {
+        "ACTIVE"
+    };
+    let note_block = if note.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<div style=\"padding:12px;margin-bottom:14px;background:#161b26;border:1px solid #2a3040;color:#f3efe6;\"><b>Domain Note:</b> {}</div>",
+            html_escape(note.trim())
+        )
+    };
+    format!(
+        "<!doctype html><html><body style=\"background:#06070a;color:#f3efe6;padding:24px;\">\
+        <div style=\"padding:20px;margin-bottom:16px;background:#0d1017;border:1px solid #2a3040;\">\
+        <h1 style=\"color:#f2c97d;margin-bottom:8px;\">{t}</h1>\
+        <p style=\"color:#9ba4b5;margin-bottom:8px;\">{u}</p>\
+        <p style=\"color:#34d399;\">C99 XL-Engine Offline Reader · Shield: {shield} · Blocked: {blocked_count}</p>\
+        </div>\
+        {note_block}\
+        <div style=\"padding:20px;background:#0d1017;border:1px solid #202634;\">\
+        <p style=\"color:#f3efe6;margin-bottom:10px;\">Rendered directly by statically linked C99 xl_layout_paint_doc into a 32-bit Win32 DIB canvas via StretchDIBits.</p>\
+        <p style=\"color:#8e96a8;\">Zero browser process overhead · Press Esc to close · Mouse wheel to scroll.</p>\
+        </div></body></html>"
+    )
+}
+
 fn normalize_url_with_engine(raw: &str, search_engine: &str) -> String {
     let s = raw.trim();
     if s.is_empty() || s.eq_ignore_ascii_case("xeno://newtab") {
@@ -482,17 +988,16 @@ fn normalize_url_with_engine(raw: &str, search_engine: &str) -> String {
         }
     }
     let low = s.to_ascii_lowercase();
-    if low.starts_with("http://")
-        || low.starts_with("https://")
-        || low.starts_with("data:")
-        || low == "about:blank"
-    {
+    if low.starts_with("http://") || low.starts_with("https://") {
+        return sanitize_nav_url(s).0;
+    }
+    if low.starts_with("data:") || low == "about:blank" {
         return s.to_owned();
     }
     if s.contains(' ') || !s.contains('.') {
         return format_search_url(search_engine, s);
     }
-    format!("https://{s}")
+    sanitize_nav_url(&format!("https://{s}")).0
 }
 
 #[cfg(test)]
@@ -619,42 +1124,103 @@ fn load_userscripts(profile_dir: &Path) -> Vec<(String, String)> {
     out
 }
 
+fn frecency_score(
+    title: &str,
+    url: &str,
+    ts: u64,
+    visits: u32,
+    is_bookmarked: bool,
+    now_ts: u64,
+    query_low: &str,
+) -> u64 {
+    let age = now_ts.saturating_sub(ts);
+    let recency: u64 = if ts == 0 {
+        15
+    } else if age < 3600 {
+        100
+    } else if age < 86_400 {
+        80
+    } else if age < 7 * 86_400 {
+        50
+    } else if age < 30 * 86_400 {
+        30
+    } else {
+        10
+    };
+    let freq_boost = (u64::from(visits.min(50))) * 4;
+    let bm_boost = if is_bookmarked { 60 } else { 0 };
+    let t_low = title.to_ascii_lowercase();
+    let u_low = url.to_ascii_lowercase();
+    let match_boost: u64 = if t_low.starts_with(query_low)
+        || u_low.starts_with(query_low)
+        || extract_host(url).is_some_and(|h| h.starts_with(query_low))
+    {
+        40
+    } else {
+        10
+    };
+    recency + freq_boost + bm_boost + match_boost
+}
+
+fn autocomplete_matches_frecency(
+    query: &str,
+    bookmarks: &[Bookmark],
+    history: &[HistoryEntry],
+    now_ts: u64,
+    limit: usize,
+) -> Vec<(String, String)> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if let Some((calc_label, calc_val)) = format_calc_result(query) {
+        out.push((calc_label, format!("xeno://calc:{calc_val}")));
+    }
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() || out.len() >= limit {
+        return out;
+    }
+
+    let mut ranked: Vec<(u64, String, String)> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+
+    for h in history {
+        if (h.title.to_ascii_lowercase().contains(&q) || h.url.to_ascii_lowercase().contains(&q))
+            && !seen.iter().any(|s| s == &h.url)
+        {
+            let bm = bookmarks.iter().any(|b| b.url == h.url);
+            let score = frecency_score(&h.title, &h.url, h.ts, h.visits, bm, now_ts, &q);
+            let tag = if bm { "★" } else { "H" };
+            seen.push(h.url.clone());
+            ranked.push((score, format!("[{tag}] {} — {}", h.title, h.url), h.url.clone()));
+        }
+    }
+    for bm in bookmarks {
+        if (bm.title.to_ascii_lowercase().contains(&q)
+            || bm.url.to_ascii_lowercase().contains(&q))
+            && !seen.iter().any(|s| s == &bm.url)
+        {
+            let score = frecency_score(&bm.title, &bm.url, now_ts, 2, true, now_ts, &q);
+            seen.push(bm.url.clone());
+            ranked.push((score, format!("[★] {} — {}", bm.title, bm.url), bm.url.clone()));
+        }
+    }
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let rem = limit.saturating_sub(out.len());
+    for (_, label, url) in ranked.into_iter().take(rem) {
+        out.push((label, url));
+    }
+    out
+}
+
+#[cfg(test)]
 fn autocomplete_matches(
     query: &str,
     bookmarks: &[Bookmark],
     history: &[HistoryEntry],
     limit: usize,
 ) -> Vec<(String, String)> {
-    let q = query.trim().to_ascii_lowercase();
-    if q.is_empty() || limit == 0 {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
-    for bm in bookmarks {
-        if out.len() >= limit {
-            break;
-        }
-        if (bm.title.to_ascii_lowercase().contains(&q)
-            || bm.url.to_ascii_lowercase().contains(&q))
-            && !seen.iter().any(|s| s == &bm.url)
-        {
-            seen.push(bm.url.clone());
-            out.push((format!("[★] {} — {}", bm.title, bm.url), bm.url.clone()));
-        }
-    }
-    for h in history {
-        if out.len() >= limit {
-            break;
-        }
-        if (h.title.to_ascii_lowercase().contains(&q) || h.url.to_ascii_lowercase().contains(&q))
-            && !seen.iter().any(|s| s == &h.url)
-        {
-            seen.push(h.url.clone());
-            out.push((format!("[H] {} — {}", h.title, h.url), h.url.clone()));
-        }
-    }
-    out
+    autocomplete_matches_frecency(query, bookmarks, history, now_unix_secs(), limit)
 }
 
 fn json_escape_str(s: &str) -> String {
@@ -693,7 +1259,7 @@ fn build_find_js(query: &str, direction: i32) -> String {
     )
 }
 
-fn default_profile_dir(portable: bool) -> PathBuf {
+pub fn default_profile_dir(portable: bool) -> PathBuf {
     if portable {
         if let Ok(exe) = env::current_exe() {
             if let Some(dir) = exe.parent() {
@@ -711,6 +1277,14 @@ fn default_profile_dir(portable: bool) -> PathBuf {
 enum PaletteTarget {
     Tab { ws_idx: usize, tab_idx: usize },
     Url(String),
+    Modal(ModalKind),
+    Action(PaletteAction),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PaletteAction {
+    ToggleAdblockPause,
+    OpenReader,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -719,6 +1293,11 @@ enum ModalKind {
     Downloads,
     Settings,
     Shortcuts,
+    ClosedTabs,
+    TaskManager,
+    ReadingList,
+    Snapshots,
+    DomainNotes,
 }
 
 struct ShellState {
@@ -745,6 +1324,11 @@ struct ShellState {
     modal_s1: *mut c_void,
     modal_s2: *mut c_void,
     modal_s3: *mut c_void,
+    modal_refs: Vec<(usize, usize)>,
+    reader_hwnd: *mut c_void,
+    reader_scroll_y: f32,
+    reader_fb: Vec<u8>,
+    reader_html: String,
     edit_bg_brush: *mut c_void,
     modal_bg_brush: *mut c_void,
     strips: [TabStrip; 3],
@@ -830,6 +1414,11 @@ impl ShellState {
             modal_s1: ptr::null_mut(),
             modal_s2: ptr::null_mut(),
             modal_s3: ptr::null_mut(),
+            modal_refs: Vec::new(),
+            reader_hwnd: ptr::null_mut(),
+            reader_scroll_y: 0.0,
+            reader_fb: Vec::new(),
+            reader_html: String::new(),
             edit_bg_brush: unsafe { CreateSolidBrush(rgb(10, 12, 18)) },
             modal_bg_brush: unsafe { CreateSolidBrush(rgb(13, 16, 23)) },
             strips: [s0, s1, s2],
@@ -1079,7 +1668,7 @@ impl ShellState {
             .get(self.ws_id())
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let matches = autocomplete_matches(query, bms, &self.store.history, 8);
+        let matches = autocomplete_matches_frecency(query, bms, &self.store.history, now_unix_secs(), 8);
         if matches.is_empty() {
             self.hide_omni();
             return;
@@ -1111,7 +1700,46 @@ impl ShellState {
             fallback.to_owned()
         };
         self.hide_omni();
+        if let Some(val) = target.strip_prefix("xeno://calc:") {
+            if !self.url_edit.is_null() {
+                let w = to_wide_nul(val);
+                self.suppress_omni_change = true;
+                unsafe { SetWindowTextW(self.url_edit, w.as_ptr()) };
+                self.suppress_omni_change = false;
+            }
+            self.set_status_notice(&format!("Calculator result: {val}"));
+            return;
+        }
         self.navigate_active(&target);
+    }
+
+    fn sync_shield_state(&self) {
+        let paused = self
+            .strip()
+            .active_tab()
+            .is_some_and(|t| self.store.is_adblock_paused(&t.url));
+        #[cfg(feature_webview2)]
+        webview2::set_shield_paused(paused);
+        let _ = paused;
+    }
+
+    fn toggle_adblock_active(&mut self) {
+        let Some(url) = self.strip().active_tab().map(|t| t.url.clone()) else {
+            return;
+        };
+        let Some(host) = extract_host(&url) else {
+            self.set_status_notice("Adblock pause applies to http/https sites");
+            return;
+        };
+        let paused = self.store.toggle_adblock_paused(&url);
+        self.sync_shield_state();
+        let msg = if paused {
+            format!("Shield PAUSED on {host}")
+        } else {
+            format!("Shield ACTIVE on {host}")
+        };
+        self.set_status_notice(&msg);
+        invalidate_chrome(self.hwnd, self.width, self.chrome_h());
     }
 
     fn sync_webviews(&self) {
@@ -1166,6 +1794,7 @@ impl ShellState {
             self.ensure_tab_webview(aid);
         }
         self.sync_webviews();
+        self.sync_shield_state();
         self.sync_url_bar();
         invalidate_chrome(self.hwnd, self.width, self.chrome_h());
     }
@@ -1180,6 +1809,7 @@ impl ShellState {
             self.ensure_tab_webview(aid);
         }
         self.sync_webviews();
+        self.sync_shield_state();
         self.sync_url_bar();
         invalidate_chrome(self.hwnd, self.width, self.chrome_h());
     }
@@ -1394,6 +2024,7 @@ impl ShellState {
             }
         }
         let _ = active_id;
+        self.sync_shield_state();
         self.sync_url_bar();
         invalidate_chrome(self.hwnd, self.width, self.chrome_h());
     }
@@ -1475,7 +2106,14 @@ impl ShellState {
         let split_id = self.split_tab_id;
         let mut slept_ids = Vec::new();
         for wi in 0..WORKSPACES.len() {
-            let candidates = self.strips[wi].sleep_idle_tabs(now, idle_secs, 2);
+            let ns_hosts = self.store.never_sleep_hosts.clone();
+            let candidates = self.strips[wi].sleep_idle_tabs_with(now, idle_secs, 2, |u| {
+                extract_host(u).is_some_and(|h| {
+                    ns_hosts
+                        .iter()
+                        .any(|d| h == *d || h.ends_with(&format!(".{d}")))
+                })
+            });
             for id in candidates {
                 if split_id == Some(id) {
                     if let Some(idx) = self.strips[wi].tabs().iter().position(|t| t.id == id) {
@@ -1522,13 +2160,14 @@ impl ShellState {
                     (WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_MAXIMIZE) as isize
                 };
                 SetWindowLongPtrW(self.hwnd, GWL_STYLE, restore);
-                let w = (self.saved_rect.right - self.saved_rect.left).max(640);
-                let h = (self.saved_rect.bottom - self.saved_rect.top).max(400);
+                let clamped = clamp_to_nearest_monitor(self.saved_rect);
+                let w = (clamped.right - clamped.left).max(400);
+                let h = (clamped.bottom - clamped.top).max(300);
                 SetWindowPos(
                     self.hwnd,
                     ptr::null_mut(),
-                    self.saved_rect.left,
-                    self.saved_rect.top,
+                    clamped.left,
+                    clamped.top,
                     w,
                     h,
                     SWP_FRAMECHANGED | SWP_NOZORDER,
@@ -1611,6 +2250,41 @@ impl ShellState {
                 PaletteTarget::Url(h.url.clone()),
             );
         }
+        let actions: [(&str, PaletteTarget); 7] = [
+            (
+                "[CMD] Recently Closed Tabs (Ctrl+Shift+H)",
+                PaletteTarget::Modal(ModalKind::ClosedTabs),
+            ),
+            (
+                "[CMD] Tab Task Manager & Deduplicate (Shift+Esc)",
+                PaletteTarget::Modal(ModalKind::TaskManager),
+            ),
+            (
+                "[CMD] Reading List (Ctrl+Shift+R)",
+                PaletteTarget::Modal(ModalKind::ReadingList),
+            ),
+            (
+                "[CMD] Named Session Snapshots (Ctrl+Shift+S)",
+                PaletteTarget::Modal(ModalKind::Snapshots),
+            ),
+            (
+                "[CMD] Per-Domain Scratchpad Notes (Ctrl+Shift+E)",
+                PaletteTarget::Modal(ModalKind::DomainNotes),
+            ),
+            (
+                "[CMD] C99 XL-Engine Offline Reader (Ctrl+Alt+R)",
+                PaletteTarget::Action(PaletteAction::OpenReader),
+            ),
+            (
+                "[CMD] Pause/Resume Adblock Shield on Site",
+                PaletteTarget::Action(PaletteAction::ToggleAdblockPause),
+            ),
+        ];
+        for (lbl, tgt) in actions {
+            if q.is_empty() || lbl.to_ascii_lowercase().contains(&q) {
+                push_row(lbl, tgt);
+            }
+        }
         if !self.pal_items.is_empty() {
             unsafe { SendMessageW(self.pal_list, LB_SETCURSEL, 0, 0) };
         }
@@ -1637,6 +2311,13 @@ impl ShellState {
                 self.select_tab_in_current_ws(tab_idx);
             }
             Some(PaletteTarget::Url(u)) => self.navigate_active(&u),
+            Some(PaletteTarget::Modal(k)) => self.open_modal(k),
+            Some(PaletteTarget::Action(PaletteAction::ToggleAdblockPause)) => {
+                self.toggle_adblock_active();
+            }
+            Some(PaletteTarget::Action(PaletteAction::OpenReader)) => {
+                self.open_reader_window();
+            }
             None if !typed.trim().is_empty() => self.navigate_active(&typed),
             None => {}
         }
@@ -1685,11 +2366,236 @@ impl ShellState {
             self.modal_s1 = ptr::null_mut();
             self.modal_s2 = ptr::null_mut();
             self.modal_s3 = ptr::null_mut();
+            self.modal_refs.clear();
             unsafe {
                 SetWindowLongPtrW(mh, GWLP_USERDATA, 0);
                 DestroyWindow(mh);
             }
         }
+    }
+
+    fn close_reader_window(&mut self) {
+        if !self.reader_hwnd.is_null() {
+            let rh = self.reader_hwnd;
+            self.reader_hwnd = ptr::null_mut();
+            unsafe {
+                SetWindowLongPtrW(rh, GWLP_USERDATA, 0);
+                DestroyWindow(rh);
+            }
+        }
+    }
+
+    fn open_reader_window(&mut self) {
+        self.close_reader_window();
+        let (title, url) = self
+            .strip()
+            .active_tab()
+            .map(|t| (t.title.clone(), t.url.clone()))
+            .unwrap_or_else(|| ("XENO Offline Reader".to_owned(), "xeno://newtab".to_owned()));
+        let note = self.store.get_domain_note(&url).to_owned();
+        let paused = self.store.is_adblock_paused(&url);
+        self.reader_html = build_reader_html(&title, &url, &note, self.blocked_count, paused);
+        self.reader_scroll_y = 0.0;
+
+        let mut prc = Rect::default();
+        unsafe { GetWindowRect(self.hwnd, &mut prc) };
+        let rw = 760_i32;
+        let rh = 520_i32;
+        let raw_rc = Rect {
+            left: prc.left + ((prc.right - prc.left) - rw) / 2,
+            top: prc.top + ((prc.bottom - prc.top) - rh) / 2,
+            right: prc.left + ((prc.right - prc.left) + rw) / 2,
+            bottom: prc.top + ((prc.bottom - prc.top) + rh) / 2,
+        };
+        unsafe {
+            let rc = clamp_to_nearest_monitor(raw_rc);
+            let h_inst = GetModuleHandleW(ptr::null());
+            let cls = to_wide_nul("XenoReaderClass");
+            let wt = to_wide_nul("XENO — C99 XL-Engine Offline Reader (Ctrl+Alt+R)");
+            let hwnd = CreateWindowExW(
+                0,
+                cls.as_ptr(),
+                wt.as_ptr(),
+                WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_BORDER,
+                rc.left,
+                rc.top,
+                (rc.right - rc.left).max(400),
+                (rc.bottom - rc.top).max(300),
+                self.hwnd,
+                ptr::null_mut(),
+                h_inst,
+                ptr::null_mut(),
+            );
+            if hwnd.is_null() {
+                return;
+            }
+            apply_dwm_dark(hwnd);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (self as *mut ShellState) as isize);
+            self.reader_hwnd = hwnd;
+            UpdateWindow(hwnd);
+        }
+    }
+
+    fn populate_modal_closed_tabs(&mut self) {
+        if self.modal_list.is_null() {
+            return;
+        }
+        unsafe { SendMessageW(self.modal_list, LB_RESETCONTENT, 0, 0) };
+        let closed = self.strip().closed_tabs();
+        if closed.is_empty() {
+            let w = to_wide_nul("(No recently closed tabs)");
+            unsafe { SendMessageW(self.modal_list, LB_ADDSTRING, 0, w.as_ptr() as isize) };
+            return;
+        }
+        let now = now_unix_secs();
+        for (i, c) in closed.iter().rev().take(25).enumerate() {
+            let age = now.saturating_sub(c.closed_ts);
+            let ago = if age < 60 {
+                format!("{age}s ago")
+            } else if age < 3600 {
+                format!("{}m ago", age / 60)
+            } else {
+                format!("{}h ago", age / 3600)
+            };
+            let lbl = format!("{}. {} ({ago})  —  {}", i + 1, c.title, c.url);
+            let w = to_wide_nul(&lbl);
+            unsafe { SendMessageW(self.modal_list, LB_ADDSTRING, 0, w.as_ptr() as isize) };
+        }
+        unsafe { SendMessageW(self.modal_list, LB_SETCURSEL, 0, 0) };
+    }
+
+    fn populate_modal_task_manager(&mut self) {
+        if self.modal_list.is_null() {
+            return;
+        }
+        self.modal_refs.clear();
+        unsafe { SendMessageW(self.modal_list, LB_RESETCONTENT, 0, 0) };
+        for (wi, (_wid, glyph, _col)) in WORKSPACES.iter().enumerate() {
+            let aidx = self.strips[wi].active_idx();
+            for (ti, tab) in self.strips[wi].tabs().iter().enumerate() {
+                let mut flags = String::new();
+                if wi == self.ws_idx && ti == aidx {
+                    flags.push_str("[ACT]");
+                }
+                if tab.sleeping {
+                    flags.push_str("[z]");
+                }
+                if tab.in_private {
+                    flags.push_str("[P]");
+                }
+                if tab.is_playing_audio {
+                    flags.push_str("[♪]");
+                } else if tab.muted {
+                    flags.push_str("[M]");
+                }
+                if !tab.crash_timestamps.is_empty() {
+                    flags.push_str(&format!("[!{}]", tab.crash_timestamps.len()));
+                }
+                if self.store.is_never_sleep(&tab.url) {
+                    flags.push_str("[NS]");
+                }
+                if flags.is_empty() {
+                    flags.push_str("[OK]");
+                }
+                let lbl = format!("[{glyph}] {flags} {}  —  {}", tab.title, tab.url);
+                let w = to_wide_nul(&lbl);
+                unsafe { SendMessageW(self.modal_list, LB_ADDSTRING, 0, w.as_ptr() as isize) };
+                self.modal_refs.push((wi, ti));
+            }
+        }
+        if !self.modal_refs.is_empty() {
+            unsafe { SendMessageW(self.modal_list, LB_SETCURSEL, 0, 0) };
+        }
+    }
+
+    fn populate_modal_reading_list(&mut self) {
+        if self.modal_list.is_null() {
+            return;
+        }
+        self.modal_urls.clear();
+        unsafe { SendMessageW(self.modal_list, LB_RESETCONTENT, 0, 0) };
+        if self.store.reading_list.is_empty() {
+            let w = to_wide_nul("(Reading list empty — click Add Current)");
+            unsafe { SendMessageW(self.modal_list, LB_ADDSTRING, 0, w.as_ptr() as isize) };
+            return;
+        }
+        for item in &self.store.reading_list {
+            let mark = if item.read { "[✓]" } else { "[ ]" };
+            let lbl = format!("{mark} {}  —  {}", item.title, item.url);
+            let w = to_wide_nul(&lbl);
+            unsafe { SendMessageW(self.modal_list, LB_ADDSTRING, 0, w.as_ptr() as isize) };
+            self.modal_urls.push(item.url.clone());
+        }
+        unsafe { SendMessageW(self.modal_list, LB_SETCURSEL, 0, 0) };
+    }
+
+    fn populate_modal_snapshots(&mut self) {
+        if self.modal_list.is_null() {
+            return;
+        }
+        unsafe { SendMessageW(self.modal_list, LB_RESETCONTENT, 0, 0) };
+        if self.store.snapshots.is_empty() {
+            let w = to_wide_nul("(No saved snapshots yet)");
+            unsafe { SendMessageW(self.modal_list, LB_ADDSTRING, 0, w.as_ptr() as isize) };
+            return;
+        }
+        for snap in &self.store.snapshots {
+            let lbl = format!("{}  ({} tab(s))", snap.name, snap.tabs.len());
+            let w = to_wide_nul(&lbl);
+            unsafe { SendMessageW(self.modal_list, LB_ADDSTRING, 0, w.as_ptr() as isize) };
+        }
+        unsafe { SendMessageW(self.modal_list, LB_SETCURSEL, 0, 0) };
+    }
+
+    fn collect_session_tabs(&self) -> Vec<SessionTab> {
+        let mut items = Vec::new();
+        for (wi, (ws_id, _, _)) in WORKSPACES.iter().enumerate() {
+            let st = &self.strips[wi];
+            let aidx = st.active_idx();
+            for (ti, tab) in st.tabs().iter().enumerate() {
+                if tab.in_private {
+                    continue;
+                }
+                items.push(SessionTab {
+                    ws_id: (*ws_id).to_owned(),
+                    pinned: tab.pinned,
+                    active: ti == aidx,
+                    title: tab.title.clone(),
+                    url: tab.url.clone(),
+                });
+            }
+        }
+        items
+    }
+
+    fn restore_session_tabs(&mut self, saved: &[SessionTab]) {
+        if saved.is_empty() {
+            return;
+        }
+        for (wi, (ws_id, _, _)) in WORKSPACES.iter().enumerate() {
+            let ws_saved: Vec<&SessionTab> =
+                saved.iter().filter(|t| t.ws_id == *ws_id).collect();
+            if !ws_saved.is_empty() {
+                let mut restored = TabStrip::new();
+                for t in ws_saved {
+                    restored.add_tab(&t.title, &t.url, t.pinned, false, t.active);
+                }
+                self.strips[wi] = restored;
+            }
+        }
+        self.split_tab_id = None;
+        #[cfg(feature_webview2)]
+        {
+            self.wv_tabs.clear();
+            self.wv_pending.clear();
+            if let Some(aid) = self.strip().active_tab().map(|t| t.id) {
+                self.ensure_tab_webview(aid);
+            }
+        }
+        self.sync_webviews();
+        self.sync_shield_state();
+        self.sync_url_bar();
+        invalidate_chrome(self.hwnd, self.width, self.chrome_h());
     }
 
     fn populate_modal_history(&mut self, query: &str) {
@@ -1747,12 +2653,24 @@ impl ShellState {
             ModalKind::History => ("XENO — History (Ctrl+H)", 640, 420),
             ModalKind::Downloads => ("XENO — Downloads (Ctrl+J)", 640, 380),
             ModalKind::Settings => ("XENO — Settings (Ctrl+,)", 540, 270),
-            ModalKind::Shortcuts => ("XENO — Keyboard Shortcuts (Ctrl+/)", 520, 400),
+            ModalKind::Shortcuts => ("XENO — Keyboard Shortcuts (Ctrl+/)", 560, 470),
+            ModalKind::ClosedTabs => ("XENO — Recently Closed Tabs (Ctrl+Shift+H)", 640, 400),
+            ModalKind::TaskManager => ("XENO — Tab Task Manager (Shift+Esc)", 700, 420),
+            ModalKind::ReadingList => ("XENO — Reading List (Ctrl+Shift+R)", 660, 420),
+            ModalKind::Snapshots => ("XENO — Named Session Snapshots (Ctrl+Shift+S)", 600, 380),
+            ModalKind::DomainNotes => ("XENO — Per-Domain Scratchpad Notes (Ctrl+Shift+E)", 560, 360),
         };
         let mut prc = Rect::default();
         unsafe { GetWindowRect(self.hwnd, &mut prc) };
-        let mx = prc.left + ((prc.right - prc.left) - mw) / 2;
-        let my = prc.top + ((prc.bottom - prc.top) - mh) / 2;
+        let raw_rc = Rect {
+            left: prc.left + ((prc.right - prc.left) - mw) / 2,
+            top: prc.top + ((prc.bottom - prc.top) - mh) / 2,
+            right: prc.left + ((prc.right - prc.left) + mw) / 2,
+            bottom: prc.top + ((prc.bottom - prc.top) + mh) / 2,
+        };
+        let mrc = unsafe { clamp_to_nearest_monitor(raw_rc) };
+        let mx = mrc.left;
+        let my = mrc.top;
 
         unsafe {
             let h_inst = GetModuleHandleW(ptr::null());
@@ -1955,6 +2873,161 @@ impl ShellState {
                     }
                     make_btn("Close", MID_CLOSE, mw - 116, mh - 74, 88);
                 }
+                ModalKind::ClosedTabs => {
+                    let lb = CreateWindowExW(
+                        0,
+                        lb_cls.as_ptr(),
+                        empty.as_ptr(),
+                        WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | LBS_NOTIFY,
+                        14,
+                        14,
+                        mw - 42,
+                        mh - 96,
+                        dlg,
+                        MID_LIST as *mut c_void,
+                        h_inst,
+                        ptr::null_mut(),
+                    );
+                    self.modal_list = lb;
+                    make_btn("Restore", MID_OPEN, 14, mh - 74, 92);
+                    make_btn("Clear", MID_CLEAR, 114, mh - 74, 88);
+                    make_btn("Close", MID_CLOSE, mw - 116, mh - 74, 88);
+                    self.populate_modal_closed_tabs();
+                }
+                ModalKind::TaskManager => {
+                    let lb = CreateWindowExW(
+                        0,
+                        lb_cls.as_ptr(),
+                        empty.as_ptr(),
+                        WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | LBS_NOTIFY,
+                        14,
+                        14,
+                        mw - 42,
+                        mh - 96,
+                        dlg,
+                        MID_LIST as *mut c_void,
+                        h_inst,
+                        ptr::null_mut(),
+                    );
+                    self.modal_list = lb;
+                    make_btn("Sleep/Wake", MID_ACT1, 14, mh - 74, 108);
+                    make_btn("Close Tab", MID_ACT2, 130, mh - 74, 98);
+                    make_btn("Deduplicate", MID_ACT3, 236, mh - 74, 110);
+                    make_btn("Close", MID_CLOSE, mw - 116, mh - 74, 88);
+                    self.populate_modal_task_manager();
+                }
+                ModalKind::ReadingList => {
+                    let lb = CreateWindowExW(
+                        0,
+                        lb_cls.as_ptr(),
+                        empty.as_ptr(),
+                        WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | LBS_NOTIFY,
+                        14,
+                        14,
+                        mw - 42,
+                        mh - 96,
+                        dlg,
+                        MID_LIST as *mut c_void,
+                        h_inst,
+                        ptr::null_mut(),
+                    );
+                    self.modal_list = lb;
+                    make_btn("Add Current", MID_ACT1, 14, mh - 74, 108);
+                    make_btn("Open", MID_OPEN, 130, mh - 74, 78);
+                    make_btn("Toggle Read", MID_ACT2, 216, mh - 74, 104);
+                    make_btn("Remove", MID_ACT3, 328, mh - 74, 84);
+                    make_btn("Close", MID_CLOSE, mw - 116, mh - 74, 88);
+                    self.populate_modal_reading_list();
+                }
+                ModalKind::Snapshots => {
+                    let se = CreateWindowExW(
+                        0,
+                        edit_cls.as_ptr(),
+                        empty.as_ptr(),
+                        WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
+                        14,
+                        12,
+                        mw - 156,
+                        26,
+                        dlg,
+                        MID_SEARCH as *mut c_void,
+                        h_inst,
+                        ptr::null_mut(),
+                    );
+                    self.modal_search = se;
+                    make_btn("Save Snap", MID_SAVE, mw - 132, 11, 104);
+                    let lb = CreateWindowExW(
+                        0,
+                        lb_cls.as_ptr(),
+                        empty.as_ptr(),
+                        WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | LBS_NOTIFY,
+                        14,
+                        46,
+                        mw - 42,
+                        mh - 128,
+                        dlg,
+                        MID_LIST as *mut c_void,
+                        h_inst,
+                        ptr::null_mut(),
+                    );
+                    self.modal_list = lb;
+                    make_btn("Restore", MID_OPEN, 14, mh - 74, 92);
+                    make_btn("Delete", MID_ACT3, 114, mh - 74, 88);
+                    make_btn("Close", MID_CLOSE, mw - 116, mh - 74, 88);
+                    self.populate_modal_snapshots();
+                    SetFocus(se);
+                }
+                ModalKind::DomainNotes => {
+                    let cur_url = self
+                        .strip()
+                        .active_tab()
+                        .map(|t| t.url.clone())
+                        .unwrap_or_default();
+                    let host_label = extract_host(&cur_url)
+                        .map(|h| format!("Notes for {h}:"))
+                        .unwrap_or_else(|| "Notes (navigate to an http/https site):".to_owned());
+                    let lw = to_wide_nul(&host_label);
+                    CreateWindowExW(
+                        0,
+                        st_cls.as_ptr(),
+                        lw.as_ptr(),
+                        WS_CHILD | WS_VISIBLE,
+                        16,
+                        14,
+                        mw - 48,
+                        20,
+                        dlg,
+                        ptr::null_mut(),
+                        h_inst,
+                        ptr::null_mut(),
+                    );
+                    let existing = to_wide_nul(self.store.get_domain_note(&cur_url));
+                    let ed = CreateWindowExW(
+                        0,
+                        edit_cls.as_ptr(),
+                        existing.as_ptr(),
+                        WS_CHILD
+                            | WS_VISIBLE
+                            | WS_BORDER
+                            | WS_VSCROLL
+                            | ES_MULTILINE
+                            | ES_AUTOVSCROLL
+                            | ES_WANTRETURN,
+                        16,
+                        40,
+                        mw - 48,
+                        mh - 124,
+                        dlg,
+                        MID_SEARCH as *mut c_void,
+                        h_inst,
+                        ptr::null_mut(),
+                    );
+                    self.modal_s1 = ed;
+                    make_btn("Save", MID_SAVE, 16, mh - 74, 88);
+                    make_btn("Clear", MID_CLEAR, 112, mh - 74, 88);
+                    make_btn("Close", MID_CLOSE, mw - 118, mh - 74, 88);
+                    SetFocus(ed);
+                }
             }
         }
     }
@@ -1968,6 +3041,7 @@ impl ShellState {
         self.viewport_fb.fill(0);
         let html = br#"<body><section style="padding:24px;background:#0d1017;margin-bottom:16px;"><h1 style="height:36px;background:#241e12;">XENO</h1><p style="height:20px;background:#161b26;">Rust + WebView2 + 7x C99 XL-Engine</p></section><article style="width:60%;height:120px;background:#121722;"></article></body>"#;
         let _ = kernels::layout_paint_doc(html, b"", &mut self.viewport_fb, vw, vh, 0.0);
+        rgba_to_bgra_inplace(&mut self.viewport_fb);
     }
 
     fn find_tab_mut(&mut self, tab_id: u64) -> Option<(usize, usize)> {
@@ -1987,14 +3061,27 @@ impl ShellState {
             }
             let is_pinned = self.strip().tabs().get(idx).is_some_and(|t| t.pinned);
             let is_muted = self.strip().tabs().get(idx).is_some_and(|t| t.muted);
+            let is_paused = self
+                .strip()
+                .tabs()
+                .get(idx)
+                .is_some_and(|t| self.store.is_adblock_paused(&t.url));
             let pin_lbl = if is_pinned { "Unpin tab" } else { "Pin tab" };
             let mute_lbl = if is_muted { "Unmute tab" } else { "Mute tab" };
+            let shield_lbl = if is_paused {
+                "Resume Shield on this site"
+            } else {
+                "Pause Shield on this site"
+            };
             let entries = [
                 (MF_STRING, CMD_NEW_RIGHT as usize, "New tab to the right"),
                 (MF_STRING, CMD_DUPLICATE as usize, "Duplicate tab"),
                 (MF_STRING, CMD_DETACH as usize, "Detach to new window"),
                 (MF_STRING, CMD_PIN as usize, pin_lbl),
                 (MF_STRING, CMD_MUTE as usize, mute_lbl),
+                (MF_STRING, CMD_TOGGLE_ADBLOCK as usize, shield_lbl),
+                (MF_STRING, CMD_ADD_READING as usize, "Add to Reading List"),
+                (MF_STRING, CMD_READER as usize, "Open XL Offline Reader"),
                 (MF_SEPARATOR, 0, ""),
                 (MF_STRING, CMD_GROUP_BRASS as usize, "Group: Brass"),
                 (MF_STRING, CMD_GROUP_CYAN as usize, "Group: Cyan"),
@@ -2081,6 +3168,39 @@ impl ShellState {
                         invalidate_tab_bar(self.hwnd, self.width);
                     }
                 }
+                CMD_TOGGLE_ADBLOCK => {
+                    if let Some(url) = self.strip().tabs().get(idx).map(|t| t.url.clone()) {
+                        let paused = self.store.toggle_adblock_paused(&url);
+                        self.sync_shield_state();
+                        if let Some(host) = extract_host(&url) {
+                            let msg = if paused {
+                                format!("Shield PAUSED on {host}")
+                            } else {
+                                format!("Shield ACTIVE on {host}")
+                            };
+                            self.set_status_notice(&msg);
+                        }
+                        invalidate_chrome(self.hwnd, self.width, self.chrome_h());
+                    }
+                }
+                CMD_ADD_READING => {
+                    if let Some((t, u)) = self
+                        .strip()
+                        .tabs()
+                        .get(idx)
+                        .map(|t| (t.title.clone(), t.url.clone()))
+                    {
+                        if self.store.add_reading_item(&t, &u) {
+                            self.set_status_notice("Added to Reading List");
+                        } else {
+                            self.set_status_notice("Already in Reading List or unsupported URL");
+                        }
+                    }
+                }
+                CMD_READER => {
+                    self.select_tab_in_current_ws(idx);
+                    self.open_reader_window();
+                }
                 CMD_GROUP_BRASS => {
                     self.strip_mut().set_group(idx, Some(1));
                     invalidate_tab_bar(self.hwnd, self.width);
@@ -2146,6 +3266,7 @@ impl ShellState {
 
 impl Drop for ShellState {
     fn drop(&mut self) {
+        self.close_reader_window();
         self.close_modal();
         if !self.omni_popup.is_null() {
             unsafe {
@@ -2700,6 +3821,95 @@ unsafe extern "system" fn omni_popup_proc(
     DefWindowProcW(hwnd, msg, w_param, l_param)
 }
 
+unsafe extern "system" fn reader_proc(
+    hwnd: *mut c_void,
+    msg: u32,
+    w_param: usize,
+    l_param: isize,
+) -> isize {
+    let ptr_state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ShellState;
+    if !ptr_state.is_null() {
+        let state = &mut *ptr_state;
+        match msg {
+            WM_CLOSE => {
+                state.close_reader_window();
+                return 0;
+            }
+            WM_KEYDOWN if w_param == VK_ESCAPE => {
+                state.close_reader_window();
+                return 0;
+            }
+            WM_ERASEBKGND => return 1,
+            WM_MOUSEWHEEL => {
+                let delta = ((w_param >> 16) & 0xFFFF) as i16 as i32;
+                state.reader_scroll_y =
+                    (state.reader_scroll_y + if delta > 0 { -48.0 } else { 48.0 }).clamp(0.0, 2000.0);
+                InvalidateRect(hwnd, ptr::null(), 0);
+                return 0;
+            }
+            WM_SIZE => {
+                InvalidateRect(hwnd, ptr::null(), 0);
+                return 0;
+            }
+            WM_PAINT => {
+                let mut ps = std::mem::zeroed::<PaintStruct>();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                let mut rc = Rect::default();
+                GetClientRect(hwnd, &mut rc);
+                let cw = (rc.right - rc.left).max(1) as u32;
+                let ch = (rc.bottom - rc.top).max(1) as u32;
+                let need = (cw as usize).saturating_mul(ch as usize).saturating_mul(4);
+                state.reader_fb.resize(need, 0);
+                state.reader_fb.fill(0);
+                let _ = kernels::layout_paint_doc(
+                    state.reader_html.as_bytes(),
+                    b"",
+                    &mut state.reader_fb,
+                    cw,
+                    ch,
+                    state.reader_scroll_y,
+                );
+                rgba_to_bgra_inplace(&mut state.reader_fb);
+                let bmi = BitmapInfo {
+                    bmi_header: BitmapInfoHeader {
+                        bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                        bi_width: cw as i32,
+                        bi_height: -(ch as i32),
+                        bi_planes: 1,
+                        bi_bit_count: 32,
+                        bi_compression: 0,
+                        bi_size_image: 0,
+                        bi_x_pels_per_meter: 0,
+                        bi_y_pels_per_meter: 0,
+                        bi_clr_used: 0,
+                        bi_clr_important: 0,
+                    },
+                    bmi_colors: [0],
+                };
+                StretchDIBits(
+                    hdc,
+                    0,
+                    0,
+                    cw as i32,
+                    ch as i32,
+                    0,
+                    0,
+                    cw as i32,
+                    ch as i32,
+                    state.reader_fb.as_ptr().cast(),
+                    &bmi,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                );
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
+            _ => {}
+        }
+    }
+    DefWindowProcW(hwnd, msg, w_param, l_param)
+}
+
 unsafe extern "system" fn modal_proc(
     hwnd: *mut c_void,
     msg: u32,
@@ -2751,14 +3961,142 @@ unsafe extern "system" fn modal_proc(
                 if (id == MID_LIST && code == LBN_DBLCLK)
                     || (id == MID_OPEN && code == BN_CLICKED)
                 {
-                    if state.modal_kind == Some(ModalKind::History) {
-                        let sel = SendMessageW(state.modal_list, LB_GETCURSEL, 0, 0) as i32;
-                        if sel >= 0 {
+                    let sel = SendMessageW(state.modal_list, LB_GETCURSEL, 0, 0) as i32;
+                    match state.modal_kind {
+                        Some(ModalKind::History) | Some(ModalKind::ReadingList) if sel >= 0 => {
                             if let Some(url) = state.modal_urls.get(sel as usize).cloned() {
                                 state.close_modal();
                                 state.navigate_active(&url);
                             }
                         }
+                        Some(ModalKind::ClosedTabs) if sel >= 0 => {
+                            if let Some(tid) = state.strip_mut().reopen_closed_at(sel as usize) {
+                                #[cfg(feature_webview2)]
+                                state.ensure_tab_webview(tid);
+                                let _ = tid;
+                                state.sync_webviews();
+                                state.sync_shield_state();
+                                state.sync_url_bar();
+                                invalidate_chrome(state.hwnd, state.width, state.chrome_h());
+                                state.populate_modal_closed_tabs();
+                            }
+                        }
+                        Some(ModalKind::Snapshots) if sel >= 0 => {
+                            if let Some(tabs) = state
+                                .store
+                                .snapshots
+                                .get(sel as usize)
+                                .map(|s| s.tabs.clone())
+                            {
+                                state.close_modal();
+                                state.restore_session_tabs(&tabs);
+                                state.set_status_notice("Session snapshot restored");
+                            }
+                        }
+                        _ => {}
+                    }
+                    return 0;
+                }
+                if id == MID_ACT1 && code == BN_CLICKED {
+                    match state.modal_kind {
+                        Some(ModalKind::TaskManager) => {
+                            let sel = SendMessageW(state.modal_list, LB_GETCURSEL, 0, 0) as i32;
+                            if sel >= 0 {
+                                if let Some(&(wi, ti)) = state.modal_refs.get(sel as usize) {
+                                    let is_sleeping = state.strips[wi]
+                                        .tabs()
+                                        .get(ti)
+                                        .is_some_and(|t| t.sleeping);
+                                    if is_sleeping {
+                                        let now = state.now_tick();
+                                        state.strips[wi].wake_tab(ti, now);
+                                    } else if !(wi == state.ws_idx
+                                        && ti == state.strips[wi].active_idx())
+                                    {
+                                        state.strips[wi].set_sleeping(ti, true);
+                                        #[cfg(feature_webview2)]
+                                        if let Some(tid) =
+                                            state.strips[wi].tabs().get(ti).map(|t| t.id)
+                                        {
+                                            state.wv_tabs.remove(&tid);
+                                            state.wv_pending.remove(&tid);
+                                        }
+                                    }
+                                    state.populate_modal_task_manager();
+                                    invalidate_tab_bar(state.hwnd, state.width);
+                                }
+                            }
+                        }
+                        Some(ModalKind::ReadingList) => {
+                            if let Some((t, u)) = state
+                                .strip()
+                                .active_tab()
+                                .map(|t| (t.title.clone(), t.url.clone()))
+                            {
+                                let added = state.store.add_reading_item(&t, &u);
+                                state.populate_modal_reading_list();
+                                state.set_status_notice(if added {
+                                    "Added to Reading List"
+                                } else {
+                                    "Already in Reading List or unsupported URL"
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                    return 0;
+                }
+                if id == MID_ACT2 && code == BN_CLICKED {
+                    let sel = SendMessageW(state.modal_list, LB_GETCURSEL, 0, 0) as i32;
+                    match state.modal_kind {
+                        Some(ModalKind::TaskManager) if sel >= 0 => {
+                            if let Some(&(wi, ti)) = state.modal_refs.get(sel as usize) {
+                                if state.strips[wi].tabs().len() > 1 {
+                                    if wi == state.ws_idx {
+                                        state.close_tab_and_webview(ti, false);
+                                    } else if let Some(c) = state.strips[wi].close_tab(ti, false) {
+                                        state.drop_closed_ids(&[c.id]);
+                                    }
+                                    state.populate_modal_task_manager();
+                                }
+                            }
+                        }
+                        Some(ModalKind::ReadingList) if sel >= 0 => {
+                            let _ = state.store.toggle_reading_done(sel as usize);
+                            state.populate_modal_reading_list();
+                        }
+                        _ => {}
+                    }
+                    return 0;
+                }
+                if id == MID_ACT3 && code == BN_CLICKED {
+                    let sel = SendMessageW(state.modal_list, LB_GETCURSEL, 0, 0) as i32;
+                    match state.modal_kind {
+                        Some(ModalKind::TaskManager) => {
+                            let mut total = 0_usize;
+                            for wi in 0..WORKSPACES.len() {
+                                let ids: Vec<u64> = state.strips[wi]
+                                    .deduplicate_tabs()
+                                    .into_iter()
+                                    .map(|t| t.id)
+                                    .collect();
+                                if !ids.is_empty() {
+                                    total += ids.len();
+                                    state.drop_closed_ids(&ids);
+                                }
+                            }
+                            state.populate_modal_task_manager();
+                            state.set_status_notice(&format!("Deduplicated {total} tab(s)"));
+                        }
+                        Some(ModalKind::ReadingList) if sel >= 0 => {
+                            let _ = state.store.remove_reading_item(sel as usize);
+                            state.populate_modal_reading_list();
+                        }
+                        Some(ModalKind::Snapshots) if sel >= 0 => {
+                            let _ = state.store.delete_snapshot(sel as usize);
+                            state.populate_modal_snapshots();
+                        }
+                        _ => {}
                     }
                     return 0;
                 }
@@ -2774,28 +4112,67 @@ unsafe extern "system" fn modal_proc(
                             state.populate_modal_downloads();
                             state.set_status_notice("Downloads list cleared");
                         }
+                        Some(ModalKind::ClosedTabs) => {
+                            state.strip_mut().clear_closed_tabs();
+                            state.populate_modal_closed_tabs();
+                            state.set_status_notice("Closed tabs cleared");
+                        }
+                        Some(ModalKind::DomainNotes) => {
+                            if let Some(u) = state.strip().active_tab().map(|t| t.url.clone()) {
+                                state.store.set_domain_note(&u, "");
+                                let empty = to_wide_nul("");
+                                SetWindowTextW(state.modal_s1, empty.as_ptr());
+                                state.set_status_notice("Domain note cleared");
+                            }
+                        }
                         _ => {}
                     }
                     return 0;
                 }
-                if id == MID_SAVE && code == BN_CLICKED && state.modal_kind == Some(ModalKind::Settings) {
-                    let se = get_window_text(state.modal_s1).trim().to_owned();
-                    let hp = get_window_text(state.modal_s2).trim().to_owned();
-                    let sl = get_window_text(state.modal_s3)
-                        .trim()
-                        .parse::<u32>()
-                        .unwrap_or(state.store.settings.auto_sleep_minutes)
-                        .clamp(0, 240);
-                    if !se.is_empty() {
-                        state.store.settings.search_engine = se;
+                if id == MID_SAVE && code == BN_CLICKED {
+                    match state.modal_kind {
+                        Some(ModalKind::Settings) => {
+                            let se = get_window_text(state.modal_s1).trim().to_owned();
+                            let hp = get_window_text(state.modal_s2).trim().to_owned();
+                            let sl = get_window_text(state.modal_s3)
+                                .trim()
+                                .parse::<u32>()
+                                .unwrap_or(state.store.settings.auto_sleep_minutes)
+                                .clamp(0, 240);
+                            if !se.is_empty() {
+                                state.store.settings.search_engine = se;
+                            }
+                            if !hp.is_empty() {
+                                state.store.settings.homepage = hp;
+                            }
+                            state.store.settings.auto_sleep_minutes = sl;
+                            state.store.save_settings();
+                            state.close_modal();
+                            state.set_status_notice("Settings saved");
+                        }
+                        Some(ModalKind::Snapshots) => {
+                            let name = get_window_text(state.modal_search).trim().to_owned();
+                            let tabs = state.collect_session_tabs();
+                            if state.store.save_snapshot(&name, &tabs) {
+                                let empty = to_wide_nul("");
+                                SetWindowTextW(state.modal_search, empty.as_ptr());
+                                state.populate_modal_snapshots();
+                                state.set_status_notice(&format!("Snapshot saved: {name}"));
+                            } else {
+                                state.set_status_notice("Enter a snapshot name");
+                            }
+                        }
+                        Some(ModalKind::DomainNotes) => {
+                            if let Some(u) = state.strip().active_tab().map(|t| t.url.clone()) {
+                                let note = get_window_text(state.modal_s1);
+                                if state.store.set_domain_note(&u, &note) {
+                                    state.set_status_notice("Domain note saved");
+                                }
+                            }
+                            state.close_modal();
+                        }
+                        _ => {}
                     }
-                    if !hp.is_empty() {
-                        state.store.settings.homepage = hp;
-                    }
-                    state.store.settings.auto_sleep_minutes = sl;
-                    state.store.save_settings();
-                    state.close_modal();
-                    state.set_status_notice("Settings saved");
                     return 0;
                 }
                 if id == MID_CLOSE && code == BN_CLICKED {
@@ -3093,6 +4470,10 @@ unsafe fn paint_shell(hwnd: *mut c_void, state: &mut ShellState) {
         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
     );
 
+    let shield_paused = state
+        .strip()
+        .active_tab()
+        .is_some_and(|t| state.store.is_adblock_paused(&t.url));
     let shield_rc = Rect {
         left: cw - 110,
         top: TAB_BAR_H + 5,
@@ -3102,9 +4483,17 @@ unsafe fn paint_shell(hwnd: *mut c_void, state: &mut ShellState) {
     FillRect(mem_dc, &shield_rc, br_tab);
     draw_wide_text(
         mem_dc,
-        &format!("SHIELD {}", state.blocked_count),
+        &if shield_paused {
+            format!("PAUSED {}", state.blocked_count)
+        } else {
+            format!("SHIELD {}", state.blocked_count)
+        },
         shield_rc,
-        rgb(52, 211, 153),
+        if shield_paused {
+            rgb(242, 201, 125)
+        } else {
+            rgb(52, 211, 153)
+        },
         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
     );
 
@@ -3473,6 +4862,10 @@ unsafe extern "system" fn wnd_proc(
                 return 0;
             }
             if (TAB_BAR_H..TAB_BAR_H + NAV_BAR_H).contains(&y) {
+                if x >= state.width - 110 && x < state.width - 8 {
+                    state.toggle_adblock_active();
+                    return 0;
+                }
                 if x >= state.width - 148 && x < state.width - 116 {
                     if let Some(tab) = state.strip().active_tab() {
                         let (t, u) = (tab.title.clone(), tab.url.clone());
@@ -3591,6 +4984,49 @@ unsafe extern "system" fn wnd_proc(
             invalidate_tab_bar(hwnd, state.width);
             0
         }
+        WM_XBUTTONDOWN => {
+            if let Some(act) = map_xbutton(w_param) {
+                #[cfg(feature_webview2)]
+                if let Some(aid) = state.strip().active_tab().map(|t| t.id) {
+                    if let Some(wvt) = state.wv_tabs.get(&aid) {
+                        match act {
+                            AppAction::Back => wvt.go_back(),
+                            AppAction::Forward => wvt.go_forward(),
+                            _ => {}
+                        }
+                    }
+                }
+                let _ = act;
+                return 1;
+            }
+            0
+        }
+        WM_APPCOMMAND => {
+            if let Some(act) = map_appcommand(l_param) {
+                match act {
+                    AppAction::Home => {
+                        let hp = state.store.settings.homepage.clone();
+                        state.navigate_active(&hp);
+                    }
+                    _ => {
+                        #[cfg(feature_webview2)]
+                        if let Some(aid) = state.strip().active_tab().map(|t| t.id) {
+                            if let Some(wvt) = state.wv_tabs.get(&aid) {
+                                match act {
+                                    AppAction::Back => wvt.go_back(),
+                                    AppAction::Forward => wvt.go_forward(),
+                                    AppAction::Refresh => wvt.reload(),
+                                    AppAction::Stop => wvt.stop(),
+                                    AppAction::Home => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                return 1;
+            }
+            DefWindowProcW(hwnd, msg, w_param, l_param)
+        }
         WM_SYSKEYDOWN => {
             let alt = (GetKeyState(VK_MENU) as u16 & 0x8000) != 0;
             if alt && (w_param == VK_LEFT || w_param == VK_RIGHT) {
@@ -3611,6 +5047,7 @@ unsafe extern "system" fn wnd_proc(
         WM_KEYDOWN => {
             let ctrl = (GetKeyState(VK_CONTROL) as u16 & 0x8000) != 0;
             let shift = (GetKeyState(VK_SHIFT) as u16 & 0x8000) != 0;
+            let alt = (GetKeyState(VK_MENU) as u16 & 0x8000) != 0;
             if w_param == VK_F11 {
                 state.toggle_fullscreen();
             } else if w_param == VK_F12 {
@@ -3620,6 +5057,18 @@ unsafe extern "system" fn wnd_proc(
                         wvt.open_devtools();
                     }
                 }
+            } else if ctrl && alt && w_param == VK_R {
+                state.open_reader_window();
+            } else if ctrl && shift && w_param == VK_H {
+                state.open_modal(ModalKind::ClosedTabs);
+            } else if ctrl && shift && w_param == VK_R {
+                state.open_modal(ModalKind::ReadingList);
+            } else if ctrl && shift && w_param == VK_E {
+                state.open_modal(ModalKind::DomainNotes);
+            } else if ctrl && shift && w_param == VK_S {
+                state.open_modal(ModalKind::Snapshots);
+            } else if shift && w_param == VK_ESCAPE {
+                state.open_modal(ModalKind::TaskManager);
             } else if w_param == VK_F5 || (ctrl && w_param == VK_R) {
                 #[cfg(feature_webview2)]
                 if let Some(aid) = state.strip().active_tab().map(|t| t.id) {
@@ -3799,7 +5248,22 @@ unsafe fn create_host_window(
     };
     let _ = RegisterClassW(&mwc);
 
-    let title = to_wide_nul("XENO-Browser Native Rust + WebView2 (v8.0)");
+    let reader_cls = to_wide_nul("XenoReaderClass");
+    let rwc = WndClassW {
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfn_wnd_proc: Some(reader_proc),
+        cb_cls_extra: 0,
+        cb_wnd_extra: 0,
+        h_instance: h_inst,
+        h_icon: ptr::null_mut(),
+        h_cursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
+        h_br_background: ptr::null_mut(),
+        lpsz_menu_name: ptr::null(),
+        lpsz_class_name: reader_cls.as_ptr(),
+    };
+    let _ = RegisterClassW(&rwc);
+
+    let title = to_wide_nul("XENO-Browser Native Rust + WebView2 (v8.1.0)");
     let (x, y, w, h) = if smoke_mode {
         (-32000, -32000, 1080, 680)
     } else {
@@ -4022,6 +5486,14 @@ pub fn run_shell(
             let ntp_ok = state.build_ntp_for_ws(0).contains("OBSIDIAN SPEED DIAL");
             state.render_fallback_viewport();
             let fb_ok = !state.viewport_fb.is_empty();
+            let calc_ok = format_calc_result("0xff + 1")
+                .is_some_and(|(_, v)| v == "256");
+            let redir_ok = sanitize_nav_url(
+                "https://www.google.com/url?q=https%3A%2F%2Fexample.com%2Fp%3Futm_source%3Dx%26a%3D1",
+            )
+            .0 == "https://example.com/p?a=1";
+            let reader_ok = build_reader_html("Doc", "https://example.com", "Note", 5, false)
+                .contains("xl_layout_paint_doc");
 
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             drop(state);
@@ -4040,6 +5512,9 @@ pub fn run_shell(
                 || saved_has_priv
                 || !ntp_ok
                 || !fb_ok
+                || !calc_ok
+                || !redir_ok
+                || !reader_ok
             {
                 return Err("smoke invariant failed");
             }
@@ -4241,11 +5716,13 @@ mod tests {
         let hist = vec![
             HistoryEntry {
                 ts: 1,
+                visits: 1,
                 title: "GitHub Dup".to_owned(),
                 url: "https://github.com/".to_owned(),
             },
             HistoryEntry {
                 ts: 2,
+                visits: 1,
                 title: "GitLab".to_owned(),
                 url: "https://gitlab.com/".to_owned(),
             },
@@ -4265,5 +5742,168 @@ mod tests {
         assert_eq!(group_color(Some(5)).map(|x| x.0), Some("Violet"));
         assert_eq!(group_color(Some(0)), None);
         assert_eq!(group_color(None), None);
+    }
+
+    #[test]
+    fn calc_evaluator_handles_ops_parens_mod_hex_and_errors() {
+        assert_eq!(
+            format_calc_result("(2 + 3) * 4 - 6 / 2").map(|x| x.1),
+            Some("17".to_owned())
+        );
+        assert_eq!(
+            format_calc_result("17 % 5").map(|x| x.1),
+            Some("2".to_owned())
+        );
+        assert_eq!(
+            format_calc_result("-3 * (4 + 2)").map(|x| x.1),
+            Some("-18".to_owned())
+        );
+        let hex_res = format_calc_result("0xFF");
+        assert!(hex_res.is_some_and(|(lbl, val)| val == "255" && lbl.contains("0xFF")));
+        assert_eq!(
+            format_calc_result("0x10 + 4").map(|x| x.1),
+            Some("20".to_owned())
+        );
+        assert!(format_calc_result("1 / 0").is_none());
+        assert!(format_calc_result("10 % 0").is_none());
+        assert!(format_calc_result("https://github.com").is_none());
+        assert!(format_calc_result("rust").is_none());
+        assert!(format_calc_result("42").is_none());
+    }
+
+    #[test]
+    fn omnibox_frecency_places_calc_first_and_ranks_by_visits_and_recency() {
+        let now = 1_700_000_000_u64;
+        let bms = vec![Bookmark {
+            title: "Docs".to_owned(),
+            url: "https://docs.example/".to_owned(),
+        }];
+        let hist = vec![
+            HistoryEntry {
+                ts: now - 30 * 86_400,
+                visits: 1,
+                title: "Docs Old".to_owned(),
+                url: "https://old.docs.example/".to_owned(),
+            },
+            HistoryEntry {
+                ts: now - 120,
+                visits: 18,
+                title: "Docs Frequent".to_owned(),
+                url: "https://freq.docs.example/".to_owned(),
+            },
+        ];
+        let ranked = autocomplete_matches_frecency("docs", &bms, &hist, now, 5);
+        assert_eq!(ranked[0].1, "https://freq.docs.example/");
+        assert!(ranked.iter().any(|(_, u)| u == "https://docs.example/"));
+
+        let calc = autocomplete_matches_frecency("6 * 7", &bms, &hist, now, 5);
+        assert_eq!(calc[0].0, "[=] 42");
+        assert_eq!(calc[0].1, "xeno://calc:42");
+    }
+
+    #[test]
+    fn redirect_unwrapper_handles_major_wrappers_and_blocks_unsafe_schemes() {
+        let g = "https://www.google.com/url?q=https%3A%2F%2Fexample.com%2Fdocs%3Futm_source%3Dgg%26id%3D7";
+        assert_eq!(sanitize_nav_url(g), ("https://example.com/docs?id=7".to_owned(), 1));
+
+        let fb = "https://l.facebook.com/l.php?u=https%3A%2F%2Frust-lang.org%2F%3Ffbclid%3Dabc123&h=xyz";
+        assert_eq!(sanitize_nav_url(fb), ("https://rust-lang.org/".to_owned(), 1));
+
+        let rd = "https://out.reddit.com/?url=https%3A%2F%2Fnews.ycombinator.com%2F%3Fgclid%3D99";
+        assert_eq!(
+            sanitize_nav_url(rd),
+            ("https://news.ycombinator.com/".to_owned(), 1)
+        );
+
+        let ol = "https://eur01.safelinks.protection.outlook.com/?url=https%3A%2F%2Fgithub.com%2F%3Fmc_eid%3D1%26igshid%3D2%26si%3D3%26msclkid%3D4";
+        assert_eq!(sanitize_nav_url(ol), ("https://github.com/".to_owned(), 4));
+
+        // Refuse unsafe unwrapped targets (javascript:, data:, file:)
+        let evil = "https://www.google.com/url?q=javascript%3Aalert(1)";
+        assert_eq!(unwrap_redirect_url(evil), evil);
+        let evil_data = "https://l.facebook.com/l.php?u=data%3Atext%2Fhtml%2C%3Cscript%3E";
+        assert_eq!(unwrap_redirect_url(evil_data), evil_data);
+    }
+
+    #[test]
+    fn tracking_stripper_preserves_fragment_and_functional_params() {
+        let (clean, count) = strip_tracking_params(
+            "https://example.com/watch?v=123&utm_campaign=x&utm_medium=y&si=z#t=42",
+        );
+        assert_eq!(clean, "https://example.com/watch?v=123#t=42");
+        assert_eq!(count, 3);
+    }
+
+    #[test]
+    fn xbutton_and_appcommand_map_correctly() {
+        assert_eq!(map_xbutton(XBUTTON1 << 16), Some(AppAction::Back));
+        assert_eq!(map_xbutton(XBUTTON2 << 16), Some(AppAction::Forward));
+        assert_eq!(map_xbutton(0), None);
+        assert_eq!(
+            map_appcommand((APPCOMMAND_BROWSER_BACKWARD as isize) << 16),
+            Some(AppAction::Back)
+        );
+        assert_eq!(
+            map_appcommand(((APPCOMMAND_BROWSER_FORWARD | 0x8000) as isize) << 16),
+            Some(AppAction::Forward)
+        );
+        assert_eq!(
+            map_appcommand((APPCOMMAND_BROWSER_REFRESH as isize) << 16),
+            Some(AppAction::Refresh)
+        );
+        assert_eq!(
+            map_appcommand((APPCOMMAND_BROWSER_STOP as isize) << 16),
+            Some(AppAction::Stop)
+        );
+        assert_eq!(
+            map_appcommand((APPCOMMAND_BROWSER_HOME as isize) << 16),
+            Some(AppAction::Home)
+        );
+    }
+
+    #[test]
+    fn monitor_clamping_keeps_window_inside_work_area() {
+        let work = Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let off = Rect {
+            left: -500,
+            top: -200,
+            right: 780,
+            bottom: 620,
+        };
+        let c = clamp_rect_to_work_area(off, work);
+        assert_eq!(c.left, 0);
+        assert_eq!(c.top, 0);
+        assert_eq!(c.right, 1280);
+        assert_eq!(c.bottom, 820);
+
+        let huge = Rect {
+            left: 1500,
+            top: 900,
+            right: 4000,
+            bottom: 2400,
+        };
+        let c2 = clamp_rect_to_work_area(huge, work);
+        assert_eq!(c2.left, 0);
+        assert_eq!(c2.top, 0);
+        assert_eq!(c2.right, 1920);
+        assert_eq!(c2.bottom, 1040);
+    }
+
+    #[test]
+    fn reader_html_escapes_fields_and_rgba_swap_works() {
+        let html = build_reader_html("<img src=x>", "https://ex.com/?a=1", "<b>note</b>", 9, true);
+        assert!(!html.contains("<img src=x>"));
+        assert!(html.contains("&lt;img src=x&gt;"));
+        assert!(html.contains("&lt;b&gt;note&lt;/b&gt;"));
+        assert!(html.contains("PAUSED"));
+
+        let mut px = [0xF2_u8, 0xC9, 0x7D, 0xFF];
+        rgba_to_bgra_inplace(&mut px);
+        assert_eq!(px, [0x7D, 0xC9, 0xF2, 0xFF]);
     }
 }
