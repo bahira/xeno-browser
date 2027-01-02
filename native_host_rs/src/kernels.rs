@@ -25,6 +25,14 @@ extern "C" {
         view_h: f32,
     ) -> usize;
 
+    fn xl_xvm_pick_victim(
+        last_tick: *const f32,
+        hits: *const f32,
+        raw_kb: *const f32,
+        n_slots: usize,
+        now_tick: f32,
+    ) -> usize;
+
     fn xl_html_shield_strip_bounded(
         html: *const u8,
         n: usize,
@@ -136,6 +144,20 @@ pub fn layout_and_cull(
         visible,
         visible_count,
     })
+}
+
+pub fn xvm_pick_victim(
+    last_tick: &[f32],
+    hits: &[f32],
+    raw_kb: &[f32],
+    now_tick: f32,
+) -> Option<usize> {
+    let n = last_tick.len();
+    if n == 0 || hits.len() != n || raw_kb.len() != n || !now_tick.is_finite() {
+        return None;
+    }
+    let idx = unsafe { xl_xvm_pick_victim(last_tick.as_ptr(), hits.as_ptr(), raw_kb.as_ptr(), n, now_tick) };
+    (idx < n).then_some(idx)
 }
 
 pub fn strip_html_bloat(html: &[u8]) -> Result<(Vec<u8>, i32), KernelError> {

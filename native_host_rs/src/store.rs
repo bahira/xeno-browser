@@ -1,10 +1,15 @@
 //! Zero-dependency atomic persistence for XENO Rust shell:
-//! bookmarks (per workspace), history, session tabs, and per-origin zoom.
+//! bookmarks (per workspace), history, downloads, settings, force-dark origins,
+//! session tabs, and per-origin zoom.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const DEFAULT_SEARCH_ENGINE: &str = "https://www.google.com/search?q={q}";
+pub const DEFAULT_HOMEPAGE: &str = "xeno://newtab";
+pub const DEFAULT_AUTO_SLEEP_MINUTES: u32 = 15;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bookmark {
@@ -17,6 +22,30 @@ pub struct HistoryEntry {
     pub ts: u64,
     pub title: String,
     pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadEntry {
+    pub ts: u64,
+    pub uri: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellSettings {
+    pub search_engine: String,
+    pub homepage: String,
+    pub auto_sleep_minutes: u32,
+}
+
+impl Default for ShellSettings {
+    fn default() -> Self {
+        Self {
+            search_engine: DEFAULT_SEARCH_ENGINE.to_owned(),
+            homepage: DEFAULT_HOMEPAGE.to_owned(),
+            auto_sleep_minutes: DEFAULT_AUTO_SLEEP_MINUTES,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,7 +150,10 @@ pub struct ShellStore {
     root: PathBuf,
     pub bookmarks: HashMap<String, Vec<Bookmark>>,
     pub history: Vec<HistoryEntry>,
+    pub downloads: Vec<DownloadEntry>,
     pub zoom_by_origin: HashMap<String, f64>,
+    pub force_dark_origins: HashSet<String>,
+    pub settings: ShellSettings,
 }
 
 impl ShellStore {
@@ -139,13 +171,23 @@ impl ShellStore {
             );
         }
         let history = Self::load_history_file(&root.join("history.tsv"));
+        let downloads = Self::load_downloads_file(&root.join("downloads.tsv"));
         let zoom_by_origin = Self::load_zoom_file(&root.join("zoom.tsv"));
+        let force_dark_origins = Self::load_force_dark_file(&root.join("force_dark.tsv"));
+        let settings = Self::load_settings_file(&root.join("settings.tsv"));
         Self {
             root,
             bookmarks,
             history,
+            downloads,
             zoom_by_origin,
+            force_dark_origins,
+            settings,
         }
+    }
+
+    pub fn root_dir(&self) -> &Path {
+        &self.root
     }
 
     fn load_bookmarks_file(path: &Path) -> Vec<Bookmark> {
@@ -255,6 +297,142 @@ impl ShellStore {
         let _ = atomic_write(&self.root.join("history.tsv"), &buf);
     }
 
+    pub fn clear_history(&mut self) {
+        self.history.clear();
+        let _ = atomic_write(&self.root.join("history.tsv"), "");
+    }
+
+    fn load_downloads_file(path: &Path) -> Vec<DownloadEntry> {
+        let Ok(txt) = fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for line in txt.lines() {
+            let mut it = line.splitn(3, '\t');
+            if let (Some(ts_s), Some(uri), Some(p)) = (it.next(), it.next(), it.next()) {
+                out.push(DownloadEntry {
+                    ts: ts_s.parse::<u64>().unwrap_or(0),
+                    uri: unesc_field(uri),
+                    path: unesc_field(p),
+                });
+            }
+        }
+        out
+    }
+
+    pub fn record_download(&mut self, uri: &str, path: &str) {
+        self.downloads.insert(
+            0,
+            DownloadEntry {
+                ts: now_unix_secs(),
+                uri: uri.trim().to_owned(),
+                path: path.trim().to_owned(),
+            },
+        );
+        self.downloads.truncate(200);
+        self.save_downloads();
+    }
+
+    pub fn clear_downloads(&mut self) {
+        self.downloads.clear();
+        self.save_downloads();
+    }
+
+    fn save_downloads(&self) {
+        let mut buf = String::new();
+        for d in &self.downloads {
+            buf.push_str(&d.ts.to_string());
+            buf.push('\t');
+            buf.push_str(&esc_field(&d.uri));
+            buf.push('\t');
+            buf.push_str(&esc_field(&d.path));
+            buf.push('\n');
+        }
+        let _ = atomic_write(&self.root.join("downloads.tsv"), &buf);
+    }
+
+    fn load_force_dark_file(path: &Path) -> HashSet<String> {
+        let Ok(txt) = fs::read_to_string(path) else {
+            return HashSet::new();
+        };
+        txt.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(unesc_field)
+            .collect()
+    }
+
+    pub fn is_force_dark(&self, url: &str) -> bool {
+        origin_key(url)
+            .is_some_and(|k| self.force_dark_origins.contains(&k))
+    }
+
+    /// Toggles force-dark for `url`'s origin. Returns the new enabled state.
+    pub fn toggle_force_dark(&mut self, url: &str, persist: bool) -> bool {
+        let Some(k) = origin_key(url) else {
+            return false;
+        };
+        let enabled = if self.force_dark_origins.remove(&k) {
+            false
+        } else {
+            self.force_dark_origins.insert(k);
+            true
+        };
+        if persist {
+            self.save_force_dark();
+        }
+        enabled
+    }
+
+    fn save_force_dark(&self) {
+        let mut keys: Vec<&String> = self.force_dark_origins.iter().collect();
+        keys.sort();
+        let mut buf = String::new();
+        for k in keys {
+            buf.push_str(&esc_field(k));
+            buf.push('\n');
+        }
+        let _ = atomic_write(&self.root.join("force_dark.tsv"), &buf);
+    }
+
+    fn load_settings_file(path: &Path) -> ShellSettings {
+        let mut settings = ShellSettings::default();
+        let Ok(txt) = fs::read_to_string(path) else {
+            return settings;
+        };
+        for line in txt.lines() {
+            let mut it = line.splitn(2, '\t');
+            if let (Some(k), Some(v)) = (it.next(), it.next()) {
+                let val = unesc_field(v);
+                match k {
+                    "search_engine" if !val.trim().is_empty() => {
+                        settings.search_engine = val;
+                    }
+                    "homepage" if !val.trim().is_empty() => {
+                        settings.homepage = val;
+                    }
+                    "auto_sleep_minutes" => {
+                        if let Ok(m) = val.trim().parse::<u32>() {
+                            settings.auto_sleep_minutes = m.clamp(0, 240);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        settings
+    }
+
+    pub fn save_settings(&self) {
+        let buf = format!(
+            "search_engine\t{}\nhomepage\t{}\nauto_sleep_minutes\t{}\n",
+            esc_field(&self.settings.search_engine),
+            esc_field(&self.settings.homepage),
+            self.settings.auto_sleep_minutes,
+        );
+        let _ = atomic_write(&self.root.join("settings.tsv"), &buf);
+    }
+
     fn load_zoom_file(path: &Path) -> HashMap<String, f64> {
         let Ok(txt) = fs::read_to_string(path) else {
             return HashMap::new();
@@ -309,7 +487,10 @@ impl ShellStore {
             let parts: Vec<&str> = line.splitn(5, '\t').collect();
             if parts.len() == 5 {
                 let url = unesc_field(parts[4]);
-                if url.starts_with("http://") || url.starts_with("https://") {
+                if url.starts_with("http://")
+                    || url.starts_with("https://")
+                    || url == "xeno://newtab"
+                {
                     out.push(SessionTab {
                         ws_id: parts[0].to_owned(),
                         pinned: parts[1] == "1",
@@ -326,7 +507,10 @@ impl ShellStore {
     pub fn save_session(&self, tabs: &[SessionTab]) {
         let mut buf = String::new();
         for t in tabs.iter().take(64) {
-            if !(t.url.starts_with("http://") || t.url.starts_with("https://")) {
+            if !(t.url.starts_with("http://")
+                || t.url.starts_with("https://")
+                || t.url == "xeno://newtab")
+            {
                 continue;
             }
             buf.push_str(&t.ws_id);
@@ -391,5 +575,63 @@ mod tests {
             Some("https://github.com".to_owned())
         );
         assert_eq!(origin_key("javascript:alert(1)"), None);
+    }
+
+    #[test]
+    fn store_persists_settings_and_downloads() {
+        let dir = std::env::temp_dir().join(format!("xeno_rs_store_v8_set_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut s = ShellStore::load(dir.clone());
+        s.settings.search_engine = "https://duckduckgo.com/?q={q}".to_owned();
+        s.settings.homepage = "https://github.com/bahira/xeno-browser".to_owned();
+        s.settings.auto_sleep_minutes = 7;
+        s.save_settings();
+        s.record_download("https://example.com/a.zip", "C:\\Downloads\\a.zip");
+
+        let s2 = ShellStore::load(dir.clone());
+        assert_eq!(s2.settings.search_engine, "https://duckduckgo.com/?q={q}");
+        assert_eq!(s2.settings.auto_sleep_minutes, 7);
+        assert_eq!(s2.downloads.len(), 1);
+        assert_eq!(s2.downloads[0].uri, "https://example.com/a.zip");
+
+        let mut s3 = s2;
+        s3.clear_downloads();
+        assert!(ShellStore::load(dir.clone()).downloads.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_persists_force_dark_and_clears_history() {
+        let dir = std::env::temp_dir().join(format!("xeno_rs_store_v8_dk_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut s = ShellStore::load(dir.clone());
+        assert!(s.toggle_force_dark("https://example.com/page", true));
+        assert!(s.is_force_dark("https://example.com/other"));
+        s.record_visit("Ex", "https://example.com/page");
+
+        let mut s2 = ShellStore::load(dir.clone());
+        assert!(s2.is_force_dark("https://example.com/"));
+        assert_eq!(s2.history.len(), 1);
+        s2.clear_history();
+        assert!(ShellStore::load(dir.clone()).history.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_session_accepts_xeno_newtab() {
+        let dir = std::env::temp_dir().join(format!("xeno_rs_store_v8_ntp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let s = ShellStore::load(dir.clone());
+        s.save_session(&[SessionTab {
+            ws_id: "perso".to_owned(),
+            pinned: false,
+            active: true,
+            title: "New Tab".to_owned(),
+            url: "xeno://newtab".to_owned(),
+        }]);
+        let loaded = s.load_session();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].url, "xeno://newtab");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -10,11 +10,21 @@ pub type TabReadyCb =
 pub type StrCb = extern "C" fn(ctx: *mut c_void, tab_id: u64, utf8: *const u8, len: usize);
 pub type BlockCb = extern "C" fn(ctx: *mut c_void, tab_id: u64);
 pub type LoadingCb = extern "C" fn(ctx: *mut c_void, tab_id: u64, is_loading: i32);
+pub type ProcessFailedCb = extern "C" fn(ctx: *mut c_void, tab_id: u64, kind: i32);
+pub type DownloadCb = extern "C" fn(
+    ctx: *mut c_void,
+    tab_id: u64,
+    uri_utf8: *const u8,
+    uri_len: usize,
+    path_utf8: *const u8,
+    path_len: usize,
+);
+pub type AudioCb = extern "C" fn(ctx: *mut c_void, tab_id: u64, is_playing: i32);
 
 extern "C" {
     fn xw2_init() -> i32;
     fn xw2_create_env(user_data_dir: *const u16, cb: EnvCb, ctx: *mut c_void) -> i32;
-    fn xw2_create_tab(
+    fn xw2_create_tab_ex(
         env_ptr: *mut c_void,
         hwnd_ptr: *mut c_void,
         tab_id: u64,
@@ -24,23 +34,32 @@ extern "C" {
         w: i32,
         h: i32,
         visible: i32,
+        in_private: i32,
         on_ready: TabReadyCb,
         on_title: StrCb,
         on_source: StrCb,
         on_new_win: StrCb,
         on_blocked: BlockCb,
         on_loading: LoadingCb,
+        on_process_failed: ProcessFailedCb,
+        on_download: DownloadCb,
+        on_audio: AudioCb,
+        on_status: StrCb,
         ctx: *mut c_void,
     ) -> i32;
     fn xw2_tab_set_bounds(ctrl_ptr: *mut c_void, x: i32, y: i32, w: i32, h: i32);
     fn xw2_tab_set_visible(ctrl_ptr: *mut c_void, visible: i32);
     fn xw2_tab_set_zoom(ctrl_ptr: *mut c_void, zoom: f64);
     fn xw2_tab_navigate(wv_ptr: *mut c_void, url: *const u16);
+    fn xw2_tab_navigate_html(wv_ptr: *mut c_void, html: *const u16);
     fn xw2_tab_go_back(wv_ptr: *mut c_void);
     fn xw2_tab_go_forward(wv_ptr: *mut c_void);
+    fn xw2_tab_nav_state(wv_ptr: *mut c_void, can_back: *mut i32, can_fwd: *mut i32);
     fn xw2_tab_reload(wv_ptr: *mut c_void);
     fn xw2_tab_stop(wv_ptr: *mut c_void);
+    fn xw2_tab_print(wv_ptr: *mut c_void);
     fn xw2_tab_set_muted(wv_ptr: *mut c_void, muted: i32);
+    fn xw2_tab_is_playing_audio(wv_ptr: *mut c_void, is_playing: *mut i32);
     fn xw2_tab_exec_script(wv_ptr: *mut c_void, js: *const u16);
     fn xw2_tab_open_devtools(wv_ptr: *mut c_void);
     fn xw2_tab_close(ctrl_ptr: *mut c_void, wv_ptr: *mut c_void);
@@ -70,6 +89,19 @@ pub fn create_env(user_data_dir: &str, cb: EnvCb, ctx: *mut c_void) -> Result<()
     }
 }
 
+pub struct TabCreateCallbacks {
+    pub on_ready: TabReadyCb,
+    pub on_title: StrCb,
+    pub on_source: StrCb,
+    pub on_new_win: StrCb,
+    pub on_blocked: BlockCb,
+    pub on_loading: LoadingCb,
+    pub on_process_failed: ProcessFailedCb,
+    pub on_download: DownloadCb,
+    pub on_audio: AudioCb,
+    pub on_status: StrCb,
+}
+
 pub struct WebViewEnv {
     raw: *mut c_void,
 }
@@ -82,7 +114,7 @@ impl WebViewEnv {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn create_tab(
+    pub fn create_tab_ex(
         &self,
         hwnd: *mut c_void,
         tab_id: u64,
@@ -92,17 +124,13 @@ impl WebViewEnv {
         w: i32,
         h: i32,
         visible: bool,
-        on_ready: TabReadyCb,
-        on_title: StrCb,
-        on_source: StrCb,
-        on_new_win: StrCb,
-        on_blocked: BlockCb,
-        on_loading: LoadingCb,
+        in_private: bool,
+        cbs: TabCreateCallbacks,
         ctx: *mut c_void,
     ) -> Result<(), i32> {
         let wide_url = to_wide_nul(url);
         let rc = unsafe {
-            xw2_create_tab(
+            xw2_create_tab_ex(
                 self.raw,
                 hwnd,
                 tab_id,
@@ -112,12 +140,17 @@ impl WebViewEnv {
                 w,
                 h,
                 i32::from(visible),
-                on_ready,
-                on_title,
-                on_source,
-                on_new_win,
-                on_blocked,
-                on_loading,
+                i32::from(in_private),
+                cbs.on_ready,
+                cbs.on_title,
+                cbs.on_source,
+                cbs.on_new_win,
+                cbs.on_blocked,
+                cbs.on_loading,
+                cbs.on_process_failed,
+                cbs.on_download,
+                cbs.on_audio,
+                cbs.on_status,
                 ctx,
             )
         };
@@ -163,12 +196,24 @@ impl WebViewTab {
         unsafe { xw2_tab_navigate(self.wv, wide.as_ptr()) };
     }
 
+    pub fn navigate_html(&self, html: &str) {
+        let wide = to_wide_nul(html);
+        unsafe { xw2_tab_navigate_html(self.wv, wide.as_ptr()) };
+    }
+
     pub fn go_back(&self) {
         unsafe { xw2_tab_go_back(self.wv) };
     }
 
     pub fn go_forward(&self) {
         unsafe { xw2_tab_go_forward(self.wv) };
+    }
+
+    pub fn nav_state(&self) -> (bool, bool) {
+        let mut can_back = 0_i32;
+        let mut can_fwd = 0_i32;
+        unsafe { xw2_tab_nav_state(self.wv, &mut can_back, &mut can_fwd) };
+        (can_back != 0, can_fwd != 0)
     }
 
     pub fn reload(&self) {
@@ -179,12 +224,22 @@ impl WebViewTab {
         unsafe { xw2_tab_stop(self.wv) };
     }
 
+    pub fn print(&self) {
+        unsafe { xw2_tab_print(self.wv) };
+    }
+
     pub fn set_zoom(&self, zoom: f64) {
         unsafe { xw2_tab_set_zoom(self.ctrl, zoom.clamp(0.25, 5.0)) };
     }
 
     pub fn set_muted(&self, muted: bool) {
         unsafe { xw2_tab_set_muted(self.wv, i32::from(muted)) };
+    }
+
+    pub fn is_playing_audio(&self) -> bool {
+        let mut playing = 0_i32;
+        unsafe { xw2_tab_is_playing_audio(self.wv, &mut playing) };
+        playing != 0
     }
 
     pub fn exec_script(&self, js: &str) {

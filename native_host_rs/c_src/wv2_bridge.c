@@ -173,6 +173,10 @@ typedef struct {
     xw2_str_cb on_new_win;
     xw2_block_cb on_blocked;
     xw2_loading_cb on_loading;
+    xw2_process_failed_cb on_process_failed;
+    xw2_download_cb on_download;
+    xw2_audio_cb on_audio;
+    xw2_str_cb on_status;
 } xw2_tab_sink;
 
 typedef struct {
@@ -525,6 +529,263 @@ static ICoreWebView2NavigationCompletedEventHandlerVtbl g_nav_done_vtbl = {
     nd_qi, nd_addref, nd_release, nd_invoke,
 };
 
+/* ---------------- ProcessFailed handler ---------------- */
+
+typedef struct {
+    ICoreWebView2ProcessFailedEventHandler iface;
+    LONG ref;
+    xw2_tab_sink sink;
+} xw2_pf_handler;
+
+static HRESULT STDMETHODCALLTYPE pf_qi(
+    ICoreWebView2ProcessFailedEventHandler *self,
+    REFIID riid,
+    void **ppv
+) {
+    if (!ppv) return E_POINTER;
+    *ppv = NULL;
+    if (IsEqualIID(riid, &IID_IUnknown)) {
+        *ppv = self;
+        self->lpVtbl->AddRef(self);
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE pf_addref(ICoreWebView2ProcessFailedEventHandler *self) {
+    return (ULONG)InterlockedIncrement(&((xw2_pf_handler *)self)->ref);
+}
+
+static ULONG STDMETHODCALLTYPE pf_release(ICoreWebView2ProcessFailedEventHandler *self) {
+    xw2_pf_handler *h = (xw2_pf_handler *)self;
+    LONG r = InterlockedDecrement(&h->ref);
+    if (r == 0) free(h);
+    return (ULONG)r;
+}
+
+static HRESULT STDMETHODCALLTYPE pf_invoke(
+    ICoreWebView2ProcessFailedEventHandler *self,
+    ICoreWebView2 *sender,
+    ICoreWebView2ProcessFailedEventArgs *args
+) {
+    (void)sender;
+    xw2_pf_handler *h = (xw2_pf_handler *)self;
+    if (!h->sink.on_process_failed) return S_OK;
+    COREWEBVIEW2_PROCESS_FAILED_KIND kind = COREWEBVIEW2_PROCESS_FAILED_KIND_UNKNOWN_PROCESS_EXITED;
+    if (args) {
+        ICoreWebView2ProcessFailedEventArgs_get_ProcessFailedKind(args, &kind);
+    }
+    h->sink.on_process_failed(h->sink.ctx, h->sink.tab_id, (int)kind);
+    return S_OK;
+}
+
+static ICoreWebView2ProcessFailedEventHandlerVtbl g_pf_vtbl = {
+    pf_qi, pf_addref, pf_release, pf_invoke,
+};
+
+/* ---------------- DownloadStarting handler ---------------- */
+
+typedef struct {
+    ICoreWebView2DownloadStartingEventHandler iface;
+    LONG ref;
+    xw2_tab_sink sink;
+} xw2_dl_handler;
+
+static HRESULT STDMETHODCALLTYPE dl_qi(
+    ICoreWebView2DownloadStartingEventHandler *self,
+    REFIID riid,
+    void **ppv
+) {
+    if (!ppv) return E_POINTER;
+    *ppv = NULL;
+    if (IsEqualIID(riid, &IID_IUnknown)) {
+        *ppv = self;
+        self->lpVtbl->AddRef(self);
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE dl_addref(ICoreWebView2DownloadStartingEventHandler *self) {
+    return (ULONG)InterlockedIncrement(&((xw2_dl_handler *)self)->ref);
+}
+
+static ULONG STDMETHODCALLTYPE dl_release(ICoreWebView2DownloadStartingEventHandler *self) {
+    xw2_dl_handler *h = (xw2_dl_handler *)self;
+    LONG r = InterlockedDecrement(&h->ref);
+    if (r == 0) free(h);
+    return (ULONG)r;
+}
+
+static HRESULT STDMETHODCALLTYPE dl_invoke(
+    ICoreWebView2DownloadStartingEventHandler *self,
+    ICoreWebView2 *sender,
+    ICoreWebView2DownloadStartingEventArgs *args
+) {
+    (void)sender;
+    xw2_dl_handler *h = (xw2_dl_handler *)self;
+    if (!args || !h->sink.on_download) return S_OK;
+
+    char *uri_u8 = NULL;
+    size_t uri_len = 0u;
+    char *path_u8 = NULL;
+    size_t path_len = 0u;
+
+    ICoreWebView2DownloadOperation *op = NULL;
+    if (SUCCEEDED(ICoreWebView2DownloadStartingEventArgs_get_DownloadOperation(args, &op)) && op) {
+        LPWSTR wuri = NULL;
+        if (SUCCEEDED(ICoreWebView2DownloadOperation_get_Uri(op, &wuri)) && wuri) {
+            (void)xw2_utf16_to_utf8(wuri, &uri_u8, &uri_len);
+            CoTaskMemFree(wuri);
+        }
+        ICoreWebView2DownloadOperation_Release(op);
+    }
+
+    LPWSTR wpath = NULL;
+    if (SUCCEEDED(ICoreWebView2DownloadStartingEventArgs_get_ResultFilePath(args, &wpath)) && wpath) {
+        (void)xw2_utf16_to_utf8(wpath, &path_u8, &path_len);
+        CoTaskMemFree(wpath);
+    }
+
+    h->sink.on_download(
+        h->sink.ctx,
+        h->sink.tab_id,
+        (const uint8_t *)(uri_u8 ? uri_u8 : ""),
+        uri_u8 ? uri_len : 0u,
+        (const uint8_t *)(path_u8 ? path_u8 : ""),
+        path_u8 ? path_len : 0u
+    );
+    free(uri_u8);
+    free(path_u8);
+    return S_OK;
+}
+
+static ICoreWebView2DownloadStartingEventHandlerVtbl g_dl_vtbl = {
+    dl_qi, dl_addref, dl_release, dl_invoke,
+};
+
+/* ---------------- IsDocumentPlayingAudioChanged handler ---------------- */
+
+typedef struct {
+    ICoreWebView2IsDocumentPlayingAudioChangedEventHandler iface;
+    LONG ref;
+    xw2_tab_sink sink;
+} xw2_audio_handler;
+
+static HRESULT STDMETHODCALLTYPE aud_qi(
+    ICoreWebView2IsDocumentPlayingAudioChangedEventHandler *self,
+    REFIID riid,
+    void **ppv
+) {
+    if (!ppv) return E_POINTER;
+    *ppv = NULL;
+    if (IsEqualIID(riid, &IID_IUnknown)) {
+        *ppv = self;
+        self->lpVtbl->AddRef(self);
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE aud_addref(ICoreWebView2IsDocumentPlayingAudioChangedEventHandler *self) {
+    return (ULONG)InterlockedIncrement(&((xw2_audio_handler *)self)->ref);
+}
+
+static ULONG STDMETHODCALLTYPE aud_release(ICoreWebView2IsDocumentPlayingAudioChangedEventHandler *self) {
+    xw2_audio_handler *h = (xw2_audio_handler *)self;
+    LONG r = InterlockedDecrement(&h->ref);
+    if (r == 0) free(h);
+    return (ULONG)r;
+}
+
+static HRESULT STDMETHODCALLTYPE aud_invoke(
+    ICoreWebView2IsDocumentPlayingAudioChangedEventHandler *self,
+    ICoreWebView2 *sender,
+    IUnknown *args
+) {
+    (void)args;
+    xw2_audio_handler *h = (xw2_audio_handler *)self;
+    if (!sender || !h->sink.on_audio) return S_OK;
+    ICoreWebView2_8 *wv8 = NULL;
+    if (SUCCEEDED(ICoreWebView2_QueryInterface(sender, &IID_ICoreWebView2_8, (void **)&wv8)) && wv8) {
+        BOOL playing = FALSE;
+        if (SUCCEEDED(ICoreWebView2_8_get_IsDocumentPlayingAudio(wv8, &playing))) {
+            h->sink.on_audio(h->sink.ctx, h->sink.tab_id, playing ? 1 : 0);
+        }
+        ICoreWebView2_8_Release(wv8);
+    }
+    return S_OK;
+}
+
+static ICoreWebView2IsDocumentPlayingAudioChangedEventHandlerVtbl g_audio_vtbl = {
+    aud_qi, aud_addref, aud_release, aud_invoke,
+};
+
+/* ---------------- StatusBarTextChanged handler ---------------- */
+
+typedef struct {
+    ICoreWebView2StatusBarTextChangedEventHandler iface;
+    LONG ref;
+    xw2_tab_sink sink;
+} xw2_status_handler;
+
+static HRESULT STDMETHODCALLTYPE st_qi(
+    ICoreWebView2StatusBarTextChangedEventHandler *self,
+    REFIID riid,
+    void **ppv
+) {
+    if (!ppv) return E_POINTER;
+    *ppv = NULL;
+    if (IsEqualIID(riid, &IID_IUnknown)) {
+        *ppv = self;
+        self->lpVtbl->AddRef(self);
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE st_addref(ICoreWebView2StatusBarTextChangedEventHandler *self) {
+    return (ULONG)InterlockedIncrement(&((xw2_status_handler *)self)->ref);
+}
+
+static ULONG STDMETHODCALLTYPE st_release(ICoreWebView2StatusBarTextChangedEventHandler *self) {
+    xw2_status_handler *h = (xw2_status_handler *)self;
+    LONG r = InterlockedDecrement(&h->ref);
+    if (r == 0) free(h);
+    return (ULONG)r;
+}
+
+static HRESULT STDMETHODCALLTYPE st_invoke(
+    ICoreWebView2StatusBarTextChangedEventHandler *self,
+    ICoreWebView2 *sender,
+    IUnknown *args
+) {
+    (void)args;
+    xw2_status_handler *h = (xw2_status_handler *)self;
+    if (!sender || !h->sink.on_status) return S_OK;
+    ICoreWebView2_12 *wv12 = NULL;
+    if (SUCCEEDED(ICoreWebView2_QueryInterface(sender, &IID_ICoreWebView2_12, (void **)&wv12)) && wv12) {
+        LPWSTR wtxt = NULL;
+        if (SUCCEEDED(ICoreWebView2_12_get_StatusBarText(wv12, &wtxt))) {
+            char *u8 = NULL;
+            size_t len = 0u;
+            if (wtxt && wtxt[0] != L'\0' && xw2_utf16_to_utf8(wtxt, &u8, &len) && u8) {
+                h->sink.on_status(h->sink.ctx, h->sink.tab_id, (const uint8_t *)u8, len);
+                free(u8);
+            } else {
+                h->sink.on_status(h->sink.ctx, h->sink.tab_id, (const uint8_t *)"", 0u);
+            }
+            if (wtxt) CoTaskMemFree(wtxt);
+        }
+        ICoreWebView2_12_Release(wv12);
+    }
+    return S_OK;
+}
+
+static ICoreWebView2StatusBarTextChangedEventHandlerVtbl g_status_vtbl = {
+    st_qi, st_addref, st_release, st_invoke,
+};
+
 /* ---------------- Controller completed handler ---------------- */
 
 typedef struct {
@@ -634,6 +895,62 @@ static HRESULT STDMETHODCALLTYPE ctrl_invoke(
             nwh->iface.lpVtbl->Release(&nwh->iface);
         }
 
+        if (h->sink.on_process_failed) {
+            xw2_pf_handler *pfh = (xw2_pf_handler *)calloc(1, sizeof(*pfh));
+            if (pfh) {
+                pfh->iface.lpVtbl = &g_pf_vtbl;
+                pfh->ref = 1;
+                pfh->sink = h->sink;
+                ICoreWebView2_add_ProcessFailed(wv, &pfh->iface, &tok);
+                pfh->iface.lpVtbl->Release(&pfh->iface);
+            }
+        }
+
+        if (h->sink.on_download) {
+            ICoreWebView2_4 *wv4 = NULL;
+            if (SUCCEEDED(ICoreWebView2_QueryInterface(wv, &IID_ICoreWebView2_4, (void **)&wv4)) && wv4) {
+                xw2_dl_handler *dlh = (xw2_dl_handler *)calloc(1, sizeof(*dlh));
+                if (dlh) {
+                    dlh->iface.lpVtbl = &g_dl_vtbl;
+                    dlh->ref = 1;
+                    dlh->sink = h->sink;
+                    ICoreWebView2_4_add_DownloadStarting(wv4, &dlh->iface, &tok);
+                    dlh->iface.lpVtbl->Release(&dlh->iface);
+                }
+                ICoreWebView2_4_Release(wv4);
+            }
+        }
+
+        if (h->sink.on_audio) {
+            ICoreWebView2_8 *wv8 = NULL;
+            if (SUCCEEDED(ICoreWebView2_QueryInterface(wv, &IID_ICoreWebView2_8, (void **)&wv8)) && wv8) {
+                xw2_audio_handler *ah = (xw2_audio_handler *)calloc(1, sizeof(*ah));
+                if (ah) {
+                    ah->iface.lpVtbl = &g_audio_vtbl;
+                    ah->ref = 1;
+                    ah->sink = h->sink;
+                    ICoreWebView2_8_add_IsDocumentPlayingAudioChanged(wv8, &ah->iface, &tok);
+                    ah->iface.lpVtbl->Release(&ah->iface);
+                }
+                ICoreWebView2_8_Release(wv8);
+            }
+        }
+
+        if (h->sink.on_status) {
+            ICoreWebView2_12 *wv12 = NULL;
+            if (SUCCEEDED(ICoreWebView2_QueryInterface(wv, &IID_ICoreWebView2_12, (void **)&wv12)) && wv12) {
+                xw2_status_handler *sth = (xw2_status_handler *)calloc(1, sizeof(*sth));
+                if (sth) {
+                    sth->iface.lpVtbl = &g_status_vtbl;
+                    sth->ref = 1;
+                    sth->sink = h->sink;
+                    ICoreWebView2_12_add_StatusBarTextChanged(wv12, &sth->iface, &tok);
+                    sth->iface.lpVtbl->Release(&sth->iface);
+                }
+                ICoreWebView2_12_Release(wv12);
+            }
+        }
+
         for (size_t i = 0u; i < sizeof(XW2_AD_PATTERNS) / sizeof(XW2_AD_PATTERNS[0]); i++) {
             ICoreWebView2_AddWebResourceRequestedFilter(
                 wv, XW2_AD_PATTERNS[i], COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
@@ -695,6 +1012,86 @@ int xw2_create_env(const wchar_t *user_data_dir, xw2_env_cb cb, void *ctx) {
     return SUCCEEDED(hr) ? 0 : (int)hr;
 }
 
+int xw2_create_tab_ex(
+    void *env_ptr,
+    void *hwnd_ptr,
+    uint64_t tab_id,
+    const wchar_t *initial_url,
+    int x,
+    int y,
+    int w,
+    int h,
+    int visible,
+    int in_private,
+    xw2_tab_cb on_ready,
+    xw2_str_cb on_title,
+    xw2_str_cb on_source,
+    xw2_str_cb on_new_win,
+    xw2_block_cb on_blocked,
+    xw2_loading_cb on_loading,
+    xw2_process_failed_cb on_process_failed,
+    xw2_download_cb on_download,
+    xw2_audio_cb on_audio,
+    xw2_str_cb on_status,
+    void *ctx
+) {
+    if (!env_ptr || !hwnd_ptr) return -1;
+    ICoreWebView2Environment *env = (ICoreWebView2Environment *)env_ptr;
+    xw2_ctrl_handler *ch = (xw2_ctrl_handler *)calloc(1, sizeof(*ch));
+    if (!ch) return -2;
+    ch->iface.lpVtbl = &g_ctrl_vtbl;
+    ch->ref = 1;
+    ch->sink.ctx = ctx;
+    ch->sink.tab_id = tab_id;
+    ch->sink.env = env;
+    ICoreWebView2Environment_AddRef(env);
+    ch->sink.on_title = on_title;
+    ch->sink.on_source = on_source;
+    ch->sink.on_new_win = on_new_win;
+    ch->sink.on_blocked = on_blocked;
+    ch->sink.on_loading = on_loading;
+    ch->sink.on_process_failed = on_process_failed;
+    ch->sink.on_download = on_download;
+    ch->sink.on_audio = on_audio;
+    ch->sink.on_status = on_status;
+    ch->bounds.left = x;
+    ch->bounds.top = y;
+    ch->bounds.right = x + (w > 1 ? w : 1);
+    ch->bounds.bottom = y + (h > 1 ? h : 1);
+    ch->visible = visible;
+    ch->on_ready = on_ready;
+    if (initial_url && initial_url[0] != L'\0') {
+        size_t len = wcslen(initial_url);
+        ch->initial_url = (wchar_t *)malloc((len + 1u) * sizeof(wchar_t));
+        if (ch->initial_url) {
+            memcpy(ch->initial_url, initial_url, (len + 1u) * sizeof(wchar_t));
+        }
+    }
+
+    HRESULT hr = E_FAIL;
+    int created_with_opts = 0;
+    if (in_private) {
+        ICoreWebView2Environment10 *env10 = NULL;
+        if (SUCCEEDED(ICoreWebView2Environment_QueryInterface(
+                env, &IID_ICoreWebView2Environment10, (void **)&env10)) && env10) {
+            ICoreWebView2ControllerOptions *opts = NULL;
+            if (SUCCEEDED(ICoreWebView2Environment10_CreateCoreWebView2ControllerOptions(env10, &opts)) && opts) {
+                (void)ICoreWebView2ControllerOptions_put_IsInPrivateModeEnabled(opts, TRUE);
+                hr = ICoreWebView2Environment10_CreateCoreWebView2ControllerWithOptions(
+                    env10, (HWND)hwnd_ptr, opts, &ch->iface);
+                ICoreWebView2ControllerOptions_Release(opts);
+                created_with_opts = 1;
+            }
+            ICoreWebView2Environment10_Release(env10);
+        }
+    }
+    if (!created_with_opts) {
+        hr = ICoreWebView2Environment_CreateCoreWebView2Controller(env, (HWND)hwnd_ptr, &ch->iface);
+    }
+    ch->iface.lpVtbl->Release(&ch->iface);
+    return SUCCEEDED(hr) ? 0 : (int)hr;
+}
+
 int xw2_create_tab(
     void *env_ptr,
     void *hwnd_ptr,
@@ -713,37 +1110,11 @@ int xw2_create_tab(
     xw2_loading_cb on_loading,
     void *ctx
 ) {
-    if (!env_ptr || !hwnd_ptr) return -1;
-    ICoreWebView2Environment *env = (ICoreWebView2Environment *)env_ptr;
-    xw2_ctrl_handler *ch = (xw2_ctrl_handler *)calloc(1, sizeof(*ch));
-    if (!ch) return -2;
-    ch->iface.lpVtbl = &g_ctrl_vtbl;
-    ch->ref = 1;
-    ch->sink.ctx = ctx;
-    ch->sink.tab_id = tab_id;
-    ch->sink.env = env;
-    ICoreWebView2Environment_AddRef(env);
-    ch->sink.on_title = on_title;
-    ch->sink.on_source = on_source;
-    ch->sink.on_new_win = on_new_win;
-    ch->sink.on_blocked = on_blocked;
-    ch->sink.on_loading = on_loading;
-    ch->bounds.left = x;
-    ch->bounds.top = y;
-    ch->bounds.right = x + (w > 1 ? w : 1);
-    ch->bounds.bottom = y + (h > 1 ? h : 1);
-    ch->visible = visible;
-    ch->on_ready = on_ready;
-    if (initial_url && initial_url[0] != L'\0') {
-        size_t len = wcslen(initial_url);
-        ch->initial_url = (wchar_t *)malloc((len + 1u) * sizeof(wchar_t));
-        if (ch->initial_url) {
-            memcpy(ch->initial_url, initial_url, (len + 1u) * sizeof(wchar_t));
-        }
-    }
-    HRESULT hr = ICoreWebView2Environment_CreateCoreWebView2Controller(env, (HWND)hwnd_ptr, &ch->iface);
-    ch->iface.lpVtbl->Release(&ch->iface);
-    return SUCCEEDED(hr) ? 0 : (int)hr;
+    return xw2_create_tab_ex(
+        env_ptr, hwnd_ptr, tab_id, initial_url, x, y, w, h, visible, 0,
+        on_ready, on_title, on_source, on_new_win, on_blocked, on_loading,
+        NULL, NULL, NULL, NULL, ctx
+    );
 }
 
 void xw2_tab_set_bounds(void *ctrl_ptr, int x, int y, int w, int h) {
@@ -773,6 +1144,11 @@ void xw2_tab_navigate(void *wv_ptr, const wchar_t *url) {
     ICoreWebView2_Navigate((ICoreWebView2 *)wv_ptr, url);
 }
 
+void xw2_tab_navigate_html(void *wv_ptr, const wchar_t *html) {
+    if (!wv_ptr || !html) return;
+    ICoreWebView2_NavigateToString((ICoreWebView2 *)wv_ptr, html);
+}
+
 void xw2_tab_go_back(void *wv_ptr) {
     if (!wv_ptr) return;
     ICoreWebView2_GoBack((ICoreWebView2 *)wv_ptr);
@@ -781,6 +1157,20 @@ void xw2_tab_go_back(void *wv_ptr) {
 void xw2_tab_go_forward(void *wv_ptr) {
     if (!wv_ptr) return;
     ICoreWebView2_GoForward((ICoreWebView2 *)wv_ptr);
+}
+
+void xw2_tab_nav_state(void *wv_ptr, int *can_back, int *can_fwd) {
+    if (can_back) *can_back = 0;
+    if (can_fwd) *can_fwd = 0;
+    if (!wv_ptr) return;
+    BOOL b = FALSE;
+    BOOL f = FALSE;
+    if (can_back && SUCCEEDED(ICoreWebView2_get_CanGoBack((ICoreWebView2 *)wv_ptr, &b))) {
+        *can_back = b ? 1 : 0;
+    }
+    if (can_fwd && SUCCEEDED(ICoreWebView2_get_CanGoForward((ICoreWebView2 *)wv_ptr, &f))) {
+        *can_fwd = f ? 1 : 0;
+    }
 }
 
 void xw2_tab_reload(void *wv_ptr) {
@@ -793,12 +1183,38 @@ void xw2_tab_stop(void *wv_ptr) {
     ICoreWebView2_Stop((ICoreWebView2 *)wv_ptr);
 }
 
+void xw2_tab_print(void *wv_ptr) {
+    if (!wv_ptr) return;
+    ICoreWebView2_16 *wv16 = NULL;
+    if (SUCCEEDED(ICoreWebView2_QueryInterface(
+            (ICoreWebView2 *)wv_ptr, &IID_ICoreWebView2_16, (void **)&wv16)) && wv16) {
+        HRESULT hr = ICoreWebView2_16_ShowPrintUI(wv16, COREWEBVIEW2_PRINT_DIALOG_KIND_BROWSER);
+        ICoreWebView2_16_Release(wv16);
+        if (SUCCEEDED(hr)) return;
+    }
+    ICoreWebView2_ExecuteScript((ICoreWebView2 *)wv_ptr, L"window.print()", NULL);
+}
+
 void xw2_tab_set_muted(void *wv_ptr, int muted) {
     if (!wv_ptr) return;
     ICoreWebView2_8 *wv8 = NULL;
     if (SUCCEEDED(ICoreWebView2_QueryInterface(
             (ICoreWebView2 *)wv_ptr, &IID_ICoreWebView2_8, (void **)&wv8)) && wv8) {
         ICoreWebView2_8_put_IsMuted(wv8, muted ? TRUE : FALSE);
+        ICoreWebView2_8_Release(wv8);
+    }
+}
+
+void xw2_tab_is_playing_audio(void *wv_ptr, int *is_playing) {
+    if (is_playing) *is_playing = 0;
+    if (!wv_ptr || !is_playing) return;
+    ICoreWebView2_8 *wv8 = NULL;
+    if (SUCCEEDED(ICoreWebView2_QueryInterface(
+            (ICoreWebView2 *)wv_ptr, &IID_ICoreWebView2_8, (void **)&wv8)) && wv8) {
+        BOOL playing = FALSE;
+        if (SUCCEEDED(ICoreWebView2_8_get_IsDocumentPlayingAudio(wv8, &playing))) {
+            *is_playing = playing ? 1 : 0;
+        }
         ICoreWebView2_8_Release(wv8);
     }
 }

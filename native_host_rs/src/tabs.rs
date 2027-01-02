@@ -1,14 +1,36 @@
 //! Chrome-grade TabStrip state & hit-testing in pure Rust.
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+use crate::kernels;
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Tab {
     pub id: u64,
     pub title: String,
     pub url: String,
     pub pinned: bool,
     pub muted: bool,
-    pub playing_audio: bool,
+    pub is_playing_audio: bool,
     pub loading: bool,
+    pub in_private: bool,
+    pub group_id: Option<u8>,
+    pub sleeping: bool,
+    pub last_active_tick: f32,
+    pub force_dark: bool,
+    pub crash_timestamps: Vec<u64>,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+}
+
+/// Returns `true` when an auto-reload after a renderer crash is allowed
+/// (anti-loop cap: max 3 reloads within a 30-second window).
+pub fn should_auto_reload_crash(tab: &mut Tab, now_secs: u64) -> bool {
+    tab.crash_timestamps
+        .retain(|&ts| now_secs.saturating_sub(ts) <= 30);
+    if tab.crash_timestamps.len() >= 3 {
+        return false;
+    }
+    tab.crash_timestamps.push(now_secs);
+    true
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +111,18 @@ impl TabStrip {
     }
 
     pub fn add_tab(&mut self, title: &str, url: &str, pinned: bool, adjacent: bool, switch: bool) -> u64 {
+        self.add_tab_ex(title, url, pinned, adjacent, switch, false)
+    }
+
+    pub fn add_tab_ex(
+        &mut self,
+        title: &str,
+        url: &str,
+        pinned: bool,
+        adjacent: bool,
+        switch: bool,
+        in_private: bool,
+    ) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         self.locked_normal_w = None;
@@ -110,8 +144,16 @@ impl TabStrip {
                 url: url.to_owned(),
                 pinned,
                 muted: false,
-                playing_audio: false,
+                is_playing_audio: false,
                 loading: false,
+                in_private,
+                group_id: None,
+                sleeping: false,
+                last_active_tick: 0.0,
+                force_dark: false,
+                crash_timestamps: Vec::new(),
+                can_go_back: false,
+                can_go_forward: false,
             },
         );
         if switch {
@@ -144,6 +186,95 @@ impl TabStrip {
         if let Some(tab) = self.tabs.get_mut(idx) {
             tab.loading = loading;
         }
+    }
+
+    pub fn set_group(&mut self, idx: usize, group_id: Option<u8>) {
+        if let Some(tab) = self.tabs.get_mut(idx) {
+            tab.group_id = group_id.filter(|&g| (1..=5).contains(&g));
+        }
+    }
+
+    pub fn set_nav_state(&mut self, idx: usize, can_back: bool, can_fwd: bool) {
+        if let Some(tab) = self.tabs.get_mut(idx) {
+            tab.can_go_back = can_back;
+            tab.can_go_forward = can_fwd;
+        }
+    }
+
+    pub fn set_playing_audio(&mut self, idx: usize, playing: bool) {
+        if let Some(tab) = self.tabs.get_mut(idx) {
+            tab.is_playing_audio = playing;
+        }
+    }
+
+    pub fn set_force_dark(&mut self, idx: usize, enabled: bool) {
+        if let Some(tab) = self.tabs.get_mut(idx) {
+            tab.force_dark = enabled;
+        }
+    }
+
+    pub fn touch_active(&mut self, now_tick: f32) {
+        if let Some(tab) = self.tabs.get_mut(self.active_idx) {
+            tab.last_active_tick = now_tick;
+            tab.sleeping = false;
+        }
+    }
+
+    pub fn wake_tab(&mut self, idx: usize, now_tick: f32) {
+        if let Some(tab) = self.tabs.get_mut(idx) {
+            tab.sleeping = false;
+            tab.last_active_tick = now_tick;
+        }
+    }
+
+    pub fn set_sleeping(&mut self, idx: usize, sleeping: bool) {
+        if let Some(tab) = self.tabs.get_mut(idx) {
+            tab.sleeping = sleeping;
+        }
+    }
+
+    pub fn check_crash_reload(&mut self, idx: usize, now_secs: u64) -> bool {
+        let Some(tab) = self.tabs.get_mut(idx) else {
+            return false;
+        };
+        should_auto_reload_crash(tab, now_secs)
+    }
+
+    /// Uses the statically linked C99 `xl_xvm_pick_victim` kernel to choose the best
+    /// idle candidate tab (non-active, non-pinned, non-audio, non-sleeping) to put to sleep.
+    pub fn pick_tab_to_sleep(&self, now_tick: f32, idle_secs: f32) -> Option<usize> {
+        let mut candidate_indices = Vec::new();
+        let mut last_ticks = Vec::new();
+        let mut hits = Vec::new();
+        let mut raw_kbs = Vec::new();
+
+        for (idx, tab) in self.tabs.iter().enumerate() {
+            if idx == self.active_idx || tab.pinned || tab.is_playing_audio || tab.sleeping {
+                continue;
+            }
+            if now_tick - tab.last_active_tick < idle_secs {
+                continue;
+            }
+            candidate_indices.push(idx);
+            last_ticks.push(tab.last_active_tick);
+            hits.push(if tab.group_id.is_some() { 2.0_f32 } else { 0.0_f32 });
+            raw_kbs.push(if tab.in_private { 64.0_f32 } else { 128.0_f32 });
+        }
+
+        let rel = kernels::xvm_pick_victim(&last_ticks, &hits, &raw_kbs, now_tick)?;
+        candidate_indices.get(rel).copied()
+    }
+
+    pub fn sleep_idle_tabs(&mut self, now_tick: f32, idle_secs: f32, max_to_sleep: usize) -> Vec<u64> {
+        let mut slept = Vec::new();
+        for _ in 0..max_to_sleep {
+            let Some(victim_idx) = self.pick_tab_to_sleep(now_tick, idle_secs) else {
+                break;
+            };
+            self.set_sleeping(victim_idx, true);
+            slept.push(self.tabs[victim_idx].id);
+        }
+        slept
     }
 
     pub fn toggle_mute(&mut self, idx: usize) -> Option<bool> {
@@ -228,6 +359,9 @@ impl TabStrip {
     }
 
     fn push_closed(&mut self, tab: &Tab) {
+        if tab.in_private {
+            return;
+        }
         if tab.url.starts_with("http://") || tab.url.starts_with("https://") {
             self.closed_tabs.push(ClosedTab {
                 title: tab.title.clone(),
@@ -437,5 +571,65 @@ mod tests {
         let removed = strip.close_right(1);
         assert!(!removed.is_empty());
         assert_eq!(strip.count_pinned(), 2);
+    }
+
+    #[test]
+    fn in_private_tabs_are_excluded_from_closed_stack() {
+        let mut strip = TabStrip::new();
+        strip.add_tab("Keep", "https://keep.example", false, false, true);
+        strip.add_tab_ex("Secret", "https://secret.example", false, false, false, true);
+        let closed = strip.close_tab(1, false).unwrap();
+        assert!(closed.in_private);
+        assert!(strip.reopen_closed().is_none());
+    }
+
+    #[test]
+    fn tab_groups_accept_valid_range_and_clear() {
+        let mut strip = TabStrip::new();
+        strip.add_tab("G", "https://g.example", false, false, true);
+        strip.set_group(0, Some(3));
+        assert_eq!(strip.tabs()[0].group_id, Some(3));
+        strip.set_group(0, Some(9));
+        assert_eq!(strip.tabs()[0].group_id, None);
+        strip.set_group(0, Some(1));
+        strip.set_group(0, None);
+        assert_eq!(strip.tabs()[0].group_id, None);
+    }
+
+    #[test]
+    fn should_auto_reload_crash_caps_at_three_per_30s() {
+        let mut strip = TabStrip::new();
+        strip.add_tab("C", "https://c.example", false, false, true);
+        let tab = &mut strip.tabs[0];
+        assert!(should_auto_reload_crash(tab, 100));
+        assert!(should_auto_reload_crash(tab, 110));
+        assert!(should_auto_reload_crash(tab, 120));
+        assert!(!should_auto_reload_crash(tab, 125));
+        assert!(should_auto_reload_crash(tab, 131));
+    }
+
+    #[test]
+    fn sleep_idle_tabs_uses_xvm_pick_victim_and_skips_protected_tabs() {
+        let mut strip = TabStrip::new();
+        strip.add_tab("Pinned", "https://pin.example", true, false, false);
+        let audio_id = strip.add_tab("Audio", "https://aud.example", false, false, false);
+        let old_id = strip.add_tab("OldIdle", "https://old.example", false, false, false);
+        strip.add_tab("RecentIdle", "https://rec.example", false, false, false);
+        strip.add_tab("Active", "https://act.example", false, false, true);
+
+        strip.tabs[0].last_active_tick = 0.0;
+        strip.tabs[1].last_active_tick = 0.0;
+        strip.set_playing_audio(1, true);
+        strip.tabs[2].last_active_tick = 10.0;
+        strip.tabs[3].last_active_tick = 800.0;
+        strip.tabs[4].last_active_tick = 0.0;
+
+        let slept = strip.sleep_idle_tabs(1200.0, 300.0, 1);
+        assert_eq!(slept, vec![old_id]);
+        assert!(strip.tabs[2].sleeping);
+        assert!(!strip.tabs[0].sleeping);
+        assert!(!strip.tabs[1].sleeping);
+        assert_ne!(slept[0], audio_id);
+        assert!(!strip.tabs[4].sleeping);
     }
 }
