@@ -931,6 +931,7 @@ def build_speed_dial_ntp_html(
 <html lang="en" data-theme="{html.escape(theme_name, quote=True)}">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>XENO — New Tab</title>
 <style>
@@ -1579,6 +1580,7 @@ def format_json_or_markdown_html(raw_text: str, content_type: str = "json") -> s
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;">
 <title>XENO — {html.escape(label, quote=True)}</title>
 <style>
   body {{ margin: 0; padding: 28px; background: #0b0c0f; color: #f2ede4; font-family: ui-sans-serif, system-ui, sans-serif; line-height: 1.55; }}
