@@ -53,6 +53,7 @@ TOOLS: List[Dict[str, Any]] = [
                 "scroll_y": {"type": "number", "description": "Viewport scroll offset (default 0)"},
                 "view_h": {"type": "number", "description": "Viewport height for visibility culling (default 820)"},
                 "bypass_cache": {"type": "boolean", "description": "Skip the XVM warm cache (default false)"},
+                "sanitize": {"type": "boolean", "description": "Sanitize untrusted page text against chat-template injection and invisible chars (default false)"},
                 "render": {
                     "type": "string",
                     "enum": ["text", "html"],
@@ -80,6 +81,7 @@ TOOLS: List[Dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "Natural-language query"},
+                "sanitize": {"type": "boolean", "description": "Sanitize untrusted search snippets against chat-template injection and invisible chars (default false)"},
             },
             "required": ["query"],
             "additionalProperties": False,
@@ -417,6 +419,42 @@ class XenoApi:
         return self._request("POST", path, payload)
 
 
+_SANITIZE_FIELDS = frozenset({"title", "text", "snippet", "excerpt", "content"})
+
+
+def _sanitize_doc_payload(obj: Any, *, wrap_sentinel: bool = False) -> Any:
+    import prompt_guard
+
+    stats = {"neutralized_tags_count": 0, "invisible_chars_removed": 0, "redactions_count": 0}
+    sentinel: Optional[str] = prompt_guard.generate_slot_sentinel() if wrap_sentinel else None
+
+    def _walk(node: Any) -> Any:
+        if isinstance(node, dict):
+            out: Dict[str, Any] = {}
+            for k, v in node.items():
+                if k in _SANITIZE_FIELDS and isinstance(v, str):
+                    res = prompt_guard.sanitize_web_context(v, redact_secrets=True, wrap_sentinel=False)
+                    stats["neutralized_tags_count"] += len(res["neutralized_tags"])
+                    stats["invisible_chars_removed"] += int(res["invisible_chars_removed"])
+                    stats["redactions_count"] += int(res["redactions_count"])
+                    out[k] = res["sanitized_text"]
+                else:
+                    out[k] = _walk(v)
+            return out
+        if isinstance(node, list):
+            return [_walk(item) for item in node]
+        return node
+
+    cleaned = _walk(obj)
+    if isinstance(cleaned, dict):
+        cleaned["prompt_guard"] = {
+            "sanitized": True,
+            "sentinel": sentinel,
+            **stats,
+        }
+    return cleaned
+
+
 def call_tool(api: XenoApi, name: str, args: Dict[str, Any]) -> str:
     """Execute one tool and return its text payload. Raises ApiError/ValueError on failure."""
     if name == "xeno_health":
@@ -428,6 +466,7 @@ def call_tool(api: XenoApi, name: str, args: Dict[str, Any]) -> str:
         render = str(args.get("render", "text"))
         if render not in ("text", "html"):
             raise ValueError("xeno_navigate: 'render' must be 'text' or 'html'")
+        do_sanitize = bool(args.get("sanitize", False))
         payload = {
             "url": url,
             "scroll_y": float(args.get("scroll_y", 0.0)),
@@ -435,12 +474,16 @@ def call_tool(api: XenoApi, name: str, args: Dict[str, Any]) -> str:
             "bypass_cache": bool(args.get("bypass_cache", False)),
         }
         doc = api.post("/api/navigate", payload)
+        if do_sanitize:
+            doc = _sanitize_doc_payload(doc, wrap_sentinel=False)
         if render == "html":
             if not isinstance(doc, dict):
                 raise ApiError("xeno_navigate: unexpected API response (not an object)")
             summary = {k: doc.get(k) for k in ("url", "title", "from_xvm", "fetch_ms", "blocked_count", "bloat_stripped_pct", "link_count")}
             summary["blocks"] = len(doc.get("blocks") or [])
             summary["artifact_path"] = _write_artifact(doc)
+            if do_sanitize and "prompt_guard" in doc:
+                summary["prompt_guard"] = doc["prompt_guard"]
             return _truncate(json.dumps(summary, ensure_ascii=False))
         return _truncate(json.dumps(doc, ensure_ascii=False))
     if name == "xeno_prefetch":
@@ -452,7 +495,10 @@ def call_tool(api: XenoApi, name: str, args: Dict[str, Any]) -> str:
         query = str(args.get("query", ""))
         if not query:
             raise ValueError("xeno_search: 'query' is required")
-        return _truncate(json.dumps(api.get(f"/api/search?q={urllib.parse.quote(query)}"), ensure_ascii=False))
+        res = api.get(f"/api/search?q={urllib.parse.quote(query)}")
+        if bool(args.get("sanitize", False)):
+            res = _sanitize_doc_payload(res, wrap_sentinel=False)
+        return _truncate(json.dumps(res, ensure_ascii=False))
     if name == "xeno_xvm_stats":
         return _truncate(json.dumps(api.get("/api/xvm"), ensure_ascii=False))
     if name == "xeno_open_native":
