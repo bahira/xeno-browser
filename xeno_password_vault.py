@@ -429,14 +429,20 @@ class PasswordVault:
             aad = _canonical_aad(2, scheme, origin, username)
             if scheme == "dpapi":
                 ent = hashlib.sha256(_DPAPI_ENTROPY + aad).digest()
-                return _dpapi_unprotect(blob, entropy=ent).decode("utf-8")
+                try:
+                    return _dpapi_unprotect(blob, entropy=ent).decode("utf-8")
+                except OSError as exc:
+                    raise ValueError("Vault authentication failed (DPAPI AAD mismatch or corrupt blob)") from exc
             if scheme == "hmac-ctr":
                 master = self._get_or_create_posix_key_locked()
                 return _hmac_ctr_decrypt(master, blob, aad=aad).decode("utf-8")
             raise ValueError(f"Unsupported vault encryption scheme: {scheme!r}")
         if aad_v in (None, 1):
             if scheme == "dpapi":
-                return _dpapi_unprotect(blob, entropy=_DPAPI_ENTROPY).decode("utf-8")
+                try:
+                    return _dpapi_unprotect(blob, entropy=_DPAPI_ENTROPY).decode("utf-8")
+                except OSError as exc:
+                    raise ValueError("Vault authentication failed (DPAPI decrypt error or downgrade attempt)") from exc
             if scheme == "hmac-ctr":
                 master = self._get_or_create_posix_key_locked()
                 return _hmac_ctr_decrypt(master, blob, aad=b"").decode("utf-8")
@@ -615,42 +621,63 @@ class PasswordVault:
         now_ts = time.time()
         nid = str(note_id or "").strip() or uuid.uuid4().hex
         note = SecureNote(id=nid, title=clean_title, body=clean_body, tags=clean_tags, updated_at=now_ts)
-        enc = self._encrypt(json.dumps(note.to_dict(), ensure_ascii=False))
-        rec = {"id": nid, "scheme": enc["scheme"], "blob": enc["blob"], "updated_at": now_ts}
-
-        items = self._load_encrypted_collection(self._notes_path())
-        updated = False
-        for i, existing in enumerate(items):
-            if str(existing.get("id") or "") == nid:
-                items[i] = rec
-                updated = True
-                break
-        if not updated:
-            items.append(rec)
-        self._save_encrypted_collection(self._notes_path(), items)
+        with _vault_file_lock(self.lock_path):
+            enc = self._encrypt_locked(json.dumps(note.to_dict(), ensure_ascii=False), "xeno://secure-notes", nid)
+            rec = {
+                "id": nid,
+                "scheme": enc["scheme"],
+                "aad_v": enc.get("aad_v", 2),
+                "blob": enc["blob"],
+                "updated_at": now_ts,
+            }
+            items = self._load_encrypted_collection(self._notes_path())
+            updated = False
+            for i, existing in enumerate(items):
+                if str(existing.get("id") or "") == nid:
+                    items[i] = rec
+                    updated = True
+                    break
+            if not updated:
+                items.append(rec)
+            self._save_encrypted_collection(self._notes_path(), items)
         return note
 
     def get_secure_note(self, note_id: str) -> Optional["SecureNote"]:
         tid = str(note_id or "").strip()
         if not tid:
             return None
-        for rec in self._load_encrypted_collection(self._notes_path()):
-            if str(rec.get("id") or "") == tid:
-                raw = self._decrypt(str(rec.get("scheme") or ""), str(rec.get("blob") or ""))
-                return SecureNote.from_dict(json.loads(raw))
+        with _vault_file_lock(self.lock_path):
+            for rec in self._load_encrypted_collection(self._notes_path()):
+                if str(rec.get("id") or "") == tid:
+                    raw = self._decrypt_locked(
+                        str(rec.get("scheme") or ""),
+                        str(rec.get("blob") or ""),
+                        "xeno://secure-notes",
+                        tid,
+                        rec.get("aad_v"),
+                    )
+                    return SecureNote.from_dict(json.loads(raw))
         return None
 
     def list_secure_notes(self, query: str = "") -> List["SecureNote"]:
         q = str(query or "").strip().lower()
         notes: List[SecureNote] = []
-        for rec in self._load_encrypted_collection(self._notes_path()):
-            raw = self._decrypt(str(rec.get("scheme") or ""), str(rec.get("blob") or ""))
-            note = SecureNote.from_dict(json.loads(raw))
-            if q:
-                hay = f"{note.title} {note.body} {' '.join(note.tags)}".lower()
-                if q not in hay:
-                    continue
-            notes.append(note)
+        with _vault_file_lock(self.lock_path):
+            for rec in self._load_encrypted_collection(self._notes_path()):
+                rid = str(rec.get("id") or "")
+                raw = self._decrypt_locked(
+                    str(rec.get("scheme") or ""),
+                    str(rec.get("blob") or ""),
+                    "xeno://secure-notes",
+                    rid,
+                    rec.get("aad_v"),
+                )
+                note = SecureNote.from_dict(json.loads(raw))
+                if q:
+                    hay = f"{note.title} {note.body} {' '.join(note.tags)}".lower()
+                    if q not in hay:
+                        continue
+                notes.append(note)
         notes.sort(key=lambda n: n.updated_at, reverse=True)
         return notes
 
@@ -687,40 +714,61 @@ class PasswordVault:
             codes_remaining=rem,
             updated_at=now_ts,
         )
-        enc = self._encrypt(json.dumps(code_set.to_dict(), ensure_ascii=False))
-        rec = {"id": sid, "scheme": enc["scheme"], "blob": enc["blob"], "updated_at": now_ts}
-
-        items = self._load_encrypted_collection(self._recovery_path())
-        updated = False
-        for i, existing in enumerate(items):
-            if str(existing.get("id") or "") == sid:
-                items[i] = rec
-                updated = True
-                break
-        if not updated:
-            items.append(rec)
-        self._save_encrypted_collection(self._recovery_path(), items)
+        with _vault_file_lock(self.lock_path):
+            enc = self._encrypt_locked(json.dumps(code_set.to_dict(), ensure_ascii=False), "xeno://recovery-codes", sid)
+            rec = {
+                "id": sid,
+                "scheme": enc["scheme"],
+                "aad_v": enc.get("aad_v", 2),
+                "blob": enc["blob"],
+                "updated_at": now_ts,
+            }
+            items = self._load_encrypted_collection(self._recovery_path())
+            updated = False
+            for i, existing in enumerate(items):
+                if str(existing.get("id") or "") == sid:
+                    items[i] = rec
+                    updated = True
+                    break
+            if not updated:
+                items.append(rec)
+            self._save_encrypted_collection(self._recovery_path(), items)
         return code_set
 
     def get_recovery_codes(self, set_id: str) -> Optional["RecoveryCodeSet"]:
         tid = str(set_id or "").strip()
         if not tid:
             return None
-        for rec in self._load_encrypted_collection(self._recovery_path()):
-            if str(rec.get("id") or "") == tid:
-                raw = self._decrypt(str(rec.get("scheme") or ""), str(rec.get("blob") or ""))
-                return RecoveryCodeSet.from_dict(json.loads(raw))
+        with _vault_file_lock(self.lock_path):
+            for rec in self._load_encrypted_collection(self._recovery_path()):
+                if str(rec.get("id") or "") == tid:
+                    raw = self._decrypt_locked(
+                        str(rec.get("scheme") or ""),
+                        str(rec.get("blob") or ""),
+                        "xeno://recovery-codes",
+                        tid,
+                        rec.get("aad_v"),
+                    )
+                    return RecoveryCodeSet.from_dict(json.loads(raw))
         return None
 
     def list_recovery_codes(self, service: str = "") -> List["RecoveryCodeSet"]:
         q = str(service or "").strip().lower()
         out: List[RecoveryCodeSet] = []
-        for rec in self._load_encrypted_collection(self._recovery_path()):
-            raw = self._decrypt(str(rec.get("scheme") or ""), str(rec.get("blob") or ""))
-            cs = RecoveryCodeSet.from_dict(json.loads(raw))
-            if q and q not in cs.service.lower():
-                continue
-            out.append(cs)
+        with _vault_file_lock(self.lock_path):
+            for rec in self._load_encrypted_collection(self._recovery_path()):
+                rid = str(rec.get("id") or "")
+                raw = self._decrypt_locked(
+                    str(rec.get("scheme") or ""),
+                    str(rec.get("blob") or ""),
+                    "xeno://recovery-codes",
+                    rid,
+                    rec.get("aad_v"),
+                )
+                cs = RecoveryCodeSet.from_dict(json.loads(raw))
+                if q and q not in cs.service.lower():
+                    continue
+                out.append(cs)
         out.sort(key=lambda c: c.updated_at, reverse=True)
         return out
 

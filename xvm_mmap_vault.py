@@ -356,7 +356,7 @@ class XVMMmapVault:
         with self._lock, _vault_file_lock(self.lock_path):
             # Close read-only mmap on Windows before appending cleanly, then remap lazily
             self._close_mmap()
-            fd = os.open(self.vault_path, os.O_CREAT | os.O_RDWR, 0o600)
+            fd = os.open(self.vault_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0), 0o600)
             with os.fdopen(fd, "r+b") as fh:
                 start_pos = fh.seek(0, os.SEEK_END)
                 try:

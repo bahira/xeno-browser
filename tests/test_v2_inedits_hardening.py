@@ -28,7 +28,7 @@ import xeno_pdf_shield
 from xeno_password_vault import PasswordVault, build_autofill_login_js, _hmac_ctr_encrypt
 from xeno_userscripts import UserScriptStore, match_url_pattern
 from xvm_arena import XVMPageArena
-from xvm_mmap_vault import HEADER_STRUCT, XVMMmapVault
+from xvm_mmap_vault import XVMMmapVault
 
 
 def _load_c_lib(stem: str) -> ctypes.CDLL | None:
@@ -92,16 +92,23 @@ def test_im064_vault_aad_swap_corrupt_key_json_and_threads(tmp_path):
     with pytest.raises(ValueError):
         v.get_password(m_evil["id"])
 
-    # 2. Legacy v1 entry (actually encrypted with empty AAD) still decrypts
-    key = open(v.key_path, "rb").read()
-    legacy_blob = base64.b64encode(_hmac_ctr_encrypt(key, b"LegacyPass!9", aad=b"")).decode("ascii")
+    # 2. Legacy v1 entry (actually encrypted with empty AAD / static DPAPI entropy) still decrypts
+    if not v._use_dpapi:
+        key = open(v.key_path, "rb").read()
+        legacy_blob = base64.b64encode(_hmac_ctr_encrypt(key, b"LegacyPass!9", aad=b"")).decode("ascii")
+        legacy_scheme = "hmac-ctr"
+    else:
+        from xeno_password_vault import _DPAPI_ENTROPY, _dpapi_protect
+
+        legacy_blob = base64.b64encode(_dpapi_protect(b"LegacyPass!9", entropy=_DPAPI_ENTROPY)).decode("ascii")
+        legacy_scheme = "dpapi"
     doc_leg = {
         "version": 1,
         "entries": [{
             "id": "legacy1",
             "origin": "https://legacy.example",
             "username": "bob",
-            "scheme": "hmac-ctr",
+            "scheme": legacy_scheme,
             "blob": legacy_blob,
             "updated_ts": 1.0,
         }],
@@ -121,18 +128,18 @@ def test_im064_vault_aad_swap_corrupt_key_json_and_threads(tmp_path):
     assert open(vc.vault_path, "r", encoding="utf-8").read() == "{not valid json"
     assert any(p.name.endswith(".bak") for p in corrupt_dir.iterdir())
 
-    # 4. Truncated vault.key raises without overwriting key
-    bad_key_dir = tmp_path / "bad_key"
-    bad_key_dir.mkdir()
-    vk = PasswordVault(str(bad_key_dir))
-    with open(vk.key_path, "wb") as fh:
-        fh.write(b"short")
-    if sys.platform != "win32":
+    # 4. Truncated vault.key raises without overwriting key (POSIX hmac-ctr backend)
+    if not v._use_dpapi:
+        bad_key_dir = tmp_path / "bad_key"
+        bad_key_dir.mkdir()
+        vk = PasswordVault(str(bad_key_dir))
+        with open(vk.key_path, "wb") as fh:
+            fh.write(b"short")
         os.chmod(vk.key_path, 0o600)
-    with pytest.raises(ValueError):
-        vk.save_credential("https://a.example", "u", "p")
-    assert open(vk.key_path, "rb").read() == b"short"
-    assert any(p.name.endswith(".bak") for p in bad_key_dir.iterdir())
+        with pytest.raises(ValueError):
+            vk.save_credential("https://a.example", "u", "p")
+        assert open(vk.key_path, "rb").read() == b"short"
+        assert any(p.name.endswith(".bak") for p in bad_key_dir.iterdir())
 
     # 5. Open POSIX permissions on vault.key rejected
     if sys.platform != "win32":
@@ -312,11 +319,13 @@ def test_im093_xvm_mmap_vault_recovery_sha_check_empty_and_mp(tmp_path):
     assert v3.stats()["vault_skipped_corrupt"] >= 1
     assert v3.stats()["vault_recovered_records"] >= 1
 
-    # Truncating file to 0 bytes does not crash get()
+    # Truncating file to 0 bytes does not crash get() (close mmap first on Windows)
+    v3.close()
     with open(vp, "wb"):
         pass
-    assert v3.get("https://good.local/missing") is None
-    v3.close()
+    v4 = XVMMmapVault(vp)
+    assert v4.get("https://good.local/missing") is None
+    v4.close()
 
     # Two concurrent writer processes preserve 100% of records
     mvp = str(tmp_path / "mp.mmap")
@@ -364,14 +373,18 @@ def test_im046_paint_inf_porter_duff_and_layout_script():
     assert paint.xl_paint_boxes(fbuf, 16, 16, xs, ys, ws, hs, cs, 1) == 0
 
     # Alpha 128 onto transparent (0,0,0,0) yields dst_a == 128
-    xs[0] = 0.0; ws[0] = 4.0; hs[0] = 4.0; cs[0] = 0x80FF0000
+    xs[0] = 0.0
+    ws[0] = 4.0
+    hs[0] = 4.0
+    cs[0] = 0x80FF0000
     assert paint.xl_paint_boxes(fbuf, 16, 16, xs, ys, ws, hs, cs, 1) == 1
     assert tuple(fb[:4]) == (128, 0, 0, 128)
 
     # Symmetric rounding: x=0.6, w=0.4 -> x0=1, x1=1 (empty)
     fb2 = bytearray(16 * 16 * 4)
     fbuf2 = (ctypes.c_char * len(fb2)).from_buffer(fb2)
-    xs[0] = 0.6; ws[0] = 0.4
+    xs[0] = 0.6
+    ws[0] = 0.4
     assert paint.xl_paint_boxes(fbuf2, 16, 16, xs, ys, ws, hs, cs, 1) == 0
 
     # <script> containing "</div>" must NOT close outer <div>
