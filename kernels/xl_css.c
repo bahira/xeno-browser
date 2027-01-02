@@ -51,9 +51,11 @@ typedef struct {
     size_t sel_off;
     size_t sel_len;
     uint32_t spec;
+    uint32_t sel_hash;
     size_t order;
     size_t decl_start;
     size_t decl_count;
+    uint8_t sel_kind; /* 0=general, 1=tag, 2=.class, 3=#id */
 } xc_rule;
 
 typedef struct {
@@ -286,42 +288,32 @@ static int xc_is_root_selector(const uint8_t *sel, size_t sel_len) {
     return xc_eq_ci_s(sel + off, len, ":root");
 }
 
-/* Matches rightmost simple/compound selector against (tag, id, classes). */
-static int xc_selector_matches(
-    const uint8_t *sel, size_t sel_len,
+/* Matches a single simple/compound selector with NO combinators, NO [attr],
+ * and only :root (standalone) or simple :not(<compound>) pseudo-classes. */
+static int xc_match_compound(
+    const uint8_t *sel, size_t off, size_t len,
     const uint8_t *tag, size_t tag_n,
     const uint8_t *elem_id, size_t id_n,
-    const uint8_t *classes, size_t cls_n
+    const uint8_t *classes, size_t cls_n,
+    int depth
 ) {
-    size_t off = 0u;
-    size_t len = sel_len;
+    if (depth > 4) return 0;
     xc_trim(sel, &off, &len);
     if (len == 0u) return 0;
 
     if (xc_eq_ci_s(sel + off, len, ":root")) {
-        return (tag && xc_eq_ci_s(tag, tag_n, "html")) ? 1 : 0;
+        return (depth == 0 && tag && xc_eq_ci_s(tag, tag_n, "html")) ? 1 : 0;
     }
 
-    /* Find start of rightmost compound selector (after whitespace, >, +, ~). */
     size_t end = off + len;
-    size_t start = end;
-    int bracket = 0;
-    while (start > off) {
-        uint8_t c = sel[start - 1u];
-        if (c == ']') bracket++;
-        else if (c == '[' && bracket > 0) bracket--;
-        if (bracket == 0 && (xc_is_space(c) || c == '>' || c == '+' || c == '~')) {
-            break;
-        }
-        start--;
-    }
-    if (start >= end) return 0;
-
     int matched_any = 0;
-    size_t i = start;
+    size_t i = off;
     while (i < end) {
         uint8_t c = sel[i];
-        if (c == '*') {
+        if (xc_is_space(c) || c == '>' || c == '+' || c == '~') {
+            /* Combinators require ancestor/sibling context not present here: fail closed */
+            return 0;
+        } else if (c == '*') {
             matched_any = 1;
             i++;
         } else if (c == '#') {
@@ -343,24 +335,62 @@ static int xc_selector_matches(
             }
             matched_any = 1;
         } else if (c == ':') {
-            /* Pseudo-classes/elements are ignored for simple element matching. */
             i++;
-            if (i < end && sel[i] == ':') i++;
+            if (i >= end) return 0;
+            if (sel[i] == ':') {
+                /* Pseudo-elements (::before, ::after, etc.): fail closed */
+                return 0;
+            }
+            size_t p_s = i;
             while (i < end && xc_is_ident(sel[i])) i++;
-            if (i < end && sel[i] == '(') {
+            size_t p_l = i - p_s;
+            if (p_l == 0u) return 0;
+            if (xc_eq_ci_s(sel + p_s, p_l, "not") && i < end && sel[i] == '(') {
+                size_t arg_s = i + 1u;
                 int pd = 1;
+                uint8_t q = 0u;
                 i++;
                 while (i < end && pd > 0) {
-                    if (sel[i] == '(') pd++;
-                    else if (sel[i] == ')') pd--;
+                    uint8_t ch = sel[i];
+                    if (q != 0u) {
+                        if (ch == '\\' && i + 1u < end) { i += 2u; continue; }
+                        if (ch == q) q = 0u;
+                    } else if (ch == '"' || ch == '\'') {
+                        q = ch;
+                    } else if (ch == '(') {
+                        pd++;
+                    } else if (ch == ')') {
+                        pd--;
+                        if (pd == 0) break;
+                    }
                     i++;
                 }
+                if (pd != 0 || i >= end || sel[i] != ')') return 0;
+                size_t arg_l = i - arg_s;
+                i++; /* skip ')' */
+                size_t ao = arg_s, al = arg_l;
+                xc_trim(sel, &ao, &al);
+                if (al == 0u) return 0;
+                /* Reject unsupported constructs inside :not(...) fail-closed */
+                if (depth >= 1) return 0;
+                for (size_t k = ao; k < ao + al; k++) {
+                    uint8_t ch = sel[k];
+                    if (xc_is_space(ch) || ch == '>' || ch == '+' || ch == '~' ||
+                        ch == '[' || ch == ']' || ch == ':' || ch == ',') {
+                        return 0;
+                    }
+                }
+                if (xc_match_compound(sel, ao, al, tag, tag_n, elem_id, id_n, classes, cls_n, depth + 1)) {
+                    return 0;
+                }
+                matched_any = 1;
+            } else {
+                /* Unknown/dynamic pseudo-classes (:hover, :focus, :nth-child, ...): fail closed */
+                return 0;
             }
         } else if (c == '[') {
-            i++;
-            while (i < end && sel[i] != ']') i++;
-            if (i < end) i++;
-            matched_any = 1;
+            /* Attribute selectors require element attrs not passed here: fail closed */
+            return 0;
         } else if (xc_is_ident(c)) {
             size_t tok_s = i;
             while (i < end && xc_is_ident(sel[i])) i++;
@@ -374,6 +404,15 @@ static int xc_selector_matches(
         }
     }
     return matched_any;
+}
+
+static int xc_selector_matches(
+    const uint8_t *sel, size_t sel_len,
+    const uint8_t *tag, size_t tag_n,
+    const uint8_t *elem_id, size_t id_n,
+    const uint8_t *classes, size_t cls_n
+) {
+    return xc_match_compound(sel, 0u, sel_len, tag, tag_n, elem_id, id_n, classes, cls_n, 0);
 }
 
 static size_t xc_find_matching_brace(const uint8_t *s, size_t n, size_t open_pos) {
@@ -407,10 +446,14 @@ typedef struct {
     size_t n_decls;
     size_t cap_decls;
     size_t next_order;
+    uint8_t truncated;
 } xc_sheet;
 
 static int xc_add_decl(xc_sheet *sh, size_t prop_off, size_t prop_len, size_t val_off, size_t val_len, uint32_t spec, uint8_t important) {
-    if (sh->n_decls >= XC_MAX_DECLS) return 0;
+    if (sh->n_decls >= XC_MAX_DECLS) {
+        sh->truncated = 1u;
+        return 0;
+    }
     if (sh->n_decls == sh->cap_decls) {
         size_t cap = sh->cap_decls ? sh->cap_decls * 2u : 64u;
         if (cap > XC_MAX_DECLS) cap = XC_MAX_DECLS;
@@ -430,8 +473,48 @@ static int xc_add_decl(xc_sheet *sh, size_t prop_off, size_t prop_len, size_t va
     return 1;
 }
 
-static int xc_add_rule(xc_sheet *sh, size_t sel_off, size_t sel_len, uint32_t spec, size_t decl_start, size_t decl_count) {
-    if (sh->n_rules >= XC_MAX_RULES) return 0;
+static uint32_t xc_fnv1a(const uint8_t *s, size_t n) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0u; i < n; i++) {
+        h ^= (uint32_t)s[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static uint32_t xc_fnv1a_ci(const uint8_t *s, size_t n) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0u; i < n; i++) {
+        h ^= (uint32_t)xc_lower(s[i]);
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static void xc_classify_sel(const uint8_t *s, size_t len, uint8_t *kind_out, uint32_t *hash_out) {
+    *kind_out = 0u;
+    *hash_out = 0u;
+    if (len == 0u) return;
+    if (s[0] == '.' && len > 1u) {
+        for (size_t i = 1u; i < len; i++) if (!xc_is_ident(s[i])) return;
+        *kind_out = 2u;
+        *hash_out = xc_fnv1a(s + 1u, len - 1u);
+    } else if (s[0] == '#' && len > 1u) {
+        for (size_t i = 1u; i < len; i++) if (!xc_is_ident(s[i])) return;
+        *kind_out = 3u;
+        *hash_out = xc_fnv1a(s + 1u, len - 1u);
+    } else if (xc_is_ident(s[0])) {
+        for (size_t i = 1u; i < len; i++) if (!xc_is_ident(s[i])) return;
+        *kind_out = 1u;
+        *hash_out = xc_fnv1a_ci(s, len);
+    }
+}
+
+static int xc_add_rule(xc_sheet *sh, const uint8_t *buf, size_t sel_off, size_t sel_len, uint32_t spec, size_t decl_start, size_t decl_count) {
+    if (sh->n_rules >= XC_MAX_RULES) {
+        sh->truncated = 1u;
+        return 0;
+    }
     if (sh->n_rules == sh->cap_rules) {
         size_t cap = sh->cap_rules ? sh->cap_rules * 2u : 32u;
         if (cap > XC_MAX_RULES) cap = XC_MAX_RULES;
@@ -447,10 +530,11 @@ static int xc_add_rule(xc_sheet *sh, size_t sel_off, size_t sel_len, uint32_t sp
     r->order = sh->n_rules - 1u;
     r->decl_start = decl_start;
     r->decl_count = decl_count;
+    xc_classify_sel(buf + sel_off, sel_len, &r->sel_kind, &r->sel_hash);
     return 1;
 }
 
-static void xc_parse_declarations(const uint8_t *s, size_t start, size_t end, uint32_t spec, xc_sheet *sh) {
+static int xc_parse_declarations(const uint8_t *s, size_t start, size_t end, uint32_t spec, xc_sheet *sh) {
     size_t i = start;
     while (i < end) {
         size_t item_s = i;
@@ -503,8 +587,9 @@ static void xc_parse_declarations(const uint8_t *s, size_t start, size_t end, ui
             }
         }
         if (v_len == 0u) continue;
-        if (!xc_add_decl(sh, p_off, p_len, v_off, v_len, spec, important)) return;
+        if (!xc_add_decl(sh, p_off, p_len, v_off, v_len, spec, important)) return 0;
     }
+    return 1;
 }
 
 static int xc_parse_sheet(const uint8_t *s, size_t n, xc_sheet *sh) {
@@ -537,7 +622,29 @@ static int xc_parse_sheet(const uint8_t *s, size_t n, xc_sheet *sh) {
         }
 
         size_t sel_start = i;
-        while (i < n && s[i] != '{' && s[i] != '}') i++;
+        uint8_t sel_q = 0u;
+        int sel_brk = 0;
+        int sel_par = 0;
+        while (i < n) {
+            uint8_t c = s[i];
+            if (sel_q != 0u) {
+                if (c == '\\' && i + 1u < n) { i += 2u; continue; }
+                if (c == sel_q) sel_q = 0u;
+            } else if (c == '"' || c == '\'') {
+                sel_q = c;
+            } else if (c == '[') {
+                sel_brk++;
+            } else if (c == ']' && sel_brk > 0) {
+                sel_brk--;
+            } else if (c == '(') {
+                sel_par++;
+            } else if (c == ')' && sel_par > 0) {
+                sel_par--;
+            } else if (sel_brk == 0 && sel_par == 0 && (c == '{' || c == '}')) {
+                break;
+            }
+            i++;
+        }
         if (i >= n) break;
         if (s[i] == '}') { i++; continue; }
 
@@ -549,15 +656,27 @@ static int xc_parse_sheet(const uint8_t *s, size_t n, xc_sheet *sh) {
         size_t p = sel_start;
         while (p < sel_end) {
             size_t part_s = p;
+            uint8_t quote = 0u;
             int paren = 0;
             int brk = 0;
             while (p < sel_end) {
                 uint8_t c = s[p];
-                if (c == '(') paren++;
-                else if (c == ')' && paren > 0) paren--;
-                else if (c == '[') brk++;
-                else if (c == ']' && brk > 0) brk--;
-                else if (c == ',' && paren == 0 && brk == 0) break;
+                if (quote != 0u) {
+                    if (c == '\\' && p + 1u < sel_end) { p += 2u; continue; }
+                    if (c == quote) quote = 0u;
+                } else if (c == '"' || c == '\'') {
+                    quote = c;
+                } else if (c == '(') {
+                    paren++;
+                } else if (c == ')' && paren > 0) {
+                    paren--;
+                } else if (c == '[') {
+                    brk++;
+                } else if (c == ']' && brk > 0) {
+                    brk--;
+                } else if (c == ',' && paren == 0 && brk == 0) {
+                    break;
+                }
                 p++;
             }
             size_t part_e = p;
@@ -573,9 +692,13 @@ static int xc_parse_sheet(const uint8_t *s, size_t n, xc_sheet *sh) {
             uint32_t spec = xc_pack_spec(ids, cls, tags);
 
             size_t d_start = sh->n_decls;
-            xc_parse_declarations(s, body_open + 1u, body_close, spec, sh);
+            if (!xc_parse_declarations(s, body_open + 1u, body_close, spec, sh)) {
+                sh->n_decls = d_start;
+                return 0;
+            }
             size_t d_count = sh->n_decls - d_start;
-            if (!xc_add_rule(sh, so, sl, spec, d_start, d_count)) {
+            if (!xc_add_rule(sh, s, so, sl, spec, d_start, d_count)) {
+                sh->n_decls = d_start;
                 return 0;
             }
         }
@@ -1557,33 +1680,84 @@ XENO_KERNEL_API size_t xl_css_parse_rules(const uint8_t *css, size_t n, uint8_t 
     return written;
 }
 
-XENO_KERNEL_API size_t xl_css_extract_vars(const uint8_t *css, size_t n, uint8_t *out, size_t out_cap) {
-    if (!css || !out || n == 0u || out_cap == 0u || n > XC_MAX_INPUT) return 0u;
+struct xl_css_sheet {
     xc_buf clean;
-    if (!xc_strip_comments(css, n, &clean)) { free(clean.p); return 0u; }
     xc_sheet sh;
-    if (!xc_parse_sheet(clean.p, clean.n, &sh)) {
-        xc_sheet_free(&sh);
-        free(clean.p);
-        return 0u;
+    xc_varmap root_vm;
+};
+
+XENO_KERNEL_API xl_css_sheet *xl_css_parse_sheet(const uint8_t *css, size_t n) {
+    if (!css || n == 0u || n > XC_MAX_INPUT) return NULL;
+    xl_css_sheet *sheet = (xl_css_sheet *)calloc(1u, sizeof(xl_css_sheet));
+    if (!sheet) return NULL;
+    if (!xc_strip_comments(css, n, &sheet->clean)) {
+        free(sheet->clean.p);
+        free(sheet);
+        return NULL;
     }
+    if (!xc_parse_sheet(sheet->clean.p, sheet->clean.n, &sheet->sh)) {
+        xc_sheet_free(&sheet->sh);
+        free(sheet->clean.p);
+        free(sheet);
+        return NULL;
+    }
+    sheet->root_vm.count = 0u;
+    for (size_t i = 0u; i < sheet->sh.n_rules; i++) {
+        const xc_rule *r = &sheet->sh.rules[i];
+        if (!xc_is_root_selector(sheet->clean.p + r->sel_off, r->sel_len)) continue;
+        for (size_t j = 0u; j < r->decl_count; j++) {
+            const xc_decl *d = &sheet->sh.decls[r->decl_start + j];
+            if (xc_is_custom_prop(sheet->clean.p + d->prop_off, d->prop_len)) {
+                xc_varmap_set(
+                    &sheet->root_vm,
+                    sheet->clean.p + d->prop_off, d->prop_len,
+                    sheet->clean.p + d->val_off, d->val_len,
+                    d->spec, d->order, d->important,
+                    1u
+                );
+            }
+        }
+    }
+    return sheet;
+}
+
+XENO_KERNEL_API void xl_css_free_sheet(xl_css_sheet *sheet) {
+    if (!sheet) return;
+    xc_sheet_free(&sheet->sh);
+    free(sheet->clean.p);
+    free(sheet);
+}
+
+XENO_KERNEL_API int xl_css_sheet_truncated(const xl_css_sheet *sheet) {
+    if (!sheet) return 0;
+    return sheet->sh.truncated ? 1 : 0;
+}
+
+XENO_KERNEL_API size_t xl_css_sheet_extract_vars(
+    const xl_css_sheet *sheet,
+    uint8_t *out,
+    size_t out_cap
+) {
+    if (!sheet || !out || out_cap == 0u) return 0u;
 
     xc_varmap vm;
     vm.count = 0u;
-    for (size_t i = 0u; i < sh.n_rules; i++) {
-        const xc_rule *r = &sh.rules[i];
-        int is_root = xc_is_root_selector(clean.p + r->sel_off, r->sel_len);
-        int is_univ = (r->sel_len == 1u && clean.p[r->sel_off] == '*');
-        int is_html = xc_eq_ci_s(clean.p + r->sel_off, r->sel_len, "html") ||
-                      xc_eq_ci_s(clean.p + r->sel_off, r->sel_len, "body");
+    const xc_sheet *sh = &sheet->sh;
+    const uint8_t *cp = sheet->clean.p;
+    for (size_t i = 0u; i < sh->n_rules; i++) {
+        const xc_rule *r = &sh->rules[i];
+        int is_root = xc_is_root_selector(cp + r->sel_off, r->sel_len);
+        int is_univ = (r->sel_len == 1u && cp[r->sel_off] == '*');
+        int is_html = xc_eq_ci_s(cp + r->sel_off, r->sel_len, "html") ||
+                      xc_eq_ci_s(cp + r->sel_off, r->sel_len, "body");
         if (!is_root && !is_univ && !is_html) continue;
         for (size_t j = 0u; j < r->decl_count; j++) {
-            const xc_decl *d = &sh.decls[r->decl_start + j];
-            if (xc_is_custom_prop(clean.p + d->prop_off, d->prop_len)) {
+            const xc_decl *d = &sh->decls[r->decl_start + j];
+            if (xc_is_custom_prop(cp + d->prop_off, d->prop_len)) {
                 xc_varmap_set(
                     &vm,
-                    clean.p + d->prop_off, d->prop_len,
-                    clean.p + d->val_off, d->val_len,
+                    cp + d->prop_off, d->prop_len,
+                    cp + d->val_off, d->val_len,
                     d->spec, d->order, d->important,
                     is_root ? 1u : 0u
                 );
@@ -1606,8 +1780,15 @@ XENO_KERNEL_API size_t xl_css_extract_vars(const uint8_t *css, size_t n, uint8_t
         written = dump.n;
     }
     free(dump.p);
-    xc_sheet_free(&sh);
-    free(clean.p);
+    return written;
+}
+
+XENO_KERNEL_API size_t xl_css_extract_vars(const uint8_t *css, size_t n, uint8_t *out, size_t out_cap) {
+    if (!css || !out || n == 0u || out_cap == 0u || n > XC_MAX_INPUT) return 0u;
+    xl_css_sheet *sheet = xl_css_parse_sheet(css, n);
+    if (!sheet) return 0u;
+    size_t written = xl_css_sheet_extract_vars(sheet, out, out_cap);
+    xl_css_free_sheet(sheet);
     return written;
 }
 
@@ -1879,16 +2060,51 @@ static int xc_compound_matches_full(
             matched_any = 1;
         } else if (c == ':') {
             i++;
-            if (i < sel_len && sel[i] == ':') i++;
+            if (i >= sel_len) return 0;
+            if (sel[i] == ':') return 0;
+            size_t ps = i;
             while (i < sel_len && xc_is_ident(sel[i])) i++;
-            if (i < sel_len && sel[i] == '(') {
+            size_t pl = i - ps;
+            if (pl == 0u) return 0;
+            if (xc_eq_ci_s(sel + ps, pl, "not") && i < sel_len && sel[i] == '(') {
+                size_t arg_s = i + 1u;
                 int pd = 1;
+                uint8_t q = 0u;
                 i++;
                 while (i < sel_len && pd > 0) {
-                    if (sel[i] == '(') pd++;
-                    else if (sel[i] == ')') pd--;
+                    uint8_t ch = sel[i];
+                    if (q != 0u) {
+                        if (ch == '\\' && i + 1u < sel_len) { i += 2u; continue; }
+                        if (ch == q) q = 0u;
+                    } else if (ch == '"' || ch == '\'') {
+                        q = ch;
+                    } else if (ch == '(') {
+                        pd++;
+                    } else if (ch == ')') {
+                        pd--;
+                        if (pd == 0) break;
+                    }
                     i++;
                 }
+                if (pd != 0 || i >= sel_len || sel[i] != ')') return 0;
+                size_t arg_l = i - arg_s;
+                i++;
+                size_t ao = arg_s, al = arg_l;
+                xc_trim(sel, &ao, &al);
+                if (al == 0u) return 0;
+                for (size_t k = ao; k < ao + al; k++) {
+                    uint8_t ch = sel[k];
+                    if (xc_is_space(ch) || ch == '>' || ch == '+' || ch == '~' ||
+                        ch == '[' || ch == ']' || ch == ':' || ch == ',') {
+                        return 0;
+                    }
+                }
+                if (xc_match_compound(sel, ao, al, tag, tag_n, elem_id, id_n, classes, cls_n, 1)) {
+                    return 0;
+                }
+                matched_any = 1;
+            } else {
+                return 0;
             }
         } else if (c == '[') {
             i++;
@@ -2010,7 +2226,6 @@ static int xc_selector_matches_ex(
             while (i < len && xc_is_space(s[i])) i++;
             if (i >= len) return 0;
         } else if (s[i] == '+' || s[i] == '~') {
-            /* Unsupported sibling combinators in strict mode */
             return 0;
         } else if (saw_ws && n_parts > 0u) {
             pending_comb = ' ';
@@ -2072,7 +2287,6 @@ static int xc_selector_matches_ex(
         xc_trim(ancestor_path, &seg_o, &seg_ln);
         if (seg_ln > 0u) {
             if (n_anc >= XC_MAX_ANC_SEGS) {
-                /* Keep most-recent ancestors by shifting window left by 1 */
                 memmove(anc_p, anc_p + 1, (XC_MAX_ANC_SEGS - 1u) * sizeof(anc_p[0]));
                 memmove(anc_l, anc_l + 1, (XC_MAX_ANC_SEGS - 1u) * sizeof(anc_l[0]));
                 n_anc = XC_MAX_ANC_SEGS - 1u;
@@ -2117,9 +2331,8 @@ static int xc_selector_matches_ex(
     return 0;
 }
 
-static size_t xc_match_style_internal(
-    const uint8_t *css,
-    size_t css_n,
+static size_t xc_match_sheet_internal(
+    const xl_css_sheet *sheet,
     const uint8_t *tag,
     size_t tag_n,
     const uint8_t *elem_id,
@@ -2134,53 +2347,64 @@ static size_t xc_match_style_internal(
     uint8_t *out,
     size_t out_cap
 ) {
-    if (!css || !out || css_n == 0u || out_cap == 0u || css_n > XC_MAX_INPUT) return 0u;
-    xc_buf clean;
-    if (!xc_strip_comments(css, css_n, &clean)) { free(clean.p); return 0u; }
-    xc_sheet sh;
-    if (!xc_parse_sheet(clean.p, clean.n, &sh)) {
-        xc_sheet_free(&sh);
-        free(clean.p);
-        return 0u;
-    }
+    if (!sheet || !out || out_cap == 0u) return 0u;
 
-    /* 1. Collect :root / * custom properties first, then matching element overrides */
-    xc_varmap vm;
-    vm.count = 0u;
+    /* 1. Start from pre-extracted :root custom properties, then apply matching rules */
+    xc_varmap vm = sheet->root_vm;
     xc_decl_list raw_dl = {NULL, 0u, 0u};
     xc_decl_list final_dl = {NULL, 0u, 0u};
     int ok = 1;
+    const xc_sheet *sh = &sheet->sh;
+    const uint8_t *cp = sheet->clean.p;
 
-    for (size_t i = 0u; i < sh.n_rules && ok; i++) {
-        const xc_rule *r = &sh.rules[i];
-        int is_root = xc_is_root_selector(clean.p + r->sel_off, r->sel_len);
+    uint32_t tag_hash = (tag && tag_n > 0u) ? xc_fnv1a_ci(tag, tag_n) : 0u;
+    uint32_t id_hash = (elem_id && id_n > 0u) ? xc_fnv1a(elem_id, id_n) : 0u;
+    uint64_t cls_bloom = 0u;
+    if (classes && cls_n > 0u) {
+        size_t ci = 0u;
+        while (ci < cls_n) {
+            while (ci < cls_n && xc_is_space(classes[ci])) ci++;
+            size_t cs = ci;
+            while (ci < cls_n && !xc_is_space(classes[ci])) ci++;
+            if (ci > cs) {
+                uint32_t ch = xc_fnv1a(classes + cs, ci - cs);
+                cls_bloom |= (1ULL << (ch & 63u));
+            }
+        }
+    }
+
+    for (size_t i = 0u; i < sh->n_rules && ok; i++) {
+        const xc_rule *r = &sh->rules[i];
+        if (r->sel_kind == 1u && (!tag || tag_n == 0u || r->sel_hash != tag_hash)) continue;
+        if (r->sel_kind == 2u && (cls_bloom & (1ULL << (r->sel_hash & 63u))) == 0u) continue;
+        if (r->sel_kind == 3u && (!elem_id || id_n == 0u || r->sel_hash != id_hash)) continue;
         int matches = use_ex
             ? xc_selector_matches_ex(
-                clean.p + r->sel_off, r->sel_len,
+                cp + r->sel_off, r->sel_len,
                 tag, tag_n, elem_id, id_n, classes, cls_n,
                 ancestor_path, anc_n, attrs, attrs_n
               )
             : xc_selector_matches(
-                clean.p + r->sel_off, r->sel_len,
+                cp + r->sel_off, r->sel_len,
                 tag, tag_n, elem_id, id_n, classes, cls_n
               );
-        if (!is_root && !matches) continue;
+        if (!matches) continue;
 
         for (size_t j = 0u; j < r->decl_count && ok; j++) {
-            const xc_decl *d = &sh.decls[r->decl_start + j];
-            if (xc_is_custom_prop(clean.p + d->prop_off, d->prop_len)) {
+            const xc_decl *d = &sh->decls[r->decl_start + j];
+            if (xc_is_custom_prop(cp + d->prop_off, d->prop_len)) {
                 xc_varmap_set(
                     &vm,
-                    clean.p + d->prop_off, d->prop_len,
-                    clean.p + d->val_off, d->val_len,
+                    cp + d->prop_off, d->prop_len,
+                    cp + d->val_off, d->val_len,
                     d->spec, d->order, d->important,
-                    (is_root && !matches) ? 1u : 0u
+                    0u
                 );
-            } else if (matches) {
+            } else {
                 ok = ok && xc_decl_list_upsert(
                     &raw_dl,
-                    clean.p + d->prop_off, d->prop_len,
-                    clean.p + d->val_off, d->val_len,
+                    cp + d->prop_off, d->prop_len,
+                    cp + d->val_off, d->val_len,
                     d->spec, d->order, d->important, 0
                 );
             }
@@ -2218,9 +2442,45 @@ static size_t xc_match_style_internal(
     free(dump.p);
     xc_decl_list_free(&raw_dl);
     xc_decl_list_free(&final_dl);
-    xc_sheet_free(&sh);
-    free(clean.p);
     return written;
+}
+
+XENO_KERNEL_API size_t xl_css_match_sheet(
+    const xl_css_sheet *sheet,
+    const uint8_t *tag,
+    size_t tag_n,
+    const uint8_t *elem_id,
+    size_t id_n,
+    const uint8_t *classes,
+    size_t cls_n,
+    uint8_t *out,
+    size_t out_cap
+) {
+    return xc_match_sheet_internal(
+        sheet, tag, tag_n, elem_id, id_n, classes, cls_n,
+        NULL, 0u, NULL, 0u, 0, out, out_cap
+    );
+}
+
+XENO_KERNEL_API size_t xl_css_match_sheet_ex(
+    const xl_css_sheet *sheet,
+    const uint8_t *tag,
+    size_t tag_n,
+    const uint8_t *elem_id,
+    size_t id_n,
+    const uint8_t *classes,
+    size_t cls_n,
+    const uint8_t *ancestor_path,
+    size_t anc_n,
+    const uint8_t *attrs,
+    size_t attrs_n,
+    uint8_t *out,
+    size_t out_cap
+) {
+    return xc_match_sheet_internal(
+        sheet, tag, tag_n, elem_id, id_n, classes, cls_n,
+        ancestor_path, anc_n, attrs, attrs_n, 1, out, out_cap
+    );
 }
 
 XENO_KERNEL_API size_t xl_css_match_style(
@@ -2235,10 +2495,12 @@ XENO_KERNEL_API size_t xl_css_match_style(
     uint8_t *out,
     size_t out_cap
 ) {
-    return xc_match_style_internal(
-        css, css_n, tag, tag_n, elem_id, id_n, classes, cls_n,
-        NULL, 0u, NULL, 0u, 0, out, out_cap
-    );
+    if (!css || !out || css_n == 0u || out_cap == 0u || css_n > XC_MAX_INPUT) return 0u;
+    xl_css_sheet *sheet = xl_css_parse_sheet(css, css_n);
+    if (!sheet) return 0u;
+    size_t written = xl_css_match_sheet(sheet, tag, tag_n, elem_id, id_n, classes, cls_n, out, out_cap);
+    xl_css_free_sheet(sheet);
+    return written;
 }
 
 XENO_KERNEL_API size_t xl_css_match_style_ex(
@@ -2257,10 +2519,15 @@ XENO_KERNEL_API size_t xl_css_match_style_ex(
     uint8_t *out,
     size_t out_cap
 ) {
-    return xc_match_style_internal(
-        css, css_n, tag, tag_n, elem_id, id_n, classes, cls_n,
-        ancestor_path, anc_n, attrs, attrs_n, 1, out, out_cap
+    if (!css || !out || css_n == 0u || out_cap == 0u || css_n > XC_MAX_INPUT) return 0u;
+    xl_css_sheet *sheet = xl_css_parse_sheet(css, css_n);
+    if (!sheet) return 0u;
+    size_t written = xl_css_match_sheet_ex(
+        sheet, tag, tag_n, elem_id, id_n, classes, cls_n,
+        ancestor_path, anc_n, attrs, attrs_n, out, out_cap
     );
+    xl_css_free_sheet(sheet);
+    return written;
 }
 
 /* =========================================================================

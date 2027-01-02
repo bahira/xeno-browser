@@ -7872,7 +7872,7 @@ def _run_unified_win32_host_sta(
             if not pw:
                 return
             try:
-                core.ExecuteScriptAsync(build_autofill_login_js(it["username"], pw))
+                core.ExecuteScriptAsync(build_autofill_login_js(it["username"], pw, it["origin"]))
                 d.Close()
             except Exception as exc:
                 MessageBox.Show(str(exc), "XENO Password Vault", MessageBoxButtons.OK, MessageBoxIcon.Warning)

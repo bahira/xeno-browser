@@ -191,11 +191,11 @@ def test_paint_text_basic_scale_clamp_and_alpha():
     cnt_s8 = _count_color(fb_s99, (255, 255, 255, 255))
     assert cnt_s8 == cnt_s1 * 64
 
-    # Translucent alpha blend onto black background
+    # Translucent alpha blend onto transparent background (Porter-Duff source-over)
     fb_a = bytearray(20 * 20 * 4)
     fb_a_buf = (ctypes.c_char * len(fb_a)).from_buffer(fb_a)
     assert int(lib.xl_paint_text(fb_a_buf, 20, 20, 0.0, 0.0, b"H", 1, 0x80FFFFFF, 1)) == 1
-    assert _count_color(fb_a, (128, 128, 128, 255)) > 0
+    assert _count_color(fb_a, (128, 128, 128, 128)) > 0
 
 
 def test_paint_text_newlines_clipping_and_invalid_inputs():
@@ -227,10 +227,10 @@ def test_paint_border_non_overlapping_and_clipping():
 
     assert int(lib.xl_paint_border(fbuf, w, h, 2.0, 2.0, 10.0, 10.0, 2.0, 0x80FFFFFF)) == 1
     # Corners must NOT double-blend (should be 128, not ~192)
-    assert _px(fb, w, 2, 2) == (128, 128, 128, 255)
-    assert _px(fb, w, 11, 2) == (128, 128, 128, 255)
-    assert _px(fb, w, 2, 11) == (128, 128, 128, 255)
-    assert _px(fb, w, 11, 11) == (128, 128, 128, 255)
+    assert _px(fb, w, 2, 2) == (128, 128, 128, 128)
+    assert _px(fb, w, 11, 2) == (128, 128, 128, 128)
+    assert _px(fb, w, 2, 11) == (128, 128, 128, 128)
+    assert _px(fb, w, 11, 11) == (128, 128, 128, 128)
     # Interior remains untouched
     assert _px(fb, w, 6, 6) == (0, 0, 0, 0)
 

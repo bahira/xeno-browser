@@ -76,10 +76,14 @@ def test_generate_strong_password():
 
 
 def test_build_autofill_login_js_escapes_safely():
-    js = build_autofill_login_js('u"\\</script>', "p'\"\\</script>")
+    js = build_autofill_login_js('u"\\</script>', "p'\"\\</script>", "https://example.com/login")
     assert "</script>" not in js
     assert "\\u003c/script>" in js
     assert "HTMLInputElement.prototype" in js
+    assert "window.location.origin !== expected" in js
+    assert '"https://example.com"' in js
+    with pytest.raises(ValueError):
+        build_autofill_login_js("u", "p", "")
 
 
 def test_native_host_password_vault_wiring():

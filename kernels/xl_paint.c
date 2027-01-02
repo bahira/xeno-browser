@@ -11,6 +11,7 @@
  *   - 8x8 bitmap glyph rasterizer with horizontal run coalescing & clipping.
  * ========================================================================= */
 
+#include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -33,7 +34,34 @@ static int xp_valid_fb(const uint8_t *fb, uint32_t fb_w, uint32_t fb_h) {
 }
 
 static int xp_is_finite_f(float v) {
-    return (v == v) && (v <= 1e30f) && (v >= -1e30f);
+    return isfinite(v) ? 1 : 0;
+}
+
+static int xp_clamp_box_d(
+    double dx0, double dy0, double dw, double dh,
+    uint32_t fb_w, uint32_t fb_h,
+    int32_t *x0, int32_t *y0, int32_t *x1, int32_t *y1
+) {
+    if (!isfinite(dx0) || !isfinite(dy0) || !isfinite(dw) || !isfinite(dh)) return 0;
+    if (!(dw > 0.0) || !(dh > 0.0)) return 0;
+    double dx1 = dx0 + dw;
+    double dy1 = dy0 + dh;
+    if (!isfinite(dx1) || !isfinite(dy1)) return 0;
+    if (dx0 < 0.0) dx0 = 0.0;
+    if (dy0 < 0.0) dy0 = 0.0;
+    if (dx1 > (double)fb_w) dx1 = (double)fb_w;
+    if (dy1 > (double)fb_h) dy1 = (double)fb_h;
+    if (!(dx1 > dx0) || !(dy1 > dy0)) return 0;
+    *x0 = (int32_t)(dx0 + 0.5);
+    *y0 = (int32_t)(dy0 + 0.5);
+    *x1 = (int32_t)(dx1 + 0.5);
+    *y1 = (int32_t)(dy1 + 0.5);
+    if (*x0 < 0) *x0 = 0;
+    if (*y0 < 0) *y0 = 0;
+    if (*x1 > (int32_t)fb_w) *x1 = (int32_t)fb_w;
+    if (*y1 > (int32_t)fb_h) *y1 = (int32_t)fb_h;
+    if (*x0 >= *x1 || *y0 >= *y1) return 0;
+    return 1;
 }
 
 static int xp_clamp_box(
@@ -42,47 +70,7 @@ static int xp_clamp_box(
     int32_t *x0, int32_t *y0, int32_t *x1, int32_t *y1
 ) {
     if (!xp_is_finite_f(x) || !xp_is_finite_f(y) || !xp_is_finite_f(w) || !xp_is_finite_f(h)) return 0;
-    if (w <= 0.0f || h <= 0.0f) return 0;
-    double dx0 = (double)x;
-    double dy0 = (double)y;
-    double dx1 = dx0 + (double)w;
-    double dy1 = dy0 + (double)h;
-    if (dx0 < 0.0) dx0 = 0.0;
-    if (dy0 < 0.0) dy0 = 0.0;
-    if (dx1 > (double)fb_w) dx1 = (double)fb_w;
-    if (dy1 > (double)fb_h) dy1 = (double)fb_h;
-    if (!(dx1 > dx0) || !(dy1 > dy0)) return 0;
-    *x0 = (int32_t)dx0;
-    *y0 = (int32_t)dy0;
-    *x1 = (int32_t)(dx1 + 0.5);
-    *y1 = (int32_t)(dy1 + 0.5);
-    if (*x1 > (int32_t)fb_w) *x1 = (int32_t)fb_w;
-    if (*y1 > (int32_t)fb_h) *y1 = (int32_t)fb_h;
-    if (*x0 >= *x1 || *y0 >= *y1) return 0;
-    return 1;
-}
-
-static int xp_clamp_box_d(
-    double dx0, double dy0, double dw, double dh,
-    uint32_t fb_w, uint32_t fb_h,
-    int32_t *x0, int32_t *y0, int32_t *x1, int32_t *y1
-) {
-    if (!(dw > 0.0) || !(dh > 0.0)) return 0;
-    double dx1 = dx0 + dw;
-    double dy1 = dy0 + dh;
-    if (dx0 < 0.0) dx0 = 0.0;
-    if (dy0 < 0.0) dy0 = 0.0;
-    if (dx1 > (double)fb_w) dx1 = (double)fb_w;
-    if (dy1 > (double)fb_h) dy1 = (double)fb_h;
-    if (!(dx1 > dx0) || !(dy1 > dy0)) return 0;
-    *x0 = (int32_t)dx0;
-    *y0 = (int32_t)dy0;
-    *x1 = (int32_t)(dx1 + 0.5);
-    *y1 = (int32_t)(dy1 + 0.5);
-    if (*x1 > (int32_t)fb_w) *x1 = (int32_t)fb_w;
-    if (*y1 > (int32_t)fb_h) *y1 = (int32_t)fb_h;
-    if (*x0 >= *x1 || *y0 >= *y1) return 0;
-    return 1;
+    return xp_clamp_box_d((double)x, (double)y, (double)w, (double)h, fb_w, fb_h, x0, y0, x1, y1);
 }
 
 static void xp_fill_span(
@@ -105,37 +93,38 @@ static void xp_fill_span(
             row += 4;
         }
     } else {
+        /* Porter-Duff source-over onto premultiplied RGBA8 destination */
         for (; px + 4 <= span; px += 4) {
             row[0]  = xp_div255(sra + (uint32_t)row[0]  * ia);
             row[1]  = xp_div255(sga + (uint32_t)row[1]  * ia);
             row[2]  = xp_div255(sba + (uint32_t)row[2]  * ia);
-            row[3]  = 255u;
+            row[3]  = (uint8_t)(a + xp_div255((uint32_t)row[3]  * ia));
             row[4]  = xp_div255(sra + (uint32_t)row[4]  * ia);
             row[5]  = xp_div255(sga + (uint32_t)row[5]  * ia);
             row[6]  = xp_div255(sba + (uint32_t)row[6]  * ia);
-            row[7]  = 255u;
+            row[7]  = (uint8_t)(a + xp_div255((uint32_t)row[7]  * ia));
             row[8]  = xp_div255(sra + (uint32_t)row[8]  * ia);
             row[9]  = xp_div255(sga + (uint32_t)row[9]  * ia);
             row[10] = xp_div255(sba + (uint32_t)row[10] * ia);
-            row[11] = 255u;
+            row[11] = (uint8_t)(a + xp_div255((uint32_t)row[11] * ia));
             row[12] = xp_div255(sra + (uint32_t)row[12] * ia);
             row[13] = xp_div255(sga + (uint32_t)row[13] * ia);
             row[14] = xp_div255(sba + (uint32_t)row[14] * ia);
-            row[15] = 255u;
+            row[15] = (uint8_t)(a + xp_div255((uint32_t)row[15] * ia));
             row += 16;
         }
         for (; px < span; px++) {
             row[0] = xp_div255(sra + (uint32_t)row[0] * ia);
             row[1] = xp_div255(sga + (uint32_t)row[1] * ia);
             row[2] = xp_div255(sba + (uint32_t)row[2] * ia);
-            row[3] = 255u;
+            row[3] = (uint8_t)(a + xp_div255((uint32_t)row[3] * ia));
             row += 4;
         }
     }
 }
 
 static void xp_prep_color(
-    uint32_t c,
+    uint32_t c, /* 0xAARRGGBB */
     uint32_t *packed, uint32_t *a, uint32_t *ia,
     uint32_t *sra, uint32_t *sga, uint32_t *sba
 ) {
@@ -192,11 +181,11 @@ static int xp_paint_boxes_impl(
     const float *y,
     const float *w,
     const float *h,
-    const uint32_t *rgba,
+    const uint32_t *argb,
     size_t n_boxes,
     int32_t cx0, int32_t cy0, int32_t cx1, int32_t cy1
 ) {
-    if (!xp_valid_fb(fb, fb_w, fb_h) || !x || !y || !w || !h || !rgba) return 0;
+    if (!xp_valid_fb(fb, fb_w, fb_h) || !x || !y || !w || !h || !argb) return 0;
     if (cx0 >= cx1 || cy0 >= cy1) return 0;
 
     int painted = 0;
@@ -209,7 +198,7 @@ static int xp_paint_boxes_impl(
         if (y1 > cy1) y1 = cy1;
         if (x0 >= x1 || y0 >= y1) continue;
         uint32_t packed, a, ia, sra, sga, sba;
-        xp_prep_color(rgba[b], &packed, &a, &ia, &sra, &sga, &sba);
+        xp_prep_color(argb[b], &packed, &a, &ia, &sra, &sga, &sba);
         if (a == 0u) continue;
         int32_t span = x1 - x0;
         for (int32_t py = y0; py < y1; py++) {
@@ -229,11 +218,11 @@ XENO_KERNEL_API int xl_paint_boxes(
     const float *y,
     const float *w,
     const float *h,
-    const uint32_t *rgba,
+    const uint32_t *argb,
     size_t n_boxes
 ) {
     return xp_paint_boxes_impl(
-        fb, fb_w, fb_h, x, y, w, h, rgba, n_boxes,
+        fb, fb_w, fb_h, x, y, w, h, argb, n_boxes,
         0, 0, (int32_t)fb_w, (int32_t)fb_h
     );
 }
@@ -269,7 +258,7 @@ static size_t xp_paint_text_impl(
     float y,
     const uint8_t *text,
     size_t len,
-    uint32_t rgba,
+    uint32_t argb,
     uint32_t scale,
     int32_t cx0, int32_t cy0, int32_t cx1, int32_t cy1
 ) {
@@ -278,7 +267,7 @@ static size_t xp_paint_text_impl(
     if (cx0 >= cx1 || cy0 >= cy1) return 0u;
 
     uint32_t packed, a, ia, sra, sga, sba;
-    xp_prep_color(rgba, &packed, &a, &ia, &sra, &sga, &sba);
+    xp_prep_color(argb, &packed, &a, &ia, &sra, &sga, &sba);
     if (a == 0u) return 0u;
 
     if (scale == 0u) scale = 1u;
@@ -417,7 +406,7 @@ XENO_KERNEL_API int xl_paint_border(
     float w,
     float h,
     float border_w,
-    uint32_t rgba
+    uint32_t argb
 ) {
     if (!xp_valid_fb(fb, fb_w, fb_h)) return 0;
     if (!xp_is_finite_f(x) || !xp_is_finite_f(y) || !xp_is_finite_f(w) ||
@@ -425,7 +414,7 @@ XENO_KERNEL_API int xl_paint_border(
     if (w <= 0.0f || h <= 0.0f || border_w <= 0.0f) return 0;
 
     uint32_t packed, a, ia, sra, sga, sba;
-    xp_prep_color(rgba, &packed, &a, &ia, &sra, &sga, &sba);
+    xp_prep_color(argb, &packed, &a, &ia, &sra, &sga, &sba);
     if (a == 0u) return 0;
 
     double dx = (double)x;
@@ -465,14 +454,14 @@ XENO_KERNEL_API int xl_paint_rounded_rect(
     float w,
     float h,
     float radius,
-    uint32_t rgba
+    uint32_t argb
 ) {
     if (!xp_valid_fb(fb, fb_w, fb_h)) return 0;
     if (!xp_is_finite_f(x) || !xp_is_finite_f(y) || !xp_is_finite_f(w) || !xp_is_finite_f(h)) return 0;
     if (w <= 0.0f || h <= 0.0f) return 0;
 
     uint32_t packed, a, ia, sra, sga, sba;
-    xp_prep_color(rgba, &packed, &a, &ia, &sra, &sga, &sba);
+    xp_prep_color(argb, &packed, &a, &ia, &sra, &sga, &sba);
     if (a == 0u) return 0;
 
     double dx0 = (double)x;

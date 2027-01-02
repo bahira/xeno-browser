@@ -12,6 +12,7 @@ Inspired by XENO-2765 XPv4 out-of-core mmap architecture:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
 import math
@@ -19,15 +20,73 @@ import mmap
 import os
 import re
 import struct
+import sys
 import threading
 import zlib
-from typing import IO, Any, Dict, List, Optional, Tuple
+from typing import IO, Any, Dict, Iterator, List, Optional, Tuple
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
 
 logger = logging.getLogger(__name__)
 
-RECORD_MAGIC = b"XVM1"
-HEADER_STRUCT = struct.Struct("<4sIII32s")  # magic(4), url_len(4), blob_len(4), raw_bytes(4), sha256(32) = 48 bytes
+RECORD_MAGIC = b"XVM2"
+RECORD_MAGIC_V1 = b"XVM1"
+TRAILER_MAGIC = b"XVMC"
+HEADER_STRUCT = struct.Struct("<4sIII32sI")  # magic(4), url_len(4), blob_len(4), raw_bytes(4), sha256(32), hdr_crc32c(4) = 52 bytes
+HEADER_STRUCT_V1 = struct.Struct("<4sIII32s")  # legacy 48-byte XVM1 header
+TRAILER_STRUCT = struct.Struct("<4sI")  # magic(4), payload_crc32c(4) = 8 bytes
+MAX_URL_BYTES = 65536
 _TOK_RE = re.compile(r"[a-z0-9]{2,}")
+
+
+def _make_crc32c_table() -> Tuple[int, ...]:
+    poly = 0x82F63B78
+    tbl: List[int] = []
+    for i in range(256):
+        c = i
+        for _ in range(8):
+            c = (c >> 1) ^ poly if (c & 1) else (c >> 1)
+        tbl.append(c)
+    return tuple(tbl)
+
+
+_CRC32C_TABLE = _make_crc32c_table()
+
+
+def crc32c(data: bytes | bytearray | memoryview, init: int = 0) -> int:
+    """Pure-Python Castagnoli CRC32C."""
+    tbl = _CRC32C_TABLE
+    c = init ^ 0xFFFFFFFF
+    for b in data:
+        c = tbl[(c ^ b) & 0xFF] ^ (c >> 8)
+    return c ^ 0xFFFFFFFF
+
+
+@contextlib.contextmanager
+def _vault_file_lock(lock_path: str) -> Iterator[None]:
+    parent = os.path.dirname(os.path.abspath(lock_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        if sys.platform == "win32":
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if sys.platform == "win32":
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 def embed_text_64(text: str) -> Tuple[float, ...]:
@@ -65,6 +124,7 @@ MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024
 class XVMMmapVault:
     def __init__(self, vault_path: str, max_decompressed_bytes: int = MAX_DECOMPRESSED_BYTES) -> None:
         self.vault_path = vault_path
+        self.lock_path = vault_path + ".lock"
         self.max_decompressed_bytes = max(1, int(max_decompressed_bytes))
         parent = os.path.dirname(os.path.abspath(vault_path))
         if parent:
@@ -79,6 +139,8 @@ class XVMMmapVault:
         self._mapped_size = 0
         self._mmap_hits = 0
         self._sha256_verifies = 0
+        self._recovered_records = 0
+        self._skipped_corrupt = 0
         self._load_index()
 
     def _close_mmap(self) -> None:
@@ -98,40 +160,110 @@ class XVMMmapVault:
 
     def _remap(self) -> None:
         self._close_mmap()
-        if not os.path.isfile(self.vault_path):
+        try:
+            fh = open(self.vault_path, "rb")
+        except FileNotFoundError:
             return
-        sz = os.path.getsize(self.vault_path)
-        if sz == 0:
+        try:
+            st = os.fstat(fh.fileno())
+            if st.st_size <= 0:
+                fh.close()
+                return
+            mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
+            self._file = fh
+            self._mm = mm
+            self._mapped_size = st.st_size
+        except (ValueError, OSError):
+            try:
+                fh.close()
+            except OSError:
+                pass
+            self._file = None
+            self._mm = None
+            self._mapped_size = 0
+
+    def _load_index_locked(self) -> None:
+        self._index.clear()
+        self._skipped_corrupt = 0
+        self._recovered_records = 0
+        self._remap()
+        if self._mm is None:
             return
-        self._file = open(self.vault_path, "rb")
-        self._mm = mmap.mmap(self._file.fileno(), 0, access=mmap.ACCESS_READ)
-        self._mapped_size = sz
+        mm = self._mm
+        end = self._mapped_size
+        hdr_v2_sz = HEADER_STRUCT.size
+        hdr_v1_sz = HEADER_STRUCT_V1.size
+        tr_sz = TRAILER_STRUCT.size
+        pos = 0
+        mv = memoryview(mm)
+        try:
+            while pos < end:
+                if pos + 4 > end:
+                    break
+                magic = mv[pos : pos + 4].tobytes()
+                if magic == RECORD_MAGIC and pos + hdr_v2_sz <= end:
+                    _m, url_len, blob_len, raw_bytes, sha_b, hdr_crc = HEADER_STRUCT.unpack_from(mm, pos)
+                    calc_hdr_crc = crc32c(mv[pos : pos + 48])
+                    url_start = pos + hdr_v2_sz
+                    blob_start = url_start + url_len
+                    tr_start = blob_start + blob_len
+                    next_pos = tr_start + tr_sz
+                    valid = (
+                        calc_hdr_crc == hdr_crc
+                        and 0 < url_len <= MAX_URL_BYTES
+                        and blob_len <= MAX_DECOMPRESSED_BYTES * 2 + 1024
+                        and next_pos <= end
+                    )
+                    if valid:
+                        tr_magic, pay_crc = TRAILER_STRUCT.unpack_from(mm, tr_start)
+                        if tr_magic == TRAILER_MAGIC and crc32c(mv[url_start:tr_start]) == pay_crc:
+                            url = mv[url_start:blob_start].tobytes().decode("utf-8", errors="replace")
+                            self._index[url] = (blob_start, blob_len, raw_bytes, sha_b)
+                            if url not in self._sem_index:
+                                self._sem_index[url] = (url, embed_text_64(url))
+                            if self._skipped_corrupt > 0:
+                                self._recovered_records += 1
+                            pos = next_pos
+                            continue
+                    self._skipped_corrupt += 1
+                    logger.warning("Corrupt XVM2 vault record at offset %d in %s; resyncing", pos, self.vault_path)
+                    nxt = mm.find(RECORD_MAGIC, pos + 1)
+                    if nxt == -1:
+                        break
+                    pos = nxt
+                    continue
+
+                if magic == RECORD_MAGIC_V1 and pos + hdr_v1_sz <= end:
+                    _m, url_len, blob_len, raw_bytes, sha_b = HEADER_STRUCT_V1.unpack_from(mm, pos)
+                    url_start = pos + hdr_v1_sz
+                    blob_start = url_start + url_len
+                    next_pos = blob_start + blob_len
+                    if 0 < url_len <= MAX_URL_BYTES and blob_len <= MAX_DECOMPRESSED_BYTES * 2 + 1024 and next_pos <= end:
+                        url = mv[url_start:blob_start].tobytes().decode("utf-8", errors="replace")
+                        self._index[url] = (blob_start, blob_len, raw_bytes, sha_b)
+                        if url not in self._sem_index:
+                            self._sem_index[url] = (url, embed_text_64(url))
+                        pos = next_pos
+                        continue
+                    self._skipped_corrupt += 1
+                    nxt = mm.find(RECORD_MAGIC, pos + 1)
+                    if nxt == -1:
+                        break
+                    pos = nxt
+                    continue
+
+                self._skipped_corrupt += 1
+                logger.warning("Corrupt XVM vault record magic at offset %d in %s; resyncing", pos, self.vault_path)
+                nxt = mm.find(RECORD_MAGIC, pos + 1)
+                if nxt == -1:
+                    break
+                pos = nxt
+        finally:
+            mv.release()
 
     def _load_index(self) -> None:
-        with self._lock:
-            self._index.clear()
-            self._remap()
-            if self._mm is None:
-                return
-            pos = 0
-            end = self._mapped_size
-            hdr_sz = HEADER_STRUCT.size
-            while pos + hdr_sz <= end:
-                magic, url_len, blob_len, raw_bytes, sha_b = HEADER_STRUCT.unpack_from(self._mm, pos)
-                if magic != RECORD_MAGIC:
-                    logger.warning("Corrupt XVM vault record magic at offset %d in %s", pos, self.vault_path)
-                    break
-                url_start = pos + hdr_sz
-                blob_start = url_start + url_len
-                next_pos = blob_start + blob_len
-                if next_pos > end:
-                    logger.warning("Truncated XVM vault record at offset %d in %s", pos, self.vault_path)
-                    break
-                url = self._mm[url_start:blob_start].decode("utf-8", errors="replace")
-                self._index[url] = (blob_start, blob_len, raw_bytes, sha_b)
-                if url not in self._sem_index:
-                    self._sem_index[url] = (url, embed_text_64(url))
-                pos = next_pos
+        with self._lock, _vault_file_lock(self.lock_path):
+            self._load_index_locked()
 
     def contains(self, url: str) -> bool:
         with self._lock:
@@ -179,31 +311,86 @@ class XVMMmapVault:
         ]
 
     def put_raw(self, url: str, compressed_blob: bytes, raw_bytes: int, sha256_hex: str) -> None:
-        url_b = url.encode("utf-8")
-        sha_b = bytes.fromhex(sha256_hex)
+        url_b = str(url).encode("utf-8")
+        if not url_b or len(url_b) > MAX_URL_BYTES:
+            raise ValueError(f"URL byte length out of range (1..{MAX_URL_BYTES})")
+        if isinstance(raw_bytes, bool) or not isinstance(raw_bytes, int) or not (0 <= raw_bytes <= 0xFFFFFFFF):
+            raise ValueError(f"raw_bytes must be a uint32 integer, got {raw_bytes!r}")
+        comp_b = bytes(compressed_blob)
+        if len(comp_b) > 0xFFFFFFFF:
+            raise ValueError("compressed_blob exceeds uint32 length limit")
+        try:
+            sha_b = bytes.fromhex(sha256_hex)
+        except ValueError as exc:
+            raise ValueError("Invalid sha256_hex digest") from exc
         if len(sha_b) != 32:
             raise ValueError(f"Expected 32-byte SHA-256 digest, got {len(sha_b)} bytes")
-        hdr = HEADER_STRUCT.pack(RECORD_MAGIC, len(url_b), len(compressed_blob), raw_bytes, sha_b)
-        with self._lock:
+
+        # Verify payload size and SHA-256 before persisting
+        verify_cap = max(raw_bytes, 1)
+        if raw_bytes > self.max_decompressed_bytes:
+            raise ValueError(f"raw_bytes {raw_bytes} exceeds max_decompressed_bytes {self.max_decompressed_bytes}")
+        try:
+            decomp = zlib.decompressobj()
+            raw = decomp.decompress(comp_b, verify_cap + 1)
+            if len(raw) > verify_cap or decomp.unconsumed_tail:
+                raise ValueError("Compressed payload exceeds declared raw_bytes")
+            tail = decomp.flush()
+            if len(raw) + len(tail) > verify_cap or not decomp.eof:
+                raise ValueError("Incomplete or oversized compressed payload")
+            if tail:
+                raw += tail
+        except zlib.error as exc:
+            raise ValueError(f"Invalid zlib payload: {exc}") from exc
+        if len(raw) != raw_bytes:
+            raise ValueError(f"Decompressed size mismatch: got {len(raw)} expected {raw_bytes}")
+        if hashlib.sha256(raw).digest() != sha_b:
+            raise ValueError("SHA-256 digest mismatch against decompressed payload")
+
+        hdr_prefix = HEADER_STRUCT_V1.pack(RECORD_MAGIC, len(url_b), len(comp_b), raw_bytes, sha_b)
+        hdr = hdr_prefix + struct.pack("<I", crc32c(hdr_prefix))
+        pay_crc = crc32c(url_b + comp_b)
+        trailer = TRAILER_STRUCT.pack(TRAILER_MAGIC, pay_crc)
+        record = hdr + url_b + comp_b + trailer
+
+        with self._lock, _vault_file_lock(self.lock_path):
             # Close read-only mmap on Windows before appending cleanly, then remap lazily
             self._close_mmap()
-            with open(self.vault_path, "ab") as fh:
-                pos = fh.tell()
-                fh.write(hdr)
-                fh.write(url_b)
-                fh.write(compressed_blob)
-                fh.flush()
-                os.fsync(fh.fileno())
-            blob_start = pos + HEADER_STRUCT.size + len(url_b)
-            self._index[url] = (blob_start, len(compressed_blob), raw_bytes, sha_b)
+            fd = os.open(self.vault_path, os.O_CREAT | os.O_RDWR, 0o600)
+            with os.fdopen(fd, "r+b") as fh:
+                start_pos = fh.seek(0, os.SEEK_END)
+                try:
+                    fh.write(record)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                except Exception:
+                    try:
+                        fh.seek(start_pos)
+                        fh.truncate(start_pos)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    except OSError:
+                        pass
+                    raise
+            blob_start = start_pos + HEADER_STRUCT.size + len(url_b)
+            self._index[url] = (blob_start, len(comp_b), raw_bytes, sha_b)
 
     def get(self, url: str) -> Optional[Tuple[bytes, bytes, int, str]]:
         """
-        Read compressed slice from OS mmap + bounded zlib decompress + SHA-256 bit-exact verify.
+        Read compressed slice via internal zero-copy memoryview from OS mmap +
+        bounded zlib decompress + SHA-256 bit-exact verify.
         Returns (raw_json_bytes, compressed_blob, raw_bytes, sha256_hex) or None.
         """
-        with self._lock:
+        with self._lock, _vault_file_lock(self.lock_path):
             meta = self._index.get(url)
+            if meta is None:
+                try:
+                    cur_sz = os.path.getsize(self.vault_path)
+                except OSError:
+                    cur_sz = 0
+                if cur_sz != self._mapped_size:
+                    self._load_index_locked()
+                    meta = self._index.get(url)
             if meta is None:
                 return None
             blob_start, blob_len, raw_bytes, sha_b = meta
@@ -213,11 +400,12 @@ class XVMMmapVault:
                 self._remap()
             if self._mm is None or (blob_start + blob_len > self._mapped_size):
                 return None
-            comp = self._mm[blob_start : blob_start + blob_len]
+            mv_all = memoryview(self._mm)
+            mv_comp = mv_all[blob_start : blob_start + blob_len]
             cap = self.max_decompressed_bytes
             try:
                 decomp = zlib.decompressobj()
-                raw = decomp.decompress(comp, cap + 1)
+                raw = decomp.decompress(mv_comp, cap + 1)
                 if len(raw) > cap or decomp.unconsumed_tail:
                     return None
                 tail = decomp.flush()
@@ -225,29 +413,38 @@ class XVMMmapVault:
                     return None
                 if tail:
                     raw += tail
+                if len(raw) != raw_bytes:
+                    logger.warning("Size mismatch for %s in %s: got %d expected %d", url, self.vault_path, len(raw), raw_bytes)
+                    return None
+                actual = hashlib.sha256(raw).digest()
+                if actual != sha_b:
+                    logger.warning("SHA-256 mismatch for %s in %s", url, self.vault_path)
+                    return None
+                comp_bytes = mv_comp.tobytes()
             except zlib.error as exc:
                 logger.warning("Corrupt zlib payload for %s in %s: %s", url, self.vault_path, exc)
                 return None
-            if len(raw) != raw_bytes:
-                logger.warning("Size mismatch for %s in %s: got %d expected %d", url, self.vault_path, len(raw), raw_bytes)
-                return None
-            actual = hashlib.sha256(raw).digest()
-            if actual != sha_b:
-                logger.warning("SHA-256 mismatch for %s in %s", url, self.vault_path)
-                return None
+            finally:
+                mv_comp.release()
+                mv_all.release()
             self._mmap_hits += 1
             self._sha256_verifies += 1
-            return raw, comp, raw_bytes, sha_b.hex()
+            return raw, comp_bytes, raw_bytes, sha_b.hex()
 
     def stats(self) -> Dict[str, Any]:
         with self._lock:
-            disk_bytes = os.path.getsize(self.vault_path) if os.path.isfile(self.vault_path) else 0
+            try:
+                disk_bytes = os.path.getsize(self.vault_path)
+            except OSError:
+                disk_bytes = 0
             return {
                 "vault_path": self.vault_path,
                 "vault_pages": len(self._index),
                 "vault_disk_kb": round(disk_bytes / 1024, 1),
                 "mmap_hits": self._mmap_hits,
                 "mmap_sha256_verifies": self._sha256_verifies,
+                "vault_recovered_records": self._recovered_records,
+                "vault_skipped_corrupt": self._skipped_corrupt,
             }
 
     def close(self) -> None:

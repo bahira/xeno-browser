@@ -24,19 +24,23 @@
 #include "xeno_kernels.h"
 #include "html_entities.inc"
 
-#define XD_MAX_DEPTH 256u
-#define XD_MAX_NODES 500000u
+#define XD_MAX_DEPTH     256u
+#define XD_MAX_NODES     500000u
+#define XD_MAX_INPUT     (8u * 1024u * 1024u)
+#define XD_MAX_BUF_BYTES (32u * 1024u * 1024u)
 
 typedef struct {
     uint8_t *p;
     size_t n;
     size_t cap;
+    size_t *total_bytes;
 } xd_buf;
 
 typedef struct {
     size_t parent;
     size_t first_child;
     size_t last_child;
+    size_t prev_sibling;
     size_t next_sibling;
     size_t tag_off;
     size_t tag_len;
@@ -57,6 +61,7 @@ typedef struct {
     size_t cap_nodes;
     size_t stack[XD_MAX_DEPTH];
     size_t depth;
+    size_t total_buf_bytes;
     xd_buf tags;
     xd_buf attrs;
     xd_buf text;
@@ -64,6 +69,9 @@ typedef struct {
 
 static int xd_reserve(xd_buf *b, size_t extra) {
     if (extra > SIZE_MAX - b->n) return 0;
+    if (b->total_bytes) {
+        if (extra > XD_MAX_BUF_BYTES || *b->total_bytes > XD_MAX_BUF_BYTES - extra) return 0;
+    }
     size_t need = b->n + extra;
     if (need <= b->cap) return 1;
     size_t cap = b->cap ? b->cap : 256u;
@@ -83,6 +91,7 @@ static int xd_put(xd_buf *b, const void *src, size_t n) {
     if (!xd_reserve(b, n)) return 0;
     memcpy(b->p + b->n, src, n);
     b->n += n;
+    if (b->total_bytes) *b->total_bytes += n;
     return 1;
 }
 
@@ -142,10 +151,12 @@ static size_t xd_new_node(xd_parser *ps, size_t parent) {
     node->parent = parent;
     node->first_child = XD_NONE;
     node->last_child = XD_NONE;
+    node->prev_sibling = XD_NONE;
     node->next_sibling = XD_NONE;
     if (parent != XD_NONE) {
         xd_node *p = &ps->nodes[parent];
         if (p->last_child != XD_NONE) {
+            node->prev_sibling = p->last_child;
             ps->nodes[p->last_child].next_sibling = idx;
         } else {
             p->first_child = idx;
@@ -319,11 +330,15 @@ static void xd_autoclose(xd_parser *ps, size_t off, size_t len) {
     }
 }
 
-static int xd_end_tag(xd_parser *ps, size_t off, size_t len) {
+static int xd_end_tag(xd_parser *ps, const uint8_t *raw_name, size_t len) {
     for (size_t d = ps->depth; d > 0u; d--) {
         const xd_node *n = &ps->nodes[ps->stack[d - 1u]];
-        if (xd_name_eq(ps, n->tag_off, n->tag_len, "html") == 0 &&
-            n->tag_len == len && memcmp(ps->tags.p + n->tag_off, ps->tags.p + off, len) == 0) {
+        if (xd_name_eq(ps, n->tag_off, n->tag_len, "html") != 0 || n->tag_len != len) {
+            continue;
+        }
+        size_t k = 0u;
+        while (k < len && ps->tags.p[n->tag_off + k] == xd_lower(raw_name[k])) k++;
+        if (k == len) {
             ps->depth = d - 1u;
             return 1;
         }
@@ -408,17 +423,16 @@ static size_t xd_nearest_table(const xd_parser *ps) {
     return XD_NONE;
 }
 
-/* Link an already-created node as the previous sibling of table_idx. */
+/* Link an already-created node as the previous sibling of table_idx in O(1). */
 static void xd_foster_insert(xd_parser *ps, size_t table_idx, size_t idx) {
     size_t parent = ps->nodes[table_idx].parent;
     if (parent == XD_NONE) return;
-    size_t prev = XD_NONE;
-    for (size_t c = ps->nodes[parent].first_child; c != XD_NONE && c != table_idx; c = ps->nodes[c].next_sibling) {
-        prev = c;
-    }
+    size_t prev = ps->nodes[table_idx].prev_sibling;
     xd_node *n = &ps->nodes[idx];
     n->parent = parent;
+    n->prev_sibling = prev;
     n->next_sibling = table_idx;
+    ps->nodes[table_idx].prev_sibling = idx;
     if (prev == XD_NONE) {
         ps->nodes[parent].first_child = idx;
     } else {
@@ -485,11 +499,7 @@ static int xd_parse(xd_parser *ps) {
             if (i >= ps->n) { ps->pos = ps->n; continue; }
             ps->pos = i + 1u;
             if (name_len > 0u) {
-                size_t off = ps->tags.n;
-                for (size_t k = 0u; k < name_len; k++) {
-                    if (!xd_putc(&ps->tags, xd_lower(ps->src[name_off + k]))) return 0;
-                }
-                (void)xd_end_tag(ps, off, name_len);
+                (void)xd_end_tag(ps, ps->src + name_off, name_len);
             }
             continue;
         }
@@ -545,25 +555,28 @@ static int xd_parse(xd_parser *ps) {
             }
             if (!xd_put(&ps->attrs, "=\"", 2u)) return 0;
             if (has_value) {
+                xd_buf sb;
+                memset(&sb, 0, sizeof(sb));
                 for (size_t k = v_begin; k < v_end;) {
                     if (ps->src[k] == '&') {
-                        uint8_t scratch[16];
-                        xd_buf sb;
-                        sb.p = scratch;
                         sb.n = 0u;
-                        sb.cap = sizeof(scratch);
                         size_t used = xd_entity(ps->src, v_end, k, &sb);
                         if (used > 0u) {
-                            int ok = xd_put_escaped(&ps->attrs, sb.p, sb.n);
-                            if (sb.p != scratch) free(sb.p);
-                            if (!ok) return 0;
+                            if (!xd_put_escaped(&ps->attrs, sb.p, sb.n)) {
+                                free(sb.p);
+                                return 0;
+                            }
                             k += used;
                             continue;
                         }
                     }
-                    if (!xd_put_escaped(&ps->attrs, ps->src + k, 1u)) return 0;
+                    if (!xd_put_escaped(&ps->attrs, ps->src + k, 1u)) {
+                        free(sb.p);
+                        return 0;
+                    }
                     k++;
                 }
+                free(sb.p);
             }
             if (!xd_putc(&ps->attrs, '"')) return 0;
         }
@@ -619,6 +632,9 @@ static int xd_init(xd_parser *ps, const uint8_t *html, size_t n) {
     memset(ps, 0, sizeof(*ps));
     ps->src = html;
     ps->n = n;
+    ps->tags.total_bytes = &ps->total_buf_bytes;
+    ps->attrs.total_bytes = &ps->total_buf_bytes;
+    ps->text.total_bytes = &ps->total_buf_bytes;
     return 1;
 }
 
@@ -695,7 +711,7 @@ static int xd_dump_node(xd_buf *out, const xd_parser *ps, size_t idx, size_t dep
 }
 
 XENO_KERNEL_API size_t xl_dom_node_count(const uint8_t *html, size_t n) {
-    if (!html && n != 0u) return 0u;
+    if ((!html && n != 0u) || n > XD_MAX_INPUT) return 0u;
     xd_parser ps;
     xd_init(&ps, html, n);
     size_t count = 0u;
@@ -709,7 +725,7 @@ XENO_KERNEL_API size_t xl_dom_node_count(const uint8_t *html, size_t n) {
 }
 
 XENO_KERNEL_API size_t xl_dom_dump(const uint8_t *html, size_t n, uint8_t *out, size_t out_cap) {
-    if (!out || (!html && n != 0u)) return 0u;
+    if (!out || (!html && n != 0u) || n > XD_MAX_INPUT) return 0u;
     xd_parser ps;
     xd_init(&ps, html, n);
     if (!xd_parse(&ps)) { xd_free(&ps); return 0u; }

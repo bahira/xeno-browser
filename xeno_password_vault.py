@@ -11,6 +11,7 @@ Zero third-party dependencies (Python stdlib + Win32 ctypes only).
 from __future__ import annotations
 
 import base64
+import contextlib
 import csv
 import ctypes
 import hashlib
@@ -21,6 +22,8 @@ import math
 import os
 import re
 import secrets
+import shutil
+import stat
 import string
 import sys
 import tempfile
@@ -28,12 +31,18 @@ import time
 import urllib.parse
 import uuid
 from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
 
 VAULT_FILENAME = "passwords.vault.json"
 SECURE_NOTES_FILENAME = "secure_notes.vault.json"
 RECOVERY_CODES_FILENAME = "recovery_codes.vault.json"
 KEY_FILENAME = "vault.key"
+LOCK_FILENAME = ".passwords.vault.lock"
 _DPAPI_ENTROPY = b"XENO-Browser-Vault-v1"
 _CRYPTPROTECT_UI_FORBIDDEN = 0x1
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -82,15 +91,40 @@ def generate_strong_password(length: int = 20, *, symbols: bool = True) -> str:
     return "".join(chars)
 
 
-def build_autofill_login_js(username: str, password: str) -> str:
-    """Build safe JS that fills visible login fields using the native value setter."""
+def build_autofill_login_js(username: str, password: str, expected_origin: str) -> str:
+    """Build safe JS that verifies origin, blocks hidden honeypots/ambiguous forms, and fills login fields."""
+    norm_origin = normalize_vault_origin(expected_origin)
     u_json = json.dumps(str(username or "")).replace("<", "\\u003c")
     p_json = json.dumps(str(password or "")).replace("<", "\\u003c")
+    o_json = json.dumps(norm_origin).replace("<", "\\u003c")
     return (
         "(() => {"
+        f"const expected = {o_json};"
+        "if (window.location.origin !== expected) {"
+        " return JSON.stringify({filled_user: false, filled_pass: false, reason: 'origin_mismatch'});"
+        "}"
         f"const u = {u_json}; const p = {p_json};"
-        "const isVis = (el) => { if (!el) return false; const r = el.getBoundingClientRect();"
-        " return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden'; };"
+        "const isVis = (el) => {"
+        " if (!el || el.isConnected === false) return false;"
+        " let cur = el;"
+        " while (cur && cur.nodeType === 1) {"
+        "  const acs = getComputedStyle(cur);"
+        "  if (acs.display === 'none' || acs.visibility === 'hidden' || acs.visibility === 'collapse') return false;"
+        "  const op = parseFloat(acs.opacity);"
+        "  if (!Number.isFinite(op) || op <= 0) return false;"
+        "  cur = cur.parentElement;"
+        " }"
+        " const cs = getComputedStyle(el);"
+        " if (cs.pointerEvents === 'none') return false;"
+        " if (cs.clip && cs.clip !== 'auto' && /^rect\\(\\s*0(px)?[ ,]+0(px)?[ ,]+0(px)?[ ,]+0(px)?\\s*\\)$/i.test(cs.clip)) return false;"
+        " if (cs.clipPath && cs.clipPath !== 'none' && /^(inset\\(\\s*(50%|100%)|circle\\(\\s*0|polygon\\(\\s*0)/i.test(cs.clipPath)) return false;"
+        " const r = el.getBoundingClientRect();"
+        " if (!(r.width > 0 && r.height > 0)) return false;"
+        " const vw = window.innerWidth || (document.documentElement && document.documentElement.clientWidth) || 0;"
+        " const vh = window.innerHeight || (document.documentElement && document.documentElement.clientHeight) || 0;"
+        " if (vw > 0 && vh > 0 && (r.right <= 0 || r.bottom <= 0 || r.left >= vw || r.top >= vh)) return false;"
+        " return true;"
+        "};"
         "const setVal = (el, val) => {"
         " const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');"
         " if (desc && desc.set) desc.set.call(el, val); else el.value = val;"
@@ -98,11 +132,22 @@ def build_autofill_login_js(username: str, password: str) -> str:
         " el.dispatchEvent(new Event('change', {bubbles: true}));"
         "};"
         "const pwInputs = Array.from(document.querySelectorAll('input[type=\"password\"]')).filter(isVis);"
+        "if (pwInputs.length === 0) {"
+        " return JSON.stringify({filled_user: false, filled_pass: false, reason: 'no_password_field'});"
+        "}"
+        "const forms = new Set(pwInputs.map(el => el.form || null));"
+        "if (forms.size > 1) {"
+        " return JSON.stringify({filled_user: false, filled_pass: false, reason: 'ambiguous_forms'});"
+        "}"
+        "const pw = pwInputs[0];"
+        "if (!pw.form) {"
+        " const distinctPwCount = pwInputs.length;"
+        " if (distinctPwCount > 1) return JSON.stringify({filled_user: false, filled_pass: false, reason: 'ambiguous_forms'});"
+        "}"
         "let filledPass = false; let filledUser = false;"
-        "if (pwInputs.length > 0) {"
-        " const pw = pwInputs[0]; setVal(pw, p); filledPass = true;"
-        " const scope = pw.form || document;"
-        " const cands = Array.from(scope.querySelectorAll('input[type=\"email\"],input[type=\"text\"],input:not([type])')).filter(isVis);"
+        "setVal(pw, p); filledPass = true;"
+        "if (pw.form) {"
+        " const cands = Array.from(pw.form.querySelectorAll('input[type=\"email\"],input[type=\"text\"],input:not([type])')).filter(isVis);"
         " const before = cands.filter(el => (el.compareDocumentPosition(pw) & Node.DOCUMENT_POSITION_FOLLOWING));"
         " const userEl = before.length > 0 ? before[before.length - 1] : (cands.length > 0 ? cands[0] : null);"
         " if (userEl) { setVal(userEl, u); filledUser = true; }"
@@ -112,6 +157,50 @@ def build_autofill_login_js(username: str, password: str) -> str:
     )
 
 
+def _chmod_600(path: str) -> None:
+    if sys.platform != "win32":
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+
+def _backup_corrupt_file(path: str) -> str:
+    base = f"{path}.corrupt.{int(time.time())}.bak"
+    bak_path = base
+    seq = 1
+    while os.path.exists(bak_path):
+        bak_path = f"{path}.corrupt.{int(time.time())}.{seq}.bak"
+        seq += 1
+    shutil.copyfile(path, bak_path)
+    _chmod_600(bak_path)
+    return bak_path
+
+
+@contextlib.contextmanager
+def _vault_file_lock(lock_path: str) -> Iterator[None]:
+    parent = os.path.dirname(os.path.abspath(lock_path))
+    os.makedirs(parent, exist_ok=True)
+    flags = os.O_CREAT | os.O_RDWR
+    fd = os.open(lock_path, flags, 0o600)
+    try:
+        if sys.platform == "win32":
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if sys.platform == "win32":
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 def _atomic_write_json(path: str, payload: Any) -> None:
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, exist_ok=True)
@@ -119,11 +208,9 @@ def _atomic_write_json(path: str, payload: Any) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, ensure_ascii=False, indent=2)
-        if sys.platform != "win32":
-            try:
-                os.chmod(tmp_path, 0o600)
-            except OSError:
-                pass
+            fh.flush()
+            os.fsync(fh.fileno())
+        _chmod_600(tmp_path)
         os.replace(tmp_path, path)
     except Exception:
         try:
@@ -133,7 +220,21 @@ def _atomic_write_json(path: str, payload: Any) -> None:
         raise
 
 
-def _dpapi_protect(plaintext: bytes) -> bytes:
+def _canonical_aad(version: int, scheme: str, origin: str, username: str) -> bytes:
+    parts = (
+        str(version).encode("ascii"),
+        str(scheme).encode("utf-8"),
+        str(origin).encode("utf-8"),
+        str(username).encode("utf-8"),
+    )
+    out = bytearray(b"XENO-VAULT-AAD")
+    for part in parts:
+        out.extend(len(part).to_bytes(4, "big"))
+        out.extend(part)
+    return bytes(out)
+
+
+def _dpapi_protect(plaintext: bytes, entropy: Optional[bytes] = None) -> bytes:
     if sys.platform != "win32":
         raise RuntimeError("DPAPI is only available on Windows")
     import ctypes.wintypes as wt
@@ -146,10 +247,11 @@ def _dpapi_protect(plaintext: bytes) -> bytes:
     kernel32.LocalFree.argtypes = [ctypes.c_void_p]
     kernel32.LocalFree.restype = ctypes.c_void_p
 
+    ent = _DPAPI_ENTROPY if entropy is None else entropy
     in_buf = ctypes.create_string_buffer(plaintext, len(plaintext))
-    ent_buf = ctypes.create_string_buffer(_DPAPI_ENTROPY, len(_DPAPI_ENTROPY))
+    ent_buf = ctypes.create_string_buffer(ent, len(ent))
     in_blob = DATA_BLOB(len(plaintext), ctypes.cast(in_buf, ctypes.POINTER(ctypes.c_char)))
-    ent_blob = DATA_BLOB(len(_DPAPI_ENTROPY), ctypes.cast(ent_buf, ctypes.POINTER(ctypes.c_char)))
+    ent_blob = DATA_BLOB(len(ent), ctypes.cast(ent_buf, ctypes.POINTER(ctypes.c_char)))
     out_blob = DATA_BLOB()
 
     ok = crypt32.CryptProtectData(
@@ -170,7 +272,7 @@ def _dpapi_protect(plaintext: bytes) -> bytes:
             kernel32.LocalFree(ctypes.cast(out_blob.pbData, ctypes.c_void_p))
 
 
-def _dpapi_unprotect(ciphertext: bytes) -> bytes:
+def _dpapi_unprotect(ciphertext: bytes, entropy: Optional[bytes] = None) -> bytes:
     if sys.platform != "win32":
         raise RuntimeError("DPAPI is only available on Windows")
     import ctypes.wintypes as wt
@@ -183,10 +285,11 @@ def _dpapi_unprotect(ciphertext: bytes) -> bytes:
     kernel32.LocalFree.argtypes = [ctypes.c_void_p]
     kernel32.LocalFree.restype = ctypes.c_void_p
 
+    ent = _DPAPI_ENTROPY if entropy is None else entropy
     in_buf = ctypes.create_string_buffer(ciphertext, len(ciphertext))
-    ent_buf = ctypes.create_string_buffer(_DPAPI_ENTROPY, len(_DPAPI_ENTROPY))
+    ent_buf = ctypes.create_string_buffer(ent, len(ent))
     in_blob = DATA_BLOB(len(ciphertext), ctypes.cast(in_buf, ctypes.POINTER(ctypes.c_char)))
-    ent_blob = DATA_BLOB(len(_DPAPI_ENTROPY), ctypes.cast(ent_buf, ctypes.POINTER(ctypes.c_char)))
+    ent_blob = DATA_BLOB(len(ent), ctypes.cast(ent_buf, ctypes.POINTER(ctypes.c_char)))
     out_blob = DATA_BLOB()
 
     ok = crypt32.CryptUnprotectData(
@@ -221,22 +324,22 @@ def _derive_posix_keys(master: bytes, salt: bytes) -> tuple[bytes, bytes]:
     return dk[:32], dk[32:]
 
 
-def _hmac_ctr_encrypt(master: bytes, plaintext: bytes) -> bytes:
+def _hmac_ctr_encrypt(master: bytes, plaintext: bytes, aad: bytes = b"") -> bytes:
     salt = secrets.token_bytes(16)
     nonce = secrets.token_bytes(16)
     enc_key, mac_key = _derive_posix_keys(master, salt)
     ks = _ctr_keystream(enc_key, nonce, len(plaintext))
     ct = bytes(a ^ b for a, b in zip(plaintext, ks))
-    tag = hmac.new(mac_key, salt + nonce + ct, hashlib.sha256).digest()
+    tag = hmac.new(mac_key, aad + salt + nonce + ct, hashlib.sha256).digest()
     return salt + nonce + tag + ct
 
 
-def _hmac_ctr_decrypt(master: bytes, blob: bytes) -> bytes:
+def _hmac_ctr_decrypt(master: bytes, blob: bytes, aad: bytes = b"") -> bytes:
     if len(blob) < 64:
         raise ValueError("Corrupted vault ciphertext")
     salt, nonce, tag, ct = blob[:16], blob[16:32], blob[32:64], blob[64:]
     enc_key, mac_key = _derive_posix_keys(master, salt)
-    expected = hmac.new(mac_key, salt + nonce + ct, hashlib.sha256).digest()
+    expected = hmac.new(mac_key, aad + salt + nonce + ct, hashlib.sha256).digest()
     if not hmac.compare_digest(tag, expected):
         raise ValueError("Vault authentication tag mismatch")
     ks = _ctr_keystream(enc_key, nonce, len(ct))
@@ -250,29 +353,39 @@ class PasswordVault:
         self.profile_dir = os.path.abspath(profile_dir)
         self.vault_path = os.path.join(self.profile_dir, VAULT_FILENAME)
         self.key_path = os.path.join(self.profile_dir, KEY_FILENAME)
+        self.lock_path = os.path.join(self.profile_dir, LOCK_FILENAME)
         self._use_dpapi = sys.platform == "win32"
 
     @property
     def backend_name(self) -> str:
         return "dpapi" if self._use_dpapi else "hmac-ctr"
 
-    def _get_or_create_posix_key(self) -> bytes:
+    def _get_or_create_posix_key_locked(self) -> bytes:
         os.makedirs(self.profile_dir, exist_ok=True)
-        if os.path.isfile(self.key_path):
+        if os.path.lexists(self.key_path):
+            st = os.lstat(self.key_path)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError("Vault key path is not a regular file")
+            if sys.platform != "win32" and (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+                raise PermissionError(
+                    f"Vault key permissions too open ({oct(stat.S_IMODE(st.st_mode))}); expected 0o600"
+                )
             with open(self.key_path, "rb") as fh:
                 data = fh.read()
-            if len(data) == 32:
-                return data
+            if len(data) != 32:
+                bak = _backup_corrupt_file(self.key_path)
+                raise ValueError(
+                    f"Corrupted vault key (expected 32 bytes, got {len(data)}); backed up to {bak}"
+                )
+            return data
         key = secrets.token_bytes(32)
         fd, tmp_path = tempfile.mkstemp(prefix=".xeno_vkey_", dir=self.profile_dir)
         try:
             with os.fdopen(fd, "wb") as fh:
                 fh.write(key)
-            if sys.platform != "win32":
-                try:
-                    os.chmod(tmp_path, 0o600)
-                except OSError:
-                    pass
+                fh.flush()
+                os.fsync(fh.fileno())
+            _chmod_600(tmp_path)
             os.replace(tmp_path, self.key_path)
         except Exception:
             try:
@@ -282,37 +395,82 @@ class PasswordVault:
             raise
         return key
 
-    def _encrypt(self, plaintext: str) -> Dict[str, str]:
+    def _get_or_create_posix_key(self) -> bytes:
+        with _vault_file_lock(self.lock_path):
+            return self._get_or_create_posix_key_locked()
+
+    def _encrypt_locked(self, plaintext: str, origin: str, username: str) -> Dict[str, Any]:
         raw = plaintext.encode("utf-8")
+        scheme = "dpapi" if self._use_dpapi else "hmac-ctr"
+        aad = _canonical_aad(2, scheme, origin, username)
         if self._use_dpapi:
-            ct = _dpapi_protect(raw)
-            return {"scheme": "dpapi", "blob": base64.b64encode(ct).decode("ascii")}
-        master = self._get_or_create_posix_key()
-        ct = _hmac_ctr_encrypt(master, raw)
-        return {"scheme": "hmac-ctr", "blob": base64.b64encode(ct).decode("ascii")}
+            ent = hashlib.sha256(_DPAPI_ENTROPY + aad).digest()
+            ct = _dpapi_protect(raw, entropy=ent)
+            return {"scheme": scheme, "aad_v": 2, "blob": base64.b64encode(ct).decode("ascii")}
+        master = self._get_or_create_posix_key_locked()
+        ct = _hmac_ctr_encrypt(master, raw, aad=aad)
+        return {"scheme": scheme, "aad_v": 2, "blob": base64.b64encode(ct).decode("ascii")}
 
-    def _decrypt(self, scheme: str, blob_b64: str) -> str:
-        blob = base64.b64decode(blob_b64.encode("ascii"))
-        if scheme == "dpapi":
-            return _dpapi_unprotect(blob).decode("utf-8")
-        if scheme == "hmac-ctr":
-            master = self._get_or_create_posix_key()
-            return _hmac_ctr_decrypt(master, blob).decode("utf-8")
-        raise ValueError(f"Unsupported vault encryption scheme: {scheme!r}")
+    def _decrypt_locked(
+        self,
+        scheme: str,
+        blob_b64: str,
+        origin: str,
+        username: str,
+        aad_v: Any,
+    ) -> str:
+        if not blob_b64:
+            raise ValueError("Missing vault ciphertext")
+        try:
+            blob = base64.b64decode(blob_b64.encode("ascii"), validate=True)
+        except Exception as exc:
+            raise ValueError("Malformed vault ciphertext encoding") from exc
+        if aad_v == 2:
+            aad = _canonical_aad(2, scheme, origin, username)
+            if scheme == "dpapi":
+                ent = hashlib.sha256(_DPAPI_ENTROPY + aad).digest()
+                return _dpapi_unprotect(blob, entropy=ent).decode("utf-8")
+            if scheme == "hmac-ctr":
+                master = self._get_or_create_posix_key_locked()
+                return _hmac_ctr_decrypt(master, blob, aad=aad).decode("utf-8")
+            raise ValueError(f"Unsupported vault encryption scheme: {scheme!r}")
+        if aad_v in (None, 1):
+            if scheme == "dpapi":
+                return _dpapi_unprotect(blob, entropy=_DPAPI_ENTROPY).decode("utf-8")
+            if scheme == "hmac-ctr":
+                master = self._get_or_create_posix_key_locked()
+                return _hmac_ctr_decrypt(master, blob, aad=b"").decode("utf-8")
+            raise ValueError(f"Unsupported vault encryption scheme: {scheme!r}")
+        raise ValueError(f"Unsupported vault AAD version: {aad_v!r}")
 
-    def _load_raw(self) -> List[Dict[str, Any]]:
-        if not os.path.isfile(self.vault_path):
+    def _load_raw_locked(self) -> List[Dict[str, Any]]:
+        if not os.path.exists(self.vault_path):
             return []
         try:
             with open(self.vault_path, "r", encoding="utf-8") as fh:
                 doc = json.load(fh)
-            entries = doc.get("entries", []) if isinstance(doc, dict) else []
-            return [e for e in entries if isinstance(e, dict)]
-        except Exception:
-            return []
+        except Exception as exc:
+            bak = _backup_corrupt_file(self.vault_path)
+            raise ValueError(f"Corrupted password vault JSON (backed up to {bak}): {exc}") from exc
+        if not isinstance(doc, dict) or not isinstance(doc.get("entries"), list):
+            bak = _backup_corrupt_file(self.vault_path)
+            raise ValueError(f"Invalid password vault schema (backed up to {bak})")
+        entries = doc["entries"]
+        if any(not isinstance(e, dict) for e in entries):
+            bak = _backup_corrupt_file(self.vault_path)
+            raise ValueError(f"Invalid password vault entry type (backed up to {bak})")
+        return [dict(e) for e in entries]
+
+    def _load_raw(self) -> List[Dict[str, Any]]:
+        with _vault_file_lock(self.lock_path):
+            return self._load_raw_locked()
+
+    def _save_raw_locked(self, entries: List[Dict[str, Any]]) -> None:
+        _atomic_write_json(self.vault_path, {"version": 2, "entries": entries})
 
     def _save_raw(self, entries: List[Dict[str, Any]]) -> None:
-        _atomic_write_json(self.vault_path, {"version": 1, "entries": entries})
+        with _vault_file_lock(self.lock_path):
+            self._save_raw_locked(entries)
 
     def save_credential(self, origin: str, username: str, password: str) -> Dict[str, Any]:
         norm_origin = normalize_vault_origin(origin)
@@ -322,36 +480,39 @@ class PasswordVault:
         if not password:
             raise ValueError("Password must be non-empty")
 
-        enc = self._encrypt(password)
-        now_ts = time.time()
-        entries = self._load_raw()
-        found: Optional[Dict[str, Any]] = None
-        for e in entries:
-            if e.get("origin") == norm_origin and e.get("username") == user_clean:
-                found = e
-                break
-        if found is not None:
-            found["scheme"] = enc["scheme"]
-            found["blob"] = enc["blob"]
-            found["updated_ts"] = now_ts
-            rec = found
-        else:
-            rec = {
-                "id": uuid.uuid4().hex,
-                "origin": norm_origin,
-                "username": user_clean,
-                "scheme": enc["scheme"],
-                "blob": enc["blob"],
-                "updated_ts": now_ts,
+        with _vault_file_lock(self.lock_path):
+            entries = self._load_raw_locked()
+            enc = self._encrypt_locked(password, norm_origin, user_clean)
+            now_ts = time.time()
+            found: Optional[Dict[str, Any]] = None
+            for e in entries:
+                if e.get("origin") == norm_origin and e.get("username") == user_clean:
+                    found = e
+                    break
+            if found is not None:
+                found["scheme"] = enc["scheme"]
+                found["aad_v"] = enc["aad_v"]
+                found["blob"] = enc["blob"]
+                found["updated_ts"] = now_ts
+                rec = found
+            else:
+                rec = {
+                    "id": uuid.uuid4().hex,
+                    "origin": norm_origin,
+                    "username": user_clean,
+                    "scheme": enc["scheme"],
+                    "aad_v": enc["aad_v"],
+                    "blob": enc["blob"],
+                    "updated_ts": now_ts,
+                }
+                entries.append(rec)
+            self._save_raw_locked(entries)
+            return {
+                "id": str(rec["id"]),
+                "origin": str(rec["origin"]),
+                "username": str(rec["username"]),
+                "updated_ts": float(rec["updated_ts"]),
             }
-            entries.append(rec)
-        self._save_raw(entries)
-        return {
-            "id": str(rec["id"]),
-            "origin": str(rec["origin"]),
-            "username": str(rec["username"]),
-            "updated_ts": float(rec["updated_ts"]),
-        }
 
     def list_credentials(self, query: str = "") -> List[Dict[str, Any]]:
         q = str(query or "").strip().lower()
@@ -383,21 +544,33 @@ class PasswordVault:
         target_id = str(entry_id or "").strip()
         if not target_id:
             return None
-        for e in self._load_raw():
-            if str(e.get("id") or "") == target_id:
-                return self._decrypt(str(e.get("scheme") or ""), str(e.get("blob") or ""))
+        with _vault_file_lock(self.lock_path):
+            for e in self._load_raw_locked():
+                if str(e.get("id") or "") == target_id:
+                    norm_origin = normalize_vault_origin(str(e.get("origin") or ""))
+                    user_clean = str(e.get("username") or "")
+                    if not user_clean or _CTRL_RE.search(user_clean):
+                        raise ValueError("Invalid username stored in vault entry")
+                    return self._decrypt_locked(
+                        str(e.get("scheme") or ""),
+                        str(e.get("blob") or ""),
+                        norm_origin,
+                        user_clean,
+                        e.get("aad_v"),
+                    )
         return None
 
     def delete_credential(self, entry_id: str) -> bool:
         target_id = str(entry_id or "").strip()
         if not target_id:
             return False
-        entries = self._load_raw()
-        kept = [e for e in entries if str(e.get("id") or "") != target_id]
-        if len(kept) == len(entries):
-            return False
-        self._save_raw(kept)
-        return True
+        with _vault_file_lock(self.lock_path):
+            entries = self._load_raw_locked()
+            kept = [e for e in entries if str(e.get("id") or "") != target_id]
+            if len(kept) == len(entries):
+                return False
+            self._save_raw_locked(kept)
+            return True
 
     def clear(self) -> None:
         self._save_raw([])
