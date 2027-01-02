@@ -75,6 +75,28 @@ XENO_KERNEL_API size_t xl_css_match_style(
     size_t out_cap
 );
 
+XENO_KERNEL_API size_t xl_css_extract_vars(
+    const uint8_t *css,
+    size_t n,
+    uint8_t *out,
+    size_t out_cap
+);
+
+XENO_KERNEL_API size_t xl_css_merge_inline(
+    const uint8_t *base_style,
+    size_t base_n,
+    const uint8_t *inline_style,
+    size_t inline_n,
+    uint8_t *out,
+    size_t out_cap
+);
+
+XENO_KERNEL_API int xl_css_parse_color(
+    const uint8_t *s,
+    size_t n,
+    uint32_t *out
+);
+
 /* kernels/xl_paint.c */
 XENO_KERNEL_API int xl_paint_boxes(
     uint8_t *fb,
@@ -86,6 +108,42 @@ XENO_KERNEL_API int xl_paint_boxes(
     const float *h,
     const uint32_t *rgba,
     size_t n_boxes
+);
+
+XENO_KERNEL_API size_t xl_paint_text(
+    uint8_t *fb,
+    uint32_t fb_w,
+    uint32_t fb_h,
+    float x,
+    float y,
+    const uint8_t *text,
+    size_t len,
+    uint32_t rgba,
+    uint32_t scale
+);
+
+XENO_KERNEL_API int xl_paint_border(
+    uint8_t *fb,
+    uint32_t fb_w,
+    uint32_t fb_h,
+    float x,
+    float y,
+    float w,
+    float h,
+    float border_w,
+    uint32_t rgba
+);
+
+XENO_KERNEL_API int xl_paint_rounded_rect(
+    uint8_t *fb,
+    uint32_t fb_w,
+    uint32_t fb_h,
+    float x,
+    float y,
+    float w,
+    float h,
+    float radius,
+    uint32_t rgba
 );
 
 /* kernels/xl_layout.c (XL-Engine P2 — DOM + CSS -> block/inline box layout) */

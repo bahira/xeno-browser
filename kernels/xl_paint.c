@@ -1,14 +1,14 @@
 /* =========================================================================
- * XL-Engine P3 — Fast rectangle painter into an RGBA8 framebuffer (C99)
- *
- * Fills axis-aligned boxes with bit-exact alpha blending, clipping every box
- * to the framebuffer and rejecting NaN/infinite/negative geometry.
+ * XL-Engine P3 — Fast rectangle, border, rounded-rect & bitmap text painter
+ * into an RGBA8 framebuffer (pure ISO C99, zero external deps).
  *
  * Fast path:
  *   - Zero-division exact /255 rounding: t = v + 128; ((t + (t >> 8)) >> 8)
  *     matches (v + 127) / 255 bit-for-bit across all v in [0, 65025].
  *   - 4-pixel unrolled opaque word-fill (strict-aliasing-safe via memcpy).
  *   - 4-pixel unrolled translucent alpha-blend loop.
+ *   - Zero-sqrt binary-searched corner chord spans for rounded rectangles.
+ *   - 8x8 bitmap glyph rasterizer with horizontal run coalescing & clipping.
  * ========================================================================= */
 
 #include <stddef.h>
@@ -16,6 +16,7 @@
 #include <string.h>
 
 #include "xeno_kernels.h"
+#include "xl_font.h"
 
 #define XP_MAX_EDGE 16384u
 
@@ -24,12 +25,23 @@ static uint8_t xp_div255(uint32_t v) {
     return (uint8_t)((t + (t >> 8)) >> 8);
 }
 
+static int xp_valid_fb(const uint8_t *fb, uint32_t fb_w, uint32_t fb_h) {
+    if (!fb) return 0;
+    if (fb_w == 0u || fb_h == 0u || fb_w > XP_MAX_EDGE || fb_h > XP_MAX_EDGE) return 0;
+    if ((size_t)fb_w > SIZE_MAX / 4u / (size_t)fb_h) return 0;
+    return 1;
+}
+
+static int xp_is_finite_f(float v) {
+    return (v == v) && (v <= 1e30f) && (v >= -1e30f);
+}
+
 static int xp_clamp_box(
     float x, float y, float w, float h,
     uint32_t fb_w, uint32_t fb_h,
     int32_t *x0, int32_t *y0, int32_t *x1, int32_t *y1
 ) {
-    if (!(x == x) || !(y == y) || !(w == w) || !(h == h)) return 0;  /* NaN */
+    if (!xp_is_finite_f(x) || !xp_is_finite_f(y) || !xp_is_finite_f(w) || !xp_is_finite_f(h)) return 0;
     if (w <= 0.0f || h <= 0.0f) return 0;
     double dx0 = (double)x;
     double dy0 = (double)y;
@@ -50,6 +62,117 @@ static int xp_clamp_box(
     return 1;
 }
 
+static int xp_clamp_box_d(
+    double dx0, double dy0, double dw, double dh,
+    uint32_t fb_w, uint32_t fb_h,
+    int32_t *x0, int32_t *y0, int32_t *x1, int32_t *y1
+) {
+    if (!(dw > 0.0) || !(dh > 0.0)) return 0;
+    double dx1 = dx0 + dw;
+    double dy1 = dy0 + dh;
+    if (dx0 < 0.0) dx0 = 0.0;
+    if (dy0 < 0.0) dy0 = 0.0;
+    if (dx1 > (double)fb_w) dx1 = (double)fb_w;
+    if (dy1 > (double)fb_h) dy1 = (double)fb_h;
+    if (!(dx1 > dx0) || !(dy1 > dy0)) return 0;
+    *x0 = (int32_t)dx0;
+    *y0 = (int32_t)dy0;
+    *x1 = (int32_t)(dx1 + 0.5);
+    *y1 = (int32_t)(dy1 + 0.5);
+    if (*x1 > (int32_t)fb_w) *x1 = (int32_t)fb_w;
+    if (*y1 > (int32_t)fb_h) *y1 = (int32_t)fb_h;
+    if (*x0 >= *x1 || *y0 >= *y1) return 0;
+    return 1;
+}
+
+static void xp_fill_span(
+    uint8_t *row, int32_t span,
+    uint32_t packed, uint32_t a, uint32_t ia,
+    uint32_t sra, uint32_t sga, uint32_t sba
+) {
+    if (span <= 0) return;
+    int32_t px = 0;
+    if (a == 255u) {
+        for (; px + 4 <= span; px += 4) {
+            memcpy(row + 0, &packed, 4u);
+            memcpy(row + 4, &packed, 4u);
+            memcpy(row + 8, &packed, 4u);
+            memcpy(row + 12, &packed, 4u);
+            row += 16;
+        }
+        for (; px < span; px++) {
+            memcpy(row, &packed, 4u);
+            row += 4;
+        }
+    } else {
+        for (; px + 4 <= span; px += 4) {
+            row[0]  = xp_div255(sra + (uint32_t)row[0]  * ia);
+            row[1]  = xp_div255(sga + (uint32_t)row[1]  * ia);
+            row[2]  = xp_div255(sba + (uint32_t)row[2]  * ia);
+            row[3]  = 255u;
+            row[4]  = xp_div255(sra + (uint32_t)row[4]  * ia);
+            row[5]  = xp_div255(sga + (uint32_t)row[5]  * ia);
+            row[6]  = xp_div255(sba + (uint32_t)row[6]  * ia);
+            row[7]  = 255u;
+            row[8]  = xp_div255(sra + (uint32_t)row[8]  * ia);
+            row[9]  = xp_div255(sga + (uint32_t)row[9]  * ia);
+            row[10] = xp_div255(sba + (uint32_t)row[10] * ia);
+            row[11] = 255u;
+            row[12] = xp_div255(sra + (uint32_t)row[12] * ia);
+            row[13] = xp_div255(sga + (uint32_t)row[13] * ia);
+            row[14] = xp_div255(sba + (uint32_t)row[14] * ia);
+            row[15] = 255u;
+            row += 16;
+        }
+        for (; px < span; px++) {
+            row[0] = xp_div255(sra + (uint32_t)row[0] * ia);
+            row[1] = xp_div255(sga + (uint32_t)row[1] * ia);
+            row[2] = xp_div255(sba + (uint32_t)row[2] * ia);
+            row[3] = 255u;
+            row += 4;
+        }
+    }
+}
+
+static void xp_prep_color(
+    uint32_t c,
+    uint32_t *packed, uint32_t *a, uint32_t *ia,
+    uint32_t *sra, uint32_t *sga, uint32_t *sba
+) {
+    uint32_t ca = (c >> 24) & 0xFFu;
+    uint32_t sr = (c >> 16) & 0xFFu;
+    uint32_t sg = (c >> 8) & 0xFFu;
+    uint32_t sb = c & 0xFFu;
+    uint8_t px4[4];
+    px4[0] = (uint8_t)sr;
+    px4[1] = (uint8_t)sg;
+    px4[2] = (uint8_t)sb;
+    px4[3] = 255u;
+    *packed = 0u;
+    memcpy(packed, px4, 4u);
+    *a = ca;
+    *ia = 255u - ca;
+    *sra = sr * ca;
+    *sga = sg * ca;
+    *sba = sb * ca;
+}
+
+static int xp_paint_rect_d(
+    uint8_t *fb, uint32_t fb_w, uint32_t fb_h,
+    double dx, double dy, double dw, double dh,
+    uint32_t packed, uint32_t a, uint32_t ia,
+    uint32_t sra, uint32_t sga, uint32_t sba
+) {
+    int32_t x0, y0, x1, y1;
+    if (!xp_clamp_box_d(dx, dy, dw, dh, fb_w, fb_h, &x0, &y0, &x1, &y1)) return 0;
+    int32_t span = x1 - x0;
+    for (int32_t py = y0; py < y1; py++) {
+        uint8_t *row = fb + ((size_t)py * (size_t)fb_w + (size_t)x0) * 4u;
+        xp_fill_span(row, span, packed, a, ia, sra, sga, sba);
+    }
+    return 1;
+}
+
 XENO_KERNEL_API int xl_paint_boxes(
     uint8_t *fb,
     uint32_t fb_w,
@@ -61,79 +184,283 @@ XENO_KERNEL_API int xl_paint_boxes(
     const uint32_t *rgba,
     size_t n_boxes
 ) {
-    if (!fb || !x || !y || !w || !h || !rgba) return 0;
-    if (fb_w == 0u || fb_h == 0u || fb_w > XP_MAX_EDGE || fb_h > XP_MAX_EDGE) return 0;
-    if ((size_t)fb_w > SIZE_MAX / 4u / (size_t)fb_h) return 0;
+    if (!xp_valid_fb(fb, fb_w, fb_h) || !x || !y || !w || !h || !rgba) return 0;
 
     int painted = 0;
     for (size_t b = 0u; b < n_boxes; b++) {
         int32_t x0, y0, x1, y1;
         if (!xp_clamp_box(x[b], y[b], w[b], h[b], fb_w, fb_h, &x0, &y0, &x1, &y1)) continue;
-        uint32_t c = rgba[b];
-        uint32_t a = (c >> 24) & 0xFFu;
-        uint32_t sr = (c >> 16) & 0xFFu, sg = (c >> 8) & 0xFFu, sb = c & 0xFFu;
+        uint32_t packed, a, ia, sra, sga, sba;
+        xp_prep_color(rgba[b], &packed, &a, &ia, &sra, &sga, &sba);
         if (a == 0u) continue;
         int32_t span = x1 - x0;
-        if (a == 255u) {
-            uint8_t px4[4];
-            px4[0] = (uint8_t)sr;
-            px4[1] = (uint8_t)sg;
-            px4[2] = (uint8_t)sb;
-            px4[3] = 255u;
-            uint32_t packed = 0u;
-            memcpy(&packed, px4, 4u);
-            for (int32_t py = y0; py < y1; py++) {
-                uint8_t *row = fb + ((size_t)py * (size_t)fb_w + (size_t)x0) * 4u;
-                int32_t px = 0;
-                for (; px + 4 <= span; px += 4) {
-                    memcpy(row + 0, &packed, 4u);
-                    memcpy(row + 4, &packed, 4u);
-                    memcpy(row + 8, &packed, 4u);
-                    memcpy(row + 12, &packed, 4u);
-                    row += 16;
-                }
-                for (; px < span; px++) {
-                    memcpy(row, &packed, 4u);
-                    row += 4;
-                }
-            }
-        } else {
-            uint32_t ia = 255u - a;
-            uint32_t sra = sr * a;
-            uint32_t sga = sg * a;
-            uint32_t sba = sb * a;
-            for (int32_t py = y0; py < y1; py++) {
-                uint8_t *row = fb + ((size_t)py * (size_t)fb_w + (size_t)x0) * 4u;
-                int32_t px = 0;
-                for (; px + 4 <= span; px += 4) {
-                    row[0]  = xp_div255(sra + (uint32_t)row[0]  * ia);
-                    row[1]  = xp_div255(sga + (uint32_t)row[1]  * ia);
-                    row[2]  = xp_div255(sba + (uint32_t)row[2]  * ia);
-                    row[3]  = 255u;
-                    row[4]  = xp_div255(sra + (uint32_t)row[4]  * ia);
-                    row[5]  = xp_div255(sga + (uint32_t)row[5]  * ia);
-                    row[6]  = xp_div255(sba + (uint32_t)row[6]  * ia);
-                    row[7]  = 255u;
-                    row[8]  = xp_div255(sra + (uint32_t)row[8]  * ia);
-                    row[9]  = xp_div255(sga + (uint32_t)row[9]  * ia);
-                    row[10] = xp_div255(sba + (uint32_t)row[10] * ia);
-                    row[11] = 255u;
-                    row[12] = xp_div255(sra + (uint32_t)row[12] * ia);
-                    row[13] = xp_div255(sga + (uint32_t)row[13] * ia);
-                    row[14] = xp_div255(sba + (uint32_t)row[14] * ia);
-                    row[15] = 255u;
-                    row += 16;
-                }
-                for (; px < span; px++) {
-                    row[0] = xp_div255(sra + (uint32_t)row[0] * ia);
-                    row[1] = xp_div255(sga + (uint32_t)row[1] * ia);
-                    row[2] = xp_div255(sba + (uint32_t)row[2] * ia);
-                    row[3] = 255u;
-                    row += 4;
-                }
-            }
+        for (int32_t py = y0; py < y1; py++) {
+            uint8_t *row = fb + ((size_t)py * (size_t)fb_w + (size_t)x0) * 4u;
+            xp_fill_span(row, span, packed, a, ia, sra, sga, sba);
         }
         painted++;
     }
     return painted;
+}
+
+XENO_KERNEL_API size_t xl_paint_text(
+    uint8_t *fb,
+    uint32_t fb_w,
+    uint32_t fb_h,
+    float x,
+    float y,
+    const uint8_t *text,
+    size_t len,
+    uint32_t rgba,
+    uint32_t scale
+) {
+    if (!xp_valid_fb(fb, fb_w, fb_h) || !text || len == 0u) return 0u;
+    if (!xp_is_finite_f(x) || !xp_is_finite_f(y)) return 0u;
+
+    uint32_t packed, a, ia, sra, sga, sba;
+    xp_prep_color(rgba, &packed, &a, &ia, &sra, &sga, &sba);
+    if (a == 0u) return 0u;
+
+    if (scale == 0u) scale = 1u;
+    if (scale > 8u) scale = 8u;
+
+    int32_t isc = (int32_t)scale;
+    int32_t adv = 8 * isc;
+    int32_t line_adv = 10 * isc;
+    double start_x = (double)x;
+    double cx = start_x;
+    double cy = (double)y;
+    double fbw = (double)fb_w;
+    double fbh = (double)fb_h;
+
+    size_t glyphs_drawn = 0u;
+
+    for (size_t i = 0u; i < len; i++) {
+        uint8_t ch = text[i];
+        if (ch == '\r') continue;
+        if (ch == '\n') {
+            cx = start_x;
+            cy += (double)line_adv;
+            if (cy >= fbh) break;
+            continue;
+        }
+        if (ch == '\t') {
+            cx += (double)(adv * 2);
+            continue;
+        }
+        if (ch < 32u || ch > 126u) {
+            cx += (double)adv;
+            continue;
+        }
+        if (ch == 32u) {
+            cx += (double)adv;
+            continue;
+        }
+
+        double gx = cx;
+        double gy = cy;
+        cx += (double)adv;
+
+        /* Quick reject outside framebuffer */
+        if (gx + (double)adv <= 0.0 || gx >= fbw || gy + (double)adv <= 0.0 || gy >= fbh) {
+            continue;
+        }
+
+        int32_t base_x = (int32_t)(gx >= 0.0 ? gx : gx - 0.999999);
+        int32_t base_y = (int32_t)(gy >= 0.0 ? gy : gy - 0.999999);
+        const uint8_t *glyph = xl_font8x8[ch - 32u];
+        int drew_any = 0;
+
+        for (int32_t gr = 0; gr < 8; gr++) {
+            uint8_t bits = glyph[gr];
+            if (bits == 0u) continue;
+            int32_t py0 = base_y + gr * isc;
+            int32_t py1 = py0 + isc;
+            if (py1 <= 0 || py0 >= (int32_t)fb_h) continue;
+            if (py0 < 0) py0 = 0;
+            if (py1 > (int32_t)fb_h) py1 = (int32_t)fb_h;
+
+            /* Coalesce consecutive set bits in this glyph row into horizontal spans */
+            int32_t gc = 0;
+            while (gc < 8) {
+                while (gc < 8 && !((bits >> (7 - gc)) & 1u)) gc++;
+                if (gc >= 8) break;
+                int32_t run_start = gc;
+                while (gc < 8 && ((bits >> (7 - gc)) & 1u)) gc++;
+                int32_t px0 = base_x + run_start * isc;
+                int32_t px1 = base_x + gc * isc;
+                if (px1 <= 0 || px0 >= (int32_t)fb_w) continue;
+                if (px0 < 0) px0 = 0;
+                if (px1 > (int32_t)fb_w) px1 = (int32_t)fb_w;
+                int32_t span = px1 - px0;
+                if (span <= 0) continue;
+                for (int32_t py = py0; py < py1; py++) {
+                    uint8_t *row = fb + ((size_t)py * (size_t)fb_w + (size_t)px0) * 4u;
+                    xp_fill_span(row, span, packed, a, ia, sra, sga, sba);
+                }
+                drew_any = 1;
+            }
+        }
+        if (drew_any) glyphs_drawn++;
+    }
+    return glyphs_drawn;
+}
+
+XENO_KERNEL_API int xl_paint_border(
+    uint8_t *fb,
+    uint32_t fb_w,
+    uint32_t fb_h,
+    float x,
+    float y,
+    float w,
+    float h,
+    float border_w,
+    uint32_t rgba
+) {
+    if (!xp_valid_fb(fb, fb_w, fb_h)) return 0;
+    if (!xp_is_finite_f(x) || !xp_is_finite_f(y) || !xp_is_finite_f(w) ||
+        !xp_is_finite_f(h) || !xp_is_finite_f(border_w)) return 0;
+    if (w <= 0.0f || h <= 0.0f || border_w <= 0.0f) return 0;
+
+    uint32_t packed, a, ia, sra, sga, sba;
+    xp_prep_color(rgba, &packed, &a, &ia, &sra, &sga, &sba);
+    if (a == 0u) return 0;
+
+    double dx = (double)x;
+    double dy = (double)y;
+    double dw = (double)w;
+    double dh = (double)h;
+    double bw = (double)border_w;
+
+    /* Non-overlapping 4-edge decomposition so translucent borders never double-blend */
+    double top_h = (bw < dh) ? bw : dh;
+    double rem_h = dh - top_h;
+    double bot_h = (bw < rem_h) ? bw : rem_h;
+    double mid_h = rem_h - bot_h;
+    double left_w = (bw < dw) ? bw : dw;
+    double right_w = (bw < (dw - left_w)) ? bw : (dw - left_w);
+
+    int drawn = 0;
+    drawn |= xp_paint_rect_d(fb, fb_w, fb_h, dx, dy, dw, top_h, packed, a, ia, sra, sga, sba);
+    if (bot_h > 0.0) {
+        drawn |= xp_paint_rect_d(fb, fb_w, fb_h, dx, dy + dh - bot_h, dw, bot_h, packed, a, ia, sra, sga, sba);
+    }
+    if (mid_h > 0.0) {
+        drawn |= xp_paint_rect_d(fb, fb_w, fb_h, dx, dy + top_h, left_w, mid_h, packed, a, ia, sra, sga, sba);
+        if (right_w > 0.0) {
+            drawn |= xp_paint_rect_d(fb, fb_w, fb_h, dx + dw - right_w, dy + top_h, right_w, mid_h, packed, a, ia, sra, sga, sba);
+        }
+    }
+    return drawn ? 1 : 0;
+}
+
+XENO_KERNEL_API int xl_paint_rounded_rect(
+    uint8_t *fb,
+    uint32_t fb_w,
+    uint32_t fb_h,
+    float x,
+    float y,
+    float w,
+    float h,
+    float radius,
+    uint32_t rgba
+) {
+    if (!xp_valid_fb(fb, fb_w, fb_h)) return 0;
+    if (!xp_is_finite_f(x) || !xp_is_finite_f(y) || !xp_is_finite_f(w) || !xp_is_finite_f(h)) return 0;
+    if (w <= 0.0f || h <= 0.0f) return 0;
+
+    uint32_t packed, a, ia, sra, sga, sba;
+    xp_prep_color(rgba, &packed, &a, &ia, &sra, &sga, &sba);
+    if (a == 0u) return 0;
+
+    double dx0 = (double)x;
+    double dy0 = (double)y;
+    double dw = (double)w;
+    double dh = (double)h;
+    double dx1 = dx0 + dw;
+    double dy1 = dy0 + dh;
+
+    double r = (xp_is_finite_f(radius) && radius > 0.0f) ? (double)radius : 0.0;
+    if (r > dw * 0.5) r = dw * 0.5;
+    if (r > dh * 0.5) r = dh * 0.5;
+
+    if (r < 0.5) {
+        return xp_paint_rect_d(fb, fb_w, fb_h, dx0, dy0, dw, dh, packed, a, ia, sra, sga, sba);
+    }
+
+    int32_t x0, y0, x1, y1;
+    if (!xp_clamp_box_d(dx0, dy0, dw, dh, fb_w, fb_h, &x0, &y0, &x1, &y1)) return 0;
+
+    double r2 = r * r;
+    double left_cx = dx0 + r;
+    double right_cx = dx1 - r;
+    double top_cy = dy0 + r;
+    double bot_cy = dy1 - r;
+    int drawn = 0;
+
+    for (int32_t py = y0; py < y1; py++) {
+        double cy = (double)py + 0.5;
+        double dy_c = 0.0;
+        if (cy < top_cy) {
+            dy_c = top_cy - cy;
+        } else if (cy > bot_cy) {
+            dy_c = cy - bot_cy;
+        }
+
+        int32_t sx0 = x0;
+        int32_t sx1 = x1;
+
+        if (dy_c > 0.0) {
+            double dy2 = dy_c * dy_c;
+            if (dy2 > r2) continue;
+
+            /* Left edge: binary search first pixel center inside circle (zero sqrt) */
+            if (((double)sx0 + 0.5) < left_cx) {
+                double dx_l = left_cx - ((double)sx0 + 0.5);
+                if (dx_l * dx_l + dy2 > r2) {
+                    int32_t lo = sx0;
+                    int32_t hi = (int32_t)left_cx + 1;
+                    if (hi > sx1) hi = sx1;
+                    while (lo < hi) {
+                        int32_t mid = lo + (hi - lo) / 2;
+                        double d = left_cx - ((double)mid + 0.5);
+                        if (d <= 0.0 || d * d + dy2 <= r2) {
+                            hi = mid;
+                        } else {
+                            lo = mid + 1;
+                        }
+                    }
+                    sx0 = lo;
+                }
+            }
+
+            /* Right edge: binary search last pixel center inside circle (zero sqrt) */
+            if (((double)(sx1 - 1) + 0.5) > right_cx && sx1 > sx0) {
+                double dx_r = ((double)(sx1 - 1) + 0.5) - right_cx;
+                if (dx_r * dx_r + dy2 > r2) {
+                    int32_t lo = (int32_t)right_cx;
+                    int32_t hi = sx1;
+                    if (lo < sx0) lo = sx0;
+                    while (lo < hi) {
+                        int32_t mid = lo + (hi - lo) / 2;
+                        double d = ((double)mid + 0.5) - right_cx;
+                        if (d <= 0.0 || d * d + dy2 <= r2) {
+                            lo = mid + 1;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    sx1 = lo;
+                }
+            }
+        }
+
+        if (sx1 > sx0) {
+            uint8_t *row = fb + ((size_t)py * (size_t)fb_w + (size_t)sx0) * 4u;
+            xp_fill_span(row, sx1 - sx0, packed, a, ia, sra, sga, sba);
+            drawn = 1;
+        }
+    }
+
+    return drawn;
 }

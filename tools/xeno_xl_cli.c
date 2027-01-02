@@ -8,7 +8,7 @@
  *   xeno-xl-cli dom    <file.html>
  *   xeno-xl-cli css    <file.css>
  *   xeno-xl-cli shield <file.html>
- *   xeno-xl-cli render <file.html> <out.xmg|out.ppm> [--css f.css] [--size WxH] [--scroll Y]
+ *   xeno-xl-cli render <file.html> <out.xmg|out.ppm> [--css f.css] [--size WxH] [--scroll Y] [--text label]
  * ========================================================================= */
 
 #define _POSIX_C_SOURCE 200809L
@@ -109,7 +109,7 @@ static void print_usage(void) {
         "  xeno-xl-cli dom    <file.html>\n"
         "  xeno-xl-cli css    <file.css>\n"
         "  xeno-xl-cli shield <file.html>\n"
-        "  xeno-xl-cli render <file.html> <out.xmg|out.ppm> [--css f.css] [--size WxH] [--scroll Y]\n"
+        "  xeno-xl-cli render <file.html> <out.xmg|out.ppm> [--css f.css] [--size WxH] [--scroll Y] [--text label]\n"
     );
 }
 
@@ -169,6 +169,7 @@ int main(int argc, char **argv) {
         const char *html_path = argv[2];
         const char *out_path = argv[3];
         const char *css_path = NULL;
+        const char *overlay_text = NULL;
         uint32_t w = 1200u, h = 800u;
         float scroll_y = 0.0f;
 
@@ -182,6 +183,10 @@ int main(int argc, char **argv) {
                 }
             } else if (strcmp(argv[i], "--scroll") == 0 && i + 1 < argc) {
                 scroll_y = (float)atof(argv[++i]);
+            } else if (strcmp(argv[i], "--text") == 0) {
+                if (i + 1 < argc && argv[i + 1][0] != '-') {
+                    overlay_text = argv[++i];
+                }
             }
         }
 
@@ -196,6 +201,14 @@ int main(int argc, char **argv) {
 
         size_t vis = 0u;
         int painted = xl_layout_paint_doc(html, hn, css, cn, fb, w, h, scroll_y, &vis);
+        size_t glyphs = 0u;
+        if (overlay_text && overlay_text[0] != '\0') {
+            glyphs = xl_paint_text(
+                fb, w, h, 16.0f, 16.0f,
+                (const uint8_t *)overlay_text, strlen(overlay_text),
+                0xFFF2C97Du, 2u
+            );
+        }
 
         int ok = 0;
         size_t out_bytes = 0u;
@@ -212,8 +225,8 @@ int main(int argc, char **argv) {
             }
         }
         printf(
-            "XL_CLI_RENDER|viewport=%ux%u|visible=%zu|painted=%d|out_bytes=%zu|ok=%d\n",
-            (unsigned)w, (unsigned)h, vis, painted, out_bytes, ok
+            "XL_CLI_RENDER|viewport=%ux%u|visible=%zu|painted=%d|glyphs=%zu|out_bytes=%zu|ok=%d\n",
+            (unsigned)w, (unsigned)h, vis, painted, glyphs, out_bytes, ok
         );
         free(fb);
         free(css);

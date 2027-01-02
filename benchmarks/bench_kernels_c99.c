@@ -217,6 +217,70 @@ int main(void) {
     g_sink += (size_t)p2_sum;
     printf("BENCH|xl_layout_p2|%.3f|%.1f fps\n", t_p2, 20.0 / (t_p2 / 1000.0));
 
+    /* 8. xl_paint_text (8x8 bitmap glyphs at scale 2x) */
+    const char *sample_txt = "XENO-Browser v8.0 XL-Engine C99 Bitmap Text 0123456789!";
+    size_t sample_len = strlen(sample_txt);
+    t0 = now_ms();
+    size_t txt_sum = 0u;
+    for (int i = 0; i < 500; i++) {
+        txt_sum += xl_paint_text(
+            fb, fb_w, fb_h,
+            (float)((i * 11) % 300), (float)((i * 17) % 700),
+            (const uint8_t *)sample_txt, sample_len,
+            0xFFF2C97Du, 2u
+        );
+    }
+    double t_txt = now_ms() - t0;
+    assert(txt_sum > 0u);
+    g_sink += txt_sum;
+    printf("BENCH|xl_paint_text|%.3f|%.1f kglyph/s\n", t_txt, ((double)txt_sum / 1000.0) / (t_txt / 1000.0));
+
+    /* 9. xl_paint_rounded_rect (rounded cards with corner-distance span fill) */
+    t0 = now_ms();
+    int rr_sum = 0;
+    for (int i = 0; i < 400; i++) {
+        rr_sum += xl_paint_rounded_rect(
+            fb, fb_w, fb_h,
+            (float)((i * 19) % 800), (float)((i * 13) % 500),
+            260.0f, 160.0f, 14.0f,
+            0xFF1A2232u
+        );
+    }
+    double t_rr = now_ms() - t0;
+    assert(rr_sum == 400);
+    g_sink += (size_t)rr_sum;
+    printf("BENCH|xl_paint_rounded_rect|%.3f|%.1f Mpx/s\n", t_rr, (400.0 * 260.0 * 160.0 / 1e6) / (t_rr / 1000.0));
+
+    /* 10. xl_layout_flex_text (<style> + CSS vars + flex row + rounded borders + text) */
+    const char *flex_html =
+        "<style>:root { --bg: #0b0e14; --card: #151b28; --accent: #f2c97d; }"
+        "body { background: var(--bg); padding: 20px; }"
+        ".row { display: flex; flex-direction: row; gap: 16px; justify-content: space-between; margin-bottom: 16px; }"
+        ".c { background: var(--card); border: 1px solid rgba(242,201,125,0.4); border-radius: 10px; padding: 12px; width: 320px; }"
+        "h3 { color: var(--accent); margin: 0 0 6px 0; } p { color: #dce3ef; margin: 0; }</style>"
+        "<body>"
+        "<div class='row'><div class='c'><h3>Kernel</h3><p>Zero-dep ISO C99 engine</p></div>"
+        "<div class='c'><h3>CSS</h3><p>Vars rgba flex shorthands</p></div>"
+        "<div class='c'><h3>Paint</h3><p>Bitmap glyphs &amp; rounded rects</p></div></div>"
+        "<div class='row'><div class='c'><h3>Media</h3><p>XMG2 5-lane tANS-11</p></div>"
+        "<div class='c'><h3>Shield</h3><p>Ad &amp; tracker stripping</p></div>"
+        "<div class='c'><h3>Shell</h3><p>Native WebView2 host</p></div></div>"
+        "</body>";
+    size_t flex_vis = 0u;
+    t0 = now_ms();
+    int flex_sum = 0;
+    for (int i = 0; i < 60; i++) {
+        flex_sum += xl_layout_paint_doc(
+            (const uint8_t *)flex_html, strlen(flex_html),
+            NULL, 0u,
+            fb, fb_w, fb_h, 0.0f, &flex_vis
+        );
+    }
+    double t_flex = now_ms() - t0;
+    assert(flex_sum > 0 && flex_vis > 0u);
+    g_sink += (size_t)flex_sum + flex_vis;
+    printf("BENCH|xl_layout_flex_text|%.3f|%.1f fps\n", t_flex, 60.0 / (t_flex / 1000.0));
+
     free(html); free(dom_out); free(css); free(css_out); free(fb);
     free(sh_out); free(m_in); free(m_out); free(m_dst);
     free(lh); free(lm); free(lyt); free(lyb); free(lvis);
