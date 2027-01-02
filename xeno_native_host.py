@@ -56,7 +56,7 @@ except Exception:
 try:
     from xeno_updater import CURRENT_VERSION as XENO_CURRENT_VERSION
 except Exception:
-    XENO_CURRENT_VERSION = "v8.1.0"
+    XENO_CURRENT_VERSION = "v8.2.0"
 
 try:
     from xeno_power_features import (
@@ -69,6 +69,7 @@ try:
         build_force_dark_toggle_js as _pf_build_force_dark_toggle_js,
         build_site_info_summary as _pf_build_site_info_summary,
         build_speed_dial_ntp_html as _pf_build_speed_dial_ntp_html,
+        deduplicate_and_repair_bookmarks as _pf_deduplicate_and_repair_bookmarks,
         encode_qr_matrix as _pf_encode_qr_matrix,
         estimate_tab_memory_mb as _pf_estimate_tab_memory_mb,
         find_duplicate_tabs as _pf_find_duplicate_tabs,
@@ -85,6 +86,7 @@ except Exception:
     _pf_build_force_dark_toggle_js = None  # type: ignore[assignment]
     _pf_build_site_info_summary = None  # type: ignore[assignment]
     _pf_build_speed_dial_ntp_html = None  # type: ignore[assignment]
+    _pf_deduplicate_and_repair_bookmarks = None  # type: ignore[assignment]
     _pf_encode_qr_matrix = None  # type: ignore[assignment]
     _pf_estimate_tab_memory_mb = None  # type: ignore[assignment]
     _pf_find_duplicate_tabs = None  # type: ignore[assignment]
@@ -104,22 +106,27 @@ except Exception:
 try:
     from xeno_security_audit import (
         check_navigation_firewall as _sa_check_navigation_firewall,
+        compute_file_hashes as _sa_compute_file_hashes,
         detect_homograph_spoof as _sa_detect_homograph_spoof,
         grade_security_headers as _sa_grade_security_headers,
         inspect_download_filename as _sa_inspect_download_filename,
         redact_secrets as _sa_redact_secrets,
+        verify_file_checksum as _sa_verify_file_checksum,
     )
 except Exception:
     _sa_check_navigation_firewall = None  # type: ignore[assignment]
+    _sa_compute_file_hashes = None  # type: ignore[assignment]
     _sa_detect_homograph_spoof = None  # type: ignore[assignment]
     _sa_grade_security_headers = None  # type: ignore[assignment]
     _sa_inspect_download_filename = None  # type: ignore[assignment]
     _sa_redact_secrets = None  # type: ignore[assignment]
+    _sa_verify_file_checksum = None  # type: ignore[assignment]
 
 try:
     from xeno_smart_ux import (
         build_clean_print_css as _ux_build_clean_print_css,
         build_diagnostics_html as _ux_build_diagnostics_html,
+        dev_tool_transform as _ux_dev_tool_transform,
         eval_omnibox_instant as _ux_eval_omnibox_instant,
         rank_omnibox_frecency as _ux_rank_omnibox_frecency,
         should_exempt_from_sleep as _ux_should_exempt_from_sleep,
@@ -128,10 +135,39 @@ try:
 except Exception:
     _ux_build_clean_print_css = None  # type: ignore[assignment]
     _ux_build_diagnostics_html = None  # type: ignore[assignment]
+    _ux_dev_tool_transform = None  # type: ignore[assignment]
     _ux_eval_omnibox_instant = None  # type: ignore[assignment]
     _ux_rank_omnibox_frecency = None  # type: ignore[assignment]
     _ux_should_exempt_from_sleep = None  # type: ignore[assignment]
     _ux_unwrap_redirect_url = None  # type: ignore[assignment]
+
+try:
+    from xeno_sqlite_store import XenoSqliteStore as _XenoSqliteStoreCls
+except Exception:
+    _XenoSqliteStoreCls = None  # type: ignore[assignment,misc]
+
+try:
+    from xeno_sync_v3 import (
+        LocalFolderSyncAdapter as _LocalFolderSyncAdapterCls,
+        SyncRecord as _SyncRecordCls,
+        compute_sync_diff as _sync_v3_compute_diff,
+        merge_sync_records as _sync_v3_merge_records,
+    )
+except Exception:
+    _LocalFolderSyncAdapterCls = None  # type: ignore[assignment,misc]
+    _SyncRecordCls = None  # type: ignore[assignment,misc]
+    _sync_v3_compute_diff = None  # type: ignore[assignment]
+    _sync_v3_merge_records = None  # type: ignore[assignment]
+
+try:
+    from xeno_diagnostics_export import export_diagnostics_zip as _diag_export_zip
+except Exception:
+    _diag_export_zip = None  # type: ignore[assignment]
+
+try:
+    from xeno_password_vault import VaultSessionLock as _VaultSessionLockCls
+except Exception:
+    _VaultSessionLockCls = None  # type: ignore[assignment,misc]
 
 
 AUTO_SLEEP_CHOICES: Tuple[int, ...] = (5, 10, 15, 30, 0)  # 0 = Off
@@ -833,6 +869,119 @@ def build_visible_tab_indices(tabs: Sequence[Mapping[str, Any]], active_idx: int
     return out
 
 
+DOH_PRESETS: Dict[str, str] = {
+    "off": "",
+    "quad9": "https://dns.quad9.net/dns-query",
+    "cloudflare": "https://cloudflare-dns.com/dns-query",
+    "mullvad": "https://dns.mullvad.net/dns-query",
+    "adguard": "https://dns.adguard-dns.com/dns-query",
+}
+
+
+def resolve_doh_preset(preset: str) -> str:
+    """Return the DoH HTTPS template URL for a preset key (empty string for 'off'/unknown)."""
+    return DOH_PRESETS.get(str(preset or "").strip().lower(), "")
+
+
+def format_zoom_badge(zoom: float) -> str:
+    """Return a compact omnibox zoom badge (e.g. '110%') when zoom != 1.0, else ''."""
+    try:
+        z = float(zoom)
+    except (TypeError, ValueError):
+        return ""
+    if not (0.25 <= z <= 5.0) or abs(z - 1.0) < 0.005:
+        return ""
+    return f"{int(round(z * 100))}%"
+
+
+def normalize_custom_workspaces(raw: Any) -> List[Dict[str, Any]]:
+    """Sanitize persisted custom workspace definitions, excluding built-in IDs."""
+    if not isinstance(raw, list):
+        return []
+    builtin_ids = {str(w["id"]) for w in WORKSPACE_DEFS}
+    seen: set[str] = set()
+    out: List[Dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, Mapping):
+            continue
+        raw_id = str(item.get("id") or item.get("label") or "").strip()
+        if not raw_id:
+            continue
+        wid = sanitize_workspace_id(raw_id)
+        if wid in builtin_ids or wid in seen:
+            continue
+        label = str(item.get("label") or wid.capitalize()).strip()[:40]
+        if not label:
+            continue
+        rgb_raw = item.get("accent_rgb")
+        if isinstance(rgb_raw, (list, tuple)) and len(rgb_raw) == 3:
+            try:
+                rgb: Tuple[int, int, int] = (
+                    max(0, min(255, int(rgb_raw[0]))),
+                    max(0, min(255, int(rgb_raw[1]))),
+                    max(0, min(255, int(rgb_raw[2]))),
+                )
+            except (TypeError, ValueError):
+                rgb = (242, 201, 125)
+        else:
+            rgb = (242, 201, 125)
+        seen.add(wid)
+        out.append({"id": wid, "label": label, "accent_rgb": list(rgb)})
+        if len(out) >= 16:
+            break
+    return out
+
+
+def add_custom_workspace(
+    prefs: Dict[str, Any],
+    name: str,
+    accent_rgb: Tuple[int, int, int] = (242, 201, 125),
+) -> Dict[str, Any]:
+    """Add a custom workspace entry into ``prefs['custom_workspaces']`` and return it."""
+    label = str(name or "").strip()[:40]
+    if not label:
+        raise ValueError("Workspace name must be non-empty")
+    existing = normalize_custom_workspaces(prefs.get("custom_workspaces"))
+    builtin_ids = {str(w["id"]) for w in WORKSPACE_DEFS}
+    used_ids = builtin_ids | {str(w["id"]) for w in existing}
+    base_id = sanitize_workspace_id(label)
+    cand_id = base_id
+    suffix = 2
+    while cand_id in used_ids:
+        cand_id = f"{base_id}-{suffix}"
+        suffix += 1
+    entry: Dict[str, Any] = {
+        "id": cand_id,
+        "label": label,
+        "accent_rgb": [
+            max(0, min(255, int(accent_rgb[0]))),
+            max(0, min(255, int(accent_rgb[1]))),
+            max(0, min(255, int(accent_rgb[2]))),
+        ],
+    }
+    existing.append(entry)
+    prefs["custom_workspaces"] = existing
+    return dict(entry)
+
+
+def rename_custom_workspace(prefs: Dict[str, Any], ws_id: str, new_name: str) -> bool:
+    """Rename a custom workspace in ``prefs['custom_workspaces']``. Returns True if updated."""
+    target = sanitize_workspace_id(ws_id)
+    label = str(new_name or "").strip()[:40]
+    if not label:
+        raise ValueError("Workspace name must be non-empty")
+    existing = normalize_custom_workspaces(prefs.get("custom_workspaces"))
+    updated = False
+    for item in existing:
+        if item["id"] == target:
+            item["label"] = label
+            updated = True
+            break
+    if updated:
+        prefs["custom_workspaces"] = existing
+    return updated
+
+
 def sanitize_workspace_id(ws_id: str) -> str:
     clean = re.sub(r"[^a-z0-9_-]", "", (ws_id or "perso").strip().lower())
     return clean or "perso"
@@ -843,12 +992,93 @@ def workspace_profile_dir(base_profile_dir: str, workspace_id: str) -> str:
     return os.path.join(base_profile_dir, "workspaces", ws)
 
 
-def get_workspace_def(workspace_id: str) -> Dict[str, Any]:
+def get_workspace_def(
+    workspace_id: str,
+    custom_workspaces: Optional[Sequence[Mapping[str, Any]]] = None,
+) -> Dict[str, Any]:
     ws = sanitize_workspace_id(workspace_id)
     for item in WORKSPACE_DEFS:
         if item["id"] == ws:
             return item
+    if custom_workspaces:
+        for cw in custom_workspaces:
+            if sanitize_workspace_id(str(cw.get("id") or "")) == ws:
+                return dict(cw)
     return WORKSPACE_DEFS[0]
+
+
+def verify_download_sha256(path: str, expected: str = "") -> Dict[str, Any]:
+    """Compute SHA-256/SHA-512 for a download or verify against an expected checksum."""
+    exp = str(expected or "").strip()
+    if exp:
+        if _sa_verify_file_checksum is None:
+            raise RuntimeError("xeno_security_audit.verify_file_checksum unavailable")
+        return dict(_sa_verify_file_checksum(path, exp))
+    if _sa_compute_file_hashes is None:
+        raise RuntimeError("xeno_security_audit.compute_file_hashes unavailable")
+    return dict(_sa_compute_file_hashes(path))
+
+
+def open_history_sqlite(profile_dir: str) -> Any:
+    """Open profile SQLite WAL+FTS5 store and idempotently migrate legacy JSON files."""
+    if _XenoSqliteStoreCls is None:
+        return None
+    base = os.path.abspath(profile_dir)
+    os.makedirs(base, exist_ok=True)
+    db_path = os.path.join(base, "xeno_history.sqlite3")
+    store = _XenoSqliteStoreCls(db_path)
+    hist_json = os.path.join(base, "history.json")
+    dl_json = os.path.join(base, "downloads.json")
+    if os.path.isfile(hist_json) or os.path.isfile(dl_json):
+        store.migrate_from_json(
+            history_path=hist_json if os.path.isfile(hist_json) else None,
+            downloads_path=dl_json if os.path.isfile(dl_json) else None,
+        )
+    return store
+
+
+def search_history_fts(store: Any, query: str, limit: int = 500) -> List[Dict[str, Any]]:
+    """Query SQLite WAL+FTS5 history with ``site:``, ``before:``, and ``after:`` DSL."""
+    if store is None:
+        return []
+    return list(store.search_history(query=query, limit=limit))
+
+
+def create_vault_session_lock(idle_seconds: float = 300.0) -> Any:
+    """Create a VaultSessionLock guard (default 5-minute idle auto-lock)."""
+    if _VaultSessionLockCls is None:
+        return None
+    return _VaultSessionLockCls(idle_seconds=idle_seconds)
+
+
+def run_folder_sync_v3(
+    folder_path: str,
+    passphrase: str,
+    local_records: Sequence[Any],
+) -> Dict[str, Any]:
+    """Run an encrypted LWW incremental Sync v3 pass against a local folder."""
+    if _LocalFolderSyncAdapterCls is None or _sync_v3_merge_records is None:
+        raise RuntimeError("xeno_sync_v3 unavailable")
+    adapter = _LocalFolderSyncAdapterCls(folder_path)
+    return dict(adapter.sync_with(local_records, passphrase))
+
+
+def export_host_diagnostics_bundle(
+    output_path: str,
+    info: Mapping[str, Any],
+    logs: Sequence[str] = (),
+) -> Dict[str, Any]:
+    """Write an anonymized diagnostics .zip bundle with secret/path scrubbing."""
+    if _diag_export_zip is None:
+        raise RuntimeError("xeno_diagnostics_export unavailable")
+    return dict(_diag_export_zip(output_path, info, logs=logs))
+
+
+def run_dev_tool(mode: str, text: str) -> Dict[str, Any]:
+    """Run offline dev tool transform (jwt_decode, base64_encode/decode, json_pretty, xml_pretty)."""
+    if _ux_dev_tool_transform is None:
+        raise RuntimeError("xeno_smart_ux.dev_tool_transform unavailable")
+    return dict(_ux_dev_tool_transform(mode, text))
 
 
 def _atomic_write_json(path: str, payload: Any, indent: int = 2) -> None:
@@ -1480,7 +1710,7 @@ def should_prompt_session_restore(clean_exit: bool, startup_pref: str, saved_url
 
 def load_host_prefs(base_profile_dir: str) -> Dict[str, Any]:
     path = os.path.join(base_profile_dir, "host_prefs.json")
-    defaults = {
+    defaults: Dict[str, Any] = {
         "auto_sleep_minutes": 10,
         "sidebar_visible": True,
         "top_tabs_visible": True,
@@ -1490,6 +1720,8 @@ def load_host_prefs(base_profile_dir: str) -> Dict[str, Any]:
         "strip_tracking_params": True,
         "force_dark_origins": [],
         "mute_background_tabs": False,
+        "custom_workspaces": [],
+        "doh_preset": "off",
     }
     if not os.path.isfile(path):
         return dict(defaults)
@@ -1513,6 +1745,11 @@ def load_host_prefs(base_profile_dir: str) -> Dict[str, Any]:
             out["force_dark_origins"] = [
                 str(o).strip() for o in data["force_dark_origins"] if isinstance(o, str) and str(o).strip()
             ][:512]
+        if isinstance(data.get("custom_workspaces"), list):
+            out["custom_workspaces"] = normalize_custom_workspaces(data["custom_workspaces"])
+        if isinstance(data.get("doh_preset"), str):
+            dp = data["doh_preset"].strip().lower()
+            out["doh_preset"] = dp if dp in DOH_PRESETS else "off"
         if isinstance(data.get("active_workspace"), str):
             out["active_workspace"] = sanitize_workspace_id(data["active_workspace"])
         if isinstance(data.get("zoom_by_site"), dict):
@@ -1748,6 +1985,9 @@ PALETTE_COMMANDS: List[Dict[str, str]] = [
     {"kind": "cmd", "id": "qr_share", "label": "▣ Share Page via QR Code", "keywords": "qr code share mobile scan link"},
     {"kind": "cmd", "id": "closed_tabs_picker", "label": "↺ Recently Closed Tabs Picker (Ctrl+Shift+H)", "keywords": "closed tabs restore reopen history picker"},
     {"kind": "cmd", "id": "open_diagnostics", "label": "🩺 Open System Diagnostics (xeno://diagnostics)", "keywords": "diagnostics health system info status"},
+    {"kind": "cmd", "id": "export_diagnostics", "label": "📦 Export Anonymized Diagnostics (.zip)", "keywords": "diagnostics export zip support bundle anonymized logs"},
+    {"kind": "cmd", "id": "manage_workspaces", "label": "🗂 Manage Custom Workspaces (Add / Rename)", "keywords": "workspace custom add rename create manage"},
+    {"kind": "cmd", "id": "dev_tools", "label": "🧰 Offline Dev Tools (JWT / Base64 / JSON / XML)", "keywords": "devtools jwt base64 json xml format decode encode"},
 ]
 
 
@@ -2029,6 +2269,12 @@ def _run_unified_win32_host_sta(
     )
 
     pw_vault = PasswordVault(profile_dir)
+    vault_session_lock: Any = create_vault_session_lock(idle_seconds=300.0)
+    history_sqlite_holder: List[Any] = [None]
+    try:
+        history_sqlite_holder[0] = open_history_sqlite(profile_dir)
+    except Exception as exc:
+        print(f"[xeno-host] SQLite WAL+FTS5 history init error: {exc}", flush=True)
 
     adblock_engine: Any = None
     if _AdblockEngineCls is not None:
@@ -2472,6 +2718,8 @@ def _run_unified_win32_host_sta(
     url_box.Font = f_mono
     url_box.Margin = Padding(px(2), px(6), px(4), px(3))
 
+    btn_zoom_badge = make_btn("", 50, fg=c_cyan, height=28, font=f_small)
+    btn_zoom_badge.Visible = False
     btn_star = make_btn("", 32, fg=c_brass, height=32, icon=_vec_bmp("star", COLOR_BRASS, 14))
     btn_go = make_btn("GO", 42, fg=c_brass, height=32)
     btn_cmdk = make_btn(" K", 48, fg=c_brass, height=32, icon=_vec_bmp("cmdk", COLOR_BRASS, 13))
@@ -2484,11 +2732,11 @@ def _run_unified_win32_host_sta(
     btn_jingle = make_btn("", 32, fg=c_brass, height=32, icon=_vec_bmp("music", COLOR_BRASS, 14))
 
     nav_left = [btn_sidebar, btn_back, btn_fwd, btn_reload, lock_pic]
-    nav_right = [btn_star, btn_go, btn_cmdk, btn_shield, btn_split, btn_pip, btn_extract, btn_sleep, btn_hub, btn_jingle]
+    nav_right = [btn_zoom_badge, btn_star, btn_go, btn_cmdk, btn_shield, btn_split, btn_pip, btn_extract, btn_sleep, btn_hub, btn_jingle]
 
     for ctrl in (
         btn_sidebar, btn_back, btn_fwd, btn_reload, lock_pic,
-        url_box, btn_star, btn_go, btn_cmdk, btn_shield, btn_split, btn_pip,
+        url_box, btn_zoom_badge, btn_star, btn_go, btn_cmdk, btn_shield, btn_split, btn_pip,
         btn_extract, btn_sleep, btn_hub, btn_jingle,
     ):
         nav_bar.Controls.Add(ctrl)
@@ -2575,6 +2823,94 @@ def _run_unified_win32_host_sta(
     hover_bar.Padding = Padding(px(8), 0, px(8), 0)
     hover_bar.AutoEllipsis = True
     hover_bar.Visible = False
+
+    # Non-blocking Download Toast / Shelf Bar (#12)
+    latest_dl_path = [""]
+    download_shelf = Panel()
+    download_shelf.Dock = DockStyle.Bottom
+    download_shelf.Height = px(32)
+    download_shelf.BackColor = Color.FromArgb(14, 18, 28)
+    download_shelf.Padding = Padding(px(8), px(3), px(8), px(3))
+    download_shelf.Visible = False
+
+    btn_dl_dismiss = make_btn("×", 28, fg=c_muted, height=24, font=f_small)
+    btn_dl_dismiss.Dock = DockStyle.Right
+    btn_dl_open_folder = make_btn("Open Folder", 96, fg=c_cyan, height=24, font=f_small)
+    btn_dl_open_folder.Dock = DockStyle.Right
+    btn_dl_open_file = make_btn("Open File", 82, fg=c_emerald, height=24, font=f_small)
+    btn_dl_open_file.Dock = DockStyle.Right
+    lbl_dl_shelf = Label()
+    lbl_dl_shelf.Dock = DockStyle.Fill
+    lbl_dl_shelf.ForeColor = c_text
+    lbl_dl_shelf.Font = f_small
+    lbl_dl_shelf.TextAlign = ContentAlignment.MiddleLeft
+    lbl_dl_shelf.AutoEllipsis = True
+    lbl_dl_shelf.Text = ""
+
+    download_shelf.Controls.Add(lbl_dl_shelf)
+    download_shelf.Controls.Add(btn_dl_open_file)
+    download_shelf.Controls.Add(btn_dl_open_folder)
+    download_shelf.Controls.Add(btn_dl_dismiss)
+
+    def _update_download_shelf(dl_path: str, state_label: str) -> None:
+        if not dl_path:
+            return
+        latest_dl_path[0] = dl_path
+        fname = os.path.basename(dl_path)
+        st_low = str(state_label or "").lower()
+        status_txt = "Completed" if "completed" in st_low else ("Interrupted" if "interrupted" in st_low else "Downloading…")
+        icon_txt = "✓" if "completed" in st_low else ("!" if "interrupted" in st_low else "⬇")
+        fg_col = c_emerald if "completed" in st_low else (c_amber if "interrupted" in st_low else c_cyan)
+
+        def _apply_shelf() -> None:
+            if download_shelf.IsDisposed:
+                return
+            lbl_dl_shelf.Text = f"{icon_txt} {fname} — {status_txt}"
+            lbl_dl_shelf.ForeColor = fg_col
+            download_shelf.Visible = True
+            download_shelf.BringToFront()
+
+        _ui_dispatch(form, _apply_shelf)
+
+    def _dl_shelf_open_file(_s: Any = None, _e: Any = None) -> None:
+        p = latest_dl_path[0]
+        if not p:
+            return
+        try:
+            if os.path.isfile(p):
+                if is_dangerous_download_ext(p):
+                    dl_audit = inspect_host_download(p)
+                    dl_reasons = "\n".join(str(r) for r in (dl_audit.get("reasons") or []))
+                    warn_detail = f"\n{dl_reasons}" if dl_reasons else ""
+                    if MessageBox.Show(
+                        f"This file triggered a security warning ({os.path.basename(p)}).{warn_detail}\n\nOpen it anyway?",
+                        "XENO Security Warning",
+                        MessageBoxButtons.YesNo,
+                        MessageBoxIcon.Warning,
+                    ) != DialogResult.Yes:
+                        return
+                _startfile = getattr(os, "startfile", None)
+                if _startfile is not None:
+                    _startfile(p)
+        except Exception as exc:
+            MessageBox.Show(str(exc), "XENO Downloads", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+
+    def _dl_shelf_open_folder(_s: Any = None, _e: Any = None) -> None:
+        p = latest_dl_path[0]
+        target_dir = os.path.dirname(p) if p else os.path.join(profile_dir, "downloads")
+        try:
+            os.makedirs(target_dir, exist_ok=True)
+            _startfile = getattr(os, "startfile", None)
+            if _startfile is not None:
+                _startfile(target_dir)
+        except Exception as exc:
+            MessageBox.Show(str(exc), "XENO Downloads", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+
+    btn_dl_open_file.Click += _dl_shelf_open_file
+    btn_dl_open_folder.Click += _dl_shelf_open_folder
+    btn_dl_dismiss.Click += lambda _s, _e: setattr(download_shelf, "Visible", False)
+
+    primary_host.Controls.Add(download_shelf)
     primary_host.Controls.Add(hover_bar)
 
     # Dark XENO In-Page Find Bar (Ctrl+F)
@@ -2933,7 +3269,7 @@ def _run_unified_win32_host_sta(
         try:
             pad = nav_bar.Padding
             left_w = [int(c.Width + c.Margin.Horizontal) for c in nav_left]
-            right_w = [int(c.Width + c.Margin.Horizontal) for c in nav_right]
+            right_w = [int(c.Width + c.Margin.Horizontal) if c.Visible else 0 for c in nav_right]
             layout = compute_nav_layout(
                 int(nav_bar.ClientSize.Width),
                 int(pad.Left),
@@ -2984,11 +3320,21 @@ def _run_unified_win32_host_sta(
         except Exception:
             return 1.0
 
+    def _update_zoom_badge(z: float) -> None:
+        badge_txt = format_zoom_badge(z)
+        was_vis = bool(btn_zoom_badge.Visible)
+        btn_zoom_badge.Text = badge_txt
+        btn_zoom_badge.Visible = bool(badge_txt)
+        if bool(badge_txt) != was_vis:
+            _resize_url_box()
+
     def _apply_site_zoom(wv: Any, u: str, tab_obj: Optional[Dict[str, Any]] = None) -> None:
         try:
+            eph_z = tab_obj.get("_ephemeral_zoom") if tab_obj is not None else None
+            target_z = float(eph_z) if isinstance(eph_z, (int, float)) else _zoom_for(u)
             if wv is not None and not wv.IsDisposed:
-                eph_z = tab_obj.get("_ephemeral_zoom") if tab_obj is not None else None
-                wv.ZoomFactor = float(eph_z) if isinstance(eph_z, (int, float)) else _zoom_for(u)
+                wv.ZoomFactor = target_z
+            _ui_dispatch(form, lambda z_val=target_z: _update_zoom_badge(z_val))
         except Exception:
             pass
 
@@ -4522,6 +4868,8 @@ def _run_unified_win32_host_sta(
                     cur_path = str(args.ResultFilePath or path_holder[0] or "")
                     path_holder[0] = cur_path
                     state_str = str(op.State)
+                    if cur_path:
+                        _update_download_shelf(cur_path, state_str)
                     if daily is not None and cur_path and not private and _ws_persist_allowed(ws_id):
                         try:
                             daily.record_download(
@@ -5208,6 +5556,8 @@ def _run_unified_win32_host_sta(
         hover_bar.Visible = False
         _update_lock(cur["url"])
         _update_star_btn(cur["url"])
+        _eph_cur_z = cur.get("_ephemeral_zoom")
+        _update_zoom_badge(float(_eph_cur_z) if isinstance(_eph_cur_z, (int, float)) else _zoom_for(cur["url"]))
         refresh_sidebar_tabs()
         if find_bar.Visible:
             if find_box.Text.strip():
@@ -6042,6 +6392,12 @@ def _run_unified_win32_host_sta(
                     open_closed_tabs_picker_dialog()
                 elif cid == "open_diagnostics":
                     add_tab("xeno://diagnostics", switch=True)
+                elif cid == "export_diagnostics":
+                    export_diagnostics_interactive()
+                elif cid == "manage_workspaces":
+                    open_workspaces_dialog()
+                elif cid == "dev_tools":
+                    open_dev_tools_dialog()
                 elif cid and cid.startswith("ws_"):
                     switch_workspace(cid[3:])
 
@@ -6139,6 +6495,194 @@ def _run_unified_win32_host_sta(
                     core.ExecuteScriptAsync(_pf_build_force_dark_toggle_js(enabled))
                 except Exception:
                     pass
+
+    def export_diagnostics_interactive(_s: Any = None, _e: Any = None) -> None:
+        if _diag_export_zip is None:
+            MessageBox.Show("Diagnostics exporter unavailable.", "XENO Diagnostics", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+            return
+        try:
+            from System.Windows.Forms import SaveFileDialog
+            sfd = SaveFileDialog()
+            sfd.Filter = "ZIP archives (*.zip)|*.zip"
+            sfd.FileName = "xeno-diagnostics.zip"
+            if sfd.ShowDialog(form) != DialogResult.OK:
+                return
+            info: Dict[str, Any] = {
+                "version": XENO_CURRENT_VERSION,
+                "platform": sys.platform,
+                "python": sys.version.split()[0],
+                "active_workspace": current_ws[0],
+                "tab_counts": {k: len(v) for k, v in workspace_tabs.items()},
+                "shield_enabled": bool(shield_enabled[0]),
+                "shield_blocked": int(shield_blocked[0]),
+                "doh_preset": str(host_prefs.get("doh_preset", "off")),
+                "custom_workspaces_count": len(host_prefs.get("custom_workspaces") or []),
+            }
+            res = export_host_diagnostics_bundle(str(sfd.FileName), info, logs=[])
+            MessageBox.Show(
+                f"Exported anonymized diagnostics bundle:\n{res['path']}\n\nSHA-256: {res['sha256']}\nSize: {res['size_bytes']} bytes",
+                "XENO Diagnostics Export",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information,
+            )
+        except Exception as exc:
+            MessageBox.Show(str(exc), "XENO Diagnostics Export", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+
+    def open_workspaces_dialog(_s: Any = None, _e: Any = None) -> None:
+        d = _dialog_form("XENO Custom Workspaces", 600, 400)
+        top_p = Panel()
+        top_p.Dock = DockStyle.Top
+        top_p.Height = px(44)
+        top_p.BackColor = c_bar
+        tb_name = TextBox()
+        tb_name.SetBounds(px(10), px(10), px(290), px(24))
+        tb_name.BackColor = c_bg
+        tb_name.ForeColor = c_text
+        tb_name.Font = f_mono
+        tb_name.BorderStyle = BorderStyle.FixedSingle
+        b_add = make_btn("Add", 90, fg=c_emerald, height=26, font=f_small)
+        b_add.SetBounds(px(308), px(9), px(90), px(26))
+        b_ren = make_btn("Rename", 90, fg=c_cyan, height=26, font=f_small)
+        b_ren.SetBounds(px(406), px(9), px(90), px(26))
+        top_p.Controls.Add(tb_name)
+        top_p.Controls.Add(b_add)
+        top_p.Controls.Add(b_ren)
+
+        lb = ListBox()
+        lb.Dock = DockStyle.Fill
+        lb.BackColor = c_bg
+        lb.ForeColor = c_text
+        lb.Font = f_mono
+        lb.BorderStyle = BorderStyle.FixedSingle
+        rows_cw: List[Dict[str, Any]] = []
+
+        def _refresh_cw() -> None:
+            rows_cw[:] = normalize_custom_workspaces(host_prefs.get("custom_workspaces"))
+            lb.BeginUpdate()
+            try:
+                lb.Items.Clear()
+                for w in rows_cw:
+                    lb.Items.Add(f"{w['id']:<18}  |  {w['label']}")
+            finally:
+                lb.EndUpdate()
+
+        def _do_add(_s2: Any = None, _e2: Any = None) -> None:
+            nm = tb_name.Text.strip()
+            if not nm:
+                return
+            try:
+                add_custom_workspace(host_prefs, nm)
+                save_host_prefs(profile_dir, host_prefs)
+                tb_name.Text = ""
+                _refresh_cw()
+            except Exception as exc:
+                MessageBox.Show(str(exc), "XENO Workspaces", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+
+        def _do_ren(_s2: Any = None, _e2: Any = None) -> None:
+            idx = lb.SelectedIndex
+            nm = tb_name.Text.strip()
+            if 0 <= idx < len(rows_cw) and nm:
+                try:
+                    rename_custom_workspace(host_prefs, str(rows_cw[idx]["id"]), nm)
+                    save_host_prefs(profile_dir, host_prefs)
+                    tb_name.Text = ""
+                    _refresh_cw()
+                except Exception as exc:
+                    MessageBox.Show(str(exc), "XENO Workspaces", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+
+        bot = Panel()
+        bot.Dock = DockStyle.Bottom
+        bot.Height = px(42)
+        b_cl = make_btn("Close", 90, fg=c_muted, height=28)
+        b_cl.SetBounds(px(490), px(7), px(90), px(28))
+        b_cl.Click += lambda _s2, _e2: d.Close()
+        bot.Controls.Add(b_cl)
+        b_add.Click += _do_add
+        b_ren.Click += _do_ren
+        d.CancelButton = b_cl
+        d.Controls.Add(lb)
+        d.Controls.Add(bot)
+        d.Controls.Add(top_p)
+        d.Shown += lambda _s2, _e2: _refresh_cw()
+        d.ShowDialog(form)
+
+    def open_dev_tools_dialog(_s: Any = None, _e: Any = None) -> None:
+        d = _dialog_form("XENO Offline Dev Tools (JWT / Base64 / JSON / XML)", 780, 540)
+        top_p = Panel()
+        top_p.Dock = DockStyle.Top
+        top_p.Height = px(44)
+        top_p.BackColor = c_bar
+        cb_mode = ComboBox()
+        cb_mode.DropDownStyle = ComboBoxStyle.DropDownList
+        cb_mode.SetBounds(px(10), px(10), px(190), px(24))
+        cb_mode.BackColor = c_bg
+        cb_mode.ForeColor = c_text
+        _dt_modes = ("json_pretty", "xml_pretty", "base64_encode", "base64_decode", "jwt_decode")
+        for m_name in _dt_modes:
+            cb_mode.Items.Add(m_name)
+        cb_mode.SelectedIndex = 0
+        b_run = make_btn("Transform", 110, fg=c_emerald, height=26, font=f_small)
+        b_run.SetBounds(px(210), px(9), px(110), px(26))
+        b_cp = make_btn("Copy Output", 116, fg=c_cyan, height=26, font=f_small)
+        b_cp.SetBounds(px(328), px(9), px(116), px(26))
+        top_p.Controls.Add(cb_mode)
+        top_p.Controls.Add(b_run)
+        top_p.Controls.Add(b_cp)
+
+        lbl_in = Label()
+        lbl_in.Dock = DockStyle.Top
+        lbl_in.Height = px(20)
+        lbl_in.Text = "  Input (offline — zero network calls; JWT signatures are NOT verified)"
+        lbl_in.ForeColor = c_muted
+        lbl_in.Font = f_small
+
+        tb_in = TextBox()
+        tb_in.Multiline = True
+        tb_in.ScrollBars = ScrollBars.Vertical
+        tb_in.Dock = DockStyle.Top
+        tb_in.Height = px(180)
+        tb_in.BackColor = c_bg
+        tb_in.ForeColor = c_text
+        tb_in.Font = f_mono
+        tb_in.BorderStyle = BorderStyle.FixedSingle
+
+        tb_out = TextBox()
+        tb_out.Multiline = True
+        tb_out.ReadOnly = True
+        tb_out.ScrollBars = ScrollBars.Vertical
+        tb_out.Dock = DockStyle.Fill
+        tb_out.BackColor = c_bg
+        tb_out.ForeColor = c_cyan
+        tb_out.Font = f_mono
+        tb_out.BorderStyle = BorderStyle.FixedSingle
+
+        bot = Panel()
+        bot.Dock = DockStyle.Bottom
+        bot.Height = px(42)
+        b_cl = make_btn("Close", 90, fg=c_muted, height=28)
+        b_cl.SetBounds(px(668), px(7), px(90), px(28))
+        b_cl.Click += lambda _s2, _e2: d.Close()
+        bot.Controls.Add(b_cl)
+
+        def _do_run(_s2: Any = None, _e2: Any = None) -> None:
+            mode_s = str(cb_mode.SelectedItem or "json_pretty")
+            try:
+                res = run_dev_tool(mode_s, tb_in.Text)
+                tb_out.Text = str(res.get("output") or "")
+                tb_out.ForeColor = c_cyan
+            except Exception as exc:
+                tb_out.Text = f"Error: {exc}"
+                tb_out.ForeColor = c_amber
+
+        b_run.Click += _do_run
+        b_cp.Click += lambda _s2, _e2: _copy_text(tb_out.Text)
+        d.CancelButton = b_cl
+        d.Controls.Add(tb_out)
+        d.Controls.Add(tb_in)
+        d.Controls.Add(lbl_in)
+        d.Controls.Add(bot)
+        d.Controls.Add(top_p)
+        d.ShowDialog(form)
 
     def open_qr_share_dialog(_s: Any = None, _e: Any = None) -> None:
         tlist = _cur_tabs()
@@ -6808,6 +7352,25 @@ def _run_unified_win32_host_sta(
                 bookmark_tree_store.delete_bookmark(str(bm_rows[sel]["id"]))
                 _refresh()
 
+        def _dedup_bm(_s2: Any = None, _e2: Any = None) -> None:
+            if _pf_deduplicate_and_repair_bookmarks is None:
+                MessageBox.Show("Bookmark deduplication helper unavailable.", "XENO Bookmarks", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+                return
+            try:
+                rep = _pf_deduplicate_and_repair_bookmarks(bookmark_tree_store)
+                _refresh()
+                MessageBox.Show(
+                    f"Duplicates removed: {rep['duplicates_removed']}\n"
+                    f"Invalid removed: {rep['invalid_removed']}\n"
+                    f"Titles repaired: {rep['titles_repaired']}\n"
+                    f"Remaining: {rep['remaining']}",
+                    "XENO Deduplicate Bookmarks",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information,
+                )
+            except Exception as exc:
+                MessageBox.Show(str(exc), "XENO Bookmarks", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+
         tb_q.TextChanged += lambda _s2, _e2: _refresh()
         b_add_f.Click += _new_folder
         b_add_cur.Click += _bm_cur
@@ -6817,11 +7380,15 @@ def _run_unified_win32_host_sta(
         b_dl = make_btn("Delete", 92, fg=c_amber, height=30)
         b_dl.SetBounds(px(108), px(7), px(92), px(30))
         b_dl.Click += _del_bm
+        b_dedup = make_btn("Deduplicate", 112, fg=c_emerald, height=30)
+        b_dedup.SetBounds(px(208), px(7), px(112), px(30))
+        b_dedup.Click += _dedup_bm
         b_cl = make_btn("Close", 92, fg=c_muted, height=30)
         b_cl.SetBounds(px(664), px(7), px(92), px(30))
         b_cl.Click += lambda _s2, _e2: d.Close()
         bot.Controls.Add(b_op)
         bot.Controls.Add(b_dl)
+        bot.Controls.Add(b_dedup)
         bot.Controls.Add(b_cl)
         d.CancelButton = b_cl
         lb.DoubleClick += _open_bm
@@ -7121,7 +7688,9 @@ def _run_unified_win32_host_sta(
         d.ShowDialog(form)
 
     def open_passwords_dialog(_s: Any = None, _e: Any = None) -> None:
-        d = _dialog_form(f"XENO Encrypted Password Vault v2 ({pw_vault.backend_name.upper()})", 900, 580)
+        if vault_session_lock is not None and vault_session_lock.is_locked():
+            vault_session_lock.unlock()
+        d = _dialog_form(f"XENO Encrypted Password Vault v3 ({pw_vault.backend_name.upper()})", 900, 580)
 
         search_bar = Panel()
         search_bar.Dock = DockStyle.Top
@@ -7210,7 +7779,25 @@ def _run_unified_win32_host_sta(
                 return items_state[idx]
             return None
 
+        def _vault_is_locked() -> bool:
+            return bool(vault_session_lock is not None and vault_session_lock.is_locked())
+
+        def _vault_touch() -> None:
+            if vault_session_lock is not None:
+                vault_session_lock.touch()
+
+        def _apply_locked_ui() -> None:
+            lb.Items.Clear()
+            items_state.clear()
+            tb_pass.Text = ""
+            lbl_totp.Text = "LOCKED (idle 5m) — click Unlock"
+            lbl_totp.ForeColor = c_amber
+
         def _update_totp_lbl(_s2: Any = None, _e2: Any = None) -> None:
+            if _vault_is_locked():
+                _apply_locked_ui()
+                return
+            lbl_totp.ForeColor = c_brass
             it = _selected()
             sec = ""
             if it is not None:
@@ -7232,6 +7819,10 @@ def _run_unified_win32_host_sta(
         totp_timer.Tick += _update_totp_lbl
 
         def _refresh() -> None:
+            if _vault_is_locked():
+                _apply_locked_ui()
+                return
+            _vault_touch()
             items_state[:] = pw_vault.list_credentials(tb_q.Text)
             lb.BeginUpdate()
             try:
@@ -7450,6 +8041,169 @@ def _run_unified_win32_host_sta(
         b_clr = make_btn("Clear all", 90, fg=c_amber, height=28)
         b_clr.SetBounds(px(520), px(6), px(90), px(28))
         b_clr.Click += _clear_all
+        def _open_secure_notes(_s2: Any = None, _e2: Any = None) -> None:
+            _vault_touch()
+            nd = _dialog_form("XENO Vault v3 — Secure Notes", 680, 440)
+            ntop = Panel()
+            ntop.Dock = DockStyle.Top
+            ntop.Height = px(38)
+            ntop.BackColor = c_bar
+            tb_ntitle = TextBox()
+            tb_ntitle.SetBounds(px(10), px(7), px(410), px(24))
+            tb_ntitle.BackColor = c_bg
+            tb_ntitle.ForeColor = c_text
+            tb_ntitle.Font = f_mono
+            tb_ntitle.BorderStyle = BorderStyle.FixedSingle
+            b_nsave = make_btn("Save Note", 104, fg=c_emerald, height=26, font=f_small)
+            b_nsave.SetBounds(px(430), px(6), px(104), px(26))
+            b_ndel = make_btn("Delete", 96, fg=c_amber, height=26, font=f_small)
+            b_ndel.SetBounds(px(542), px(6), px(96), px(26))
+            ntop.Controls.Add(tb_ntitle)
+            ntop.Controls.Add(b_nsave)
+            ntop.Controls.Add(b_ndel)
+            nlb = ListBox()
+            nlb.Dock = DockStyle.Left
+            nlb.Width = px(220)
+            nlb.BackColor = c_bg
+            nlb.ForeColor = c_text
+            nlb.Font = f_mono
+            tb_nbody = TextBox()
+            tb_nbody.Multiline = True
+            tb_nbody.ScrollBars = ScrollBars.Vertical
+            tb_nbody.Dock = DockStyle.Fill
+            tb_nbody.BackColor = c_bg
+            tb_nbody.ForeColor = c_text
+            tb_nbody.Font = f_mono
+            n_rows: List[Any] = []
+
+            def _nref() -> None:
+                n_rows[:] = pw_vault.list_secure_notes()
+                nlb.Items.Clear()
+                for n in n_rows:
+                    nlb.Items.Add(n.title)
+
+            def _nsel(_s3: Any = None, _e3: Any = None) -> None:
+                idx = nlb.SelectedIndex
+                if 0 <= idx < len(n_rows):
+                    tb_ntitle.Text = n_rows[idx].title
+                    tb_nbody.Text = n_rows[idx].body
+
+            def _nsv(_s3: Any = None, _e3: Any = None) -> None:
+                try:
+                    pw_vault.save_secure_note(tb_ntitle.Text, tb_nbody.Text)
+                    _nref()
+                except Exception as exc:
+                    MessageBox.Show(str(exc), "XENO Secure Notes", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+
+            def _ndl(_s3: Any = None, _e3: Any = None) -> None:
+                idx = nlb.SelectedIndex
+                if 0 <= idx < len(n_rows):
+                    pw_vault.delete_secure_note(n_rows[idx].id)
+                    tb_ntitle.Text = ""
+                    tb_nbody.Text = ""
+                    _nref()
+
+            nlb.SelectedIndexChanged += _nsel
+            b_nsave.Click += _nsv
+            b_ndel.Click += _ndl
+            nd.Controls.Add(tb_nbody)
+            nd.Controls.Add(nlb)
+            nd.Controls.Add(ntop)
+            nd.Shown += lambda _s3, _e3: _nref()
+            nd.ShowDialog(d)
+
+        def _open_recovery_codes(_s2: Any = None, _e2: Any = None) -> None:
+            _vault_touch()
+            rd = _dialog_form("XENO Vault v3 — 2FA Recovery Codes", 680, 420)
+            rtop = Panel()
+            rtop.Dock = DockStyle.Top
+            rtop.Height = px(38)
+            rtop.BackColor = c_bar
+            tb_svc = TextBox()
+            tb_svc.SetBounds(px(10), px(7), px(310), px(24))
+            tb_svc.BackColor = c_bg
+            tb_svc.ForeColor = c_text
+            tb_svc.Font = f_mono
+            tb_svc.BorderStyle = BorderStyle.FixedSingle
+            b_rsave = make_btn("Save Codes", 104, fg=c_emerald, height=26, font=f_small)
+            b_rsave.SetBounds(px(330), px(6), px(104), px(26))
+            b_rused = make_btn("Mark 1st Used", 118, fg=c_cyan, height=26, font=f_small)
+            b_rused.SetBounds(px(442), px(6), px(118), px(26))
+            b_rdel = make_btn("Delete", 84, fg=c_amber, height=26, font=f_small)
+            b_rdel.SetBounds(px(568), px(6), px(84), px(26))
+            rtop.Controls.Add(tb_svc)
+            rtop.Controls.Add(b_rsave)
+            rtop.Controls.Add(b_rused)
+            rtop.Controls.Add(b_rdel)
+            rlb = ListBox()
+            rlb.Dock = DockStyle.Left
+            rlb.Width = px(220)
+            rlb.BackColor = c_bg
+            rlb.ForeColor = c_text
+            rlb.Font = f_mono
+            tb_codes = TextBox()
+            tb_codes.Multiline = True
+            tb_codes.ScrollBars = ScrollBars.Vertical
+            tb_codes.Dock = DockStyle.Fill
+            tb_codes.BackColor = c_bg
+            tb_codes.ForeColor = c_brass
+            tb_codes.Font = f_mono
+            r_rows: List[Any] = []
+
+            def _rref() -> None:
+                r_rows[:] = pw_vault.list_recovery_codes()
+                rlb.Items.Clear()
+                for rc in r_rows:
+                    rlb.Items.Add(f"{rc.service} ({len(rc.codes_remaining)} left)")
+
+            def _rsel(_s3: Any = None, _e3: Any = None) -> None:
+                idx = rlb.SelectedIndex
+                if 0 <= idx < len(r_rows):
+                    tb_svc.Text = r_rows[idx].service
+                    tb_codes.Text = "\r\n".join(r_rows[idx].codes_remaining)
+
+            def _rsv(_s3: Any = None, _e3: Any = None) -> None:
+                codes = [ln.strip() for ln in tb_codes.Text.splitlines() if ln.strip()]
+                try:
+                    pw_vault.save_recovery_codes(tb_svc.Text, codes)
+                    _rref()
+                except Exception as exc:
+                    MessageBox.Show(str(exc), "XENO Recovery Codes", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+
+            def _rmark(_s3: Any = None, _e3: Any = None) -> None:
+                idx = rlb.SelectedIndex
+                if 0 <= idx < len(r_rows) and r_rows[idx].codes_remaining:
+                    pw_vault.mark_recovery_code_used(r_rows[idx].id, r_rows[idx].codes_remaining[0])
+                    _rref()
+
+            def _rdl(_s3: Any = None, _e3: Any = None) -> None:
+                idx = rlb.SelectedIndex
+                if 0 <= idx < len(r_rows):
+                    pw_vault.delete_recovery_codes(r_rows[idx].id)
+                    tb_svc.Text = ""
+                    tb_codes.Text = ""
+                    _rref()
+
+            rlb.SelectedIndexChanged += _rsel
+            b_rsave.Click += _rsv
+            b_rused.Click += _rmark
+            b_rdel.Click += _rdl
+            rd.Controls.Add(tb_codes)
+            rd.Controls.Add(rlb)
+            rd.Controls.Add(rtop)
+            rd.Shown += lambda _s3, _e3: _rref()
+            rd.ShowDialog(d)
+
+        def _toggle_vault_lock(_s2: Any = None, _e2: Any = None) -> None:
+            if vault_session_lock is None:
+                return
+            if vault_session_lock.is_locked():
+                vault_session_lock.unlock()
+                _refresh()
+            else:
+                vault_session_lock.lock()
+                _apply_locked_ui()
+
         b_audit = make_btn("Health Audit", 118, fg=c_emerald, height=28)
         b_audit.SetBounds(px(8), px(40), px(118), px(28))
         b_audit.Click += _health_audit
@@ -7459,10 +8213,19 @@ def _run_unified_win32_host_sta(
         b_exp = make_btn("Export CSV", 110, fg=c_brass, height=28)
         b_exp.SetBounds(px(252), px(40), px(110), px(28))
         b_exp.Click += _do_export_csv
+        b_notes = make_btn("Secure Notes", 116, fg=c_cyan, height=28)
+        b_notes.SetBounds(px(370), px(40), px(116), px(28))
+        b_notes.Click += _open_secure_notes
+        b_recov = make_btn("Recovery Codes", 128, fg=c_brass, height=28)
+        b_recov.SetBounds(px(494), px(40), px(128), px(28))
+        b_recov.Click += _open_recovery_codes
+        b_lock = make_btn("Lock / Unlock", 118, fg=c_amber, height=28)
+        b_lock.SetBounds(px(630), px(40), px(118), px(28))
+        b_lock.Click += _toggle_vault_lock
         b_close = make_btn("Close", 90, fg=c_muted, height=28)
         b_close.SetBounds(px(786), px(40), px(90), px(28))
         b_close.Click += lambda _s2, _e2: d.Close()
-        for _btn_v in (b_fill, b_cp_p, b_cp_u, b_cp_2fa, b_del, b_clr, b_audit, b_imp, b_exp, b_close):
+        for _btn_v in (b_fill, b_cp_p, b_cp_u, b_cp_2fa, b_del, b_clr, b_audit, b_imp, b_exp, b_notes, b_recov, b_lock, b_close):
             bottom.Controls.Add(_btn_v)
         d.CancelButton = b_close
         d.Controls.Add(lb)
@@ -7620,6 +8383,31 @@ def _run_unified_win32_host_sta(
         top_p.Controls.Add(b_exp)
         top_p.Controls.Add(b_imp)
 
+        # Sync v3 Incremental Folder Sync bar (#77)
+        folder_p = Panel()
+        folder_p.Dock = DockStyle.Top
+        folder_p.Height = px(40)
+        folder_p.BackColor = c_side
+        lbl_sf = Label()
+        lbl_sf.Text = "Folder v3"
+        lbl_sf.SetBounds(px(10), px(11), px(90), px(20))
+        lbl_sf.ForeColor = c_muted
+        tb_sync_folder = TextBox()
+        tb_sync_folder.SetBounds(px(106), px(8), px(320), px(24))
+        tb_sync_folder.BackColor = c_bg
+        tb_sync_folder.ForeColor = c_text
+        tb_sync_folder.Font = f_mono
+        tb_sync_folder.BorderStyle = BorderStyle.FixedSingle
+        tb_sync_folder.Text = os.path.join(profile_dir, "sync_v3")
+        b_browse_sf = make_btn("Browse…", 100, fg=c_brass, height=26, font=f_small)
+        b_browse_sf.SetBounds(px(438), px(7), px(100), px(26))
+        b_sync_v3 = make_btn("Sync Folder v3", 180, fg=c_emerald, height=26, font=f_small)
+        b_sync_v3.SetBounds(px(548), px(7), px(180), px(26))
+        folder_p.Controls.Add(lbl_sf)
+        folder_p.Controls.Add(tb_sync_folder)
+        folder_p.Controls.Add(b_browse_sf)
+        folder_p.Controls.Add(b_sync_v3)
+
         tb_blob = TextBox()
         tb_blob.Multiline = True
         tb_blob.ScrollBars = ScrollBars.Vertical
@@ -7691,11 +8479,74 @@ def _run_unified_win32_host_sta(
             except Exception as exc:
                 MessageBox.Show(str(exc), "XENO Sync Import", MessageBoxButtons.OK, MessageBoxIcon.Warning)
 
+        def _do_browse_sync(_s2: Any = None, _e2: Any = None) -> None:
+            try:
+                from System.Windows.Forms import FolderBrowserDialog
+                fbd = FolderBrowserDialog()
+                fbd.SelectedPath = tb_sync_folder.Text.strip() or profile_dir
+                if fbd.ShowDialog(d) == DialogResult.OK and fbd.SelectedPath:
+                    tb_sync_folder.Text = str(fbd.SelectedPath)
+            except Exception as exc:
+                MessageBox.Show(str(exc), "XENO Sync v3", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+
+        def _do_folder_sync_v3(_s2: Any = None, _e2: Any = None) -> None:
+            if _SyncRecordCls is None or _LocalFolderSyncAdapterCls is None:
+                MessageBox.Show("xeno_sync_v3 module unavailable.", "XENO Sync v3", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+                return
+            pw_s = tb_pw.Text
+            if len(pw_s) < 6:
+                MessageBox.Show("Use a passphrase of at least 6 characters.", "XENO Sync v3", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+                return
+            target_dir = tb_sync_folder.Text.strip()
+            if not target_dir:
+                MessageBox.Show("Choose a sync folder first.", "XENO Sync v3", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+                return
+            try:
+                now_ts = time.time()
+                local_recs: List[Any] = [
+                    _SyncRecordCls(
+                        collection="bookmarks",
+                        key=wdef["id"],
+                        value=load_workspace_bookmarks(profile_dir, wdef["id"]),
+                        updated_at=now_ts,
+                    )
+                    for wdef in WORKSPACE_DEFS
+                ]
+                local_recs.append(
+                    _SyncRecordCls(
+                        collection="settings",
+                        key="host_prefs_sync",
+                        value={
+                            "doh_preset": host_prefs.get("doh_preset", "off"),
+                            "strip_tracking_params": bool(host_prefs.get("strip_tracking_params", True)),
+                            "custom_workspaces": host_prefs.get("custom_workspaces", []),
+                        },
+                        updated_at=now_ts,
+                    )
+                )
+                res = run_folder_sync_v3(target_dir, pw_s, local_recs)
+                merged_map = res.get("merged") or {}
+                for rec_obj in merged_map.values():
+                    if getattr(rec_obj, "collection", "") == "bookmarks" and not getattr(rec_obj, "tombstone", False):
+                        if isinstance(rec_obj.value, list):
+                            save_workspace_bookmarks(profile_dir, str(rec_obj.key), rec_obj.value)
+                refresh_workspace_bookmarks()
+                lbl_st.Text = (
+                    f"Sync v3 OK: pushed {len(res['to_push'])}, pulled {len(res['to_pull'])}, "
+                    f"conflicts {res['conflicts_resolved']}."
+                )
+                lbl_st.ForeColor = c_emerald
+            except Exception as exc:
+                MessageBox.Show(str(exc), "XENO Sync v3", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+
         b_exp.Click += _do_export
         b_imp.Click += _do_import
+        b_browse_sf.Click += _do_browse_sync
+        b_sync_v3.Click += _do_folder_sync_v3
         d.CancelButton = b_cls
         d.Controls.Add(tb_blob)
         d.Controls.Add(bot)
+        d.Controls.Add(folder_p)
         d.Controls.Add(top_p)
         d.ShowDialog(form)
 
@@ -8039,13 +8890,27 @@ def _run_unified_win32_host_sta(
         b_us = make_btn("Userscripts", 120, fg=c_brass, height=28)
         b_us.SetBounds(px(340), px(y), px(120), px(28))
         b_us.Click += lambda _s2, _e2: open_userscripts_dialog()
-        b_sy = make_btn("Encrypted Sync", 140, fg=c_cyan, height=28)
-        b_sy.SetBounds(px(468), px(y), px(140), px(28))
+        b_sy = make_btn("Encrypted Sync", 130, fg=c_cyan, height=28)
+        b_sy.SetBounds(px(468), px(y), px(130), px(28))
         b_sy.Click += lambda _s2, _e2: open_sync_dialog()
+        b_diag_zip = make_btn("Export Diag .zip", 124, fg=c_brass, height=28)
+        b_diag_zip.SetBounds(px(606), px(y), px(124), px(28))
+        b_diag_zip.Click += export_diagnostics_interactive
         panel.Controls.Add(b_perms)
         panel.Controls.Add(b_pw)
         panel.Controls.Add(b_us)
         panel.Controls.Add(b_sy)
+        panel.Controls.Add(b_diag_zip)
+        y += 38
+
+        b_ws_mgr = make_btn("Manage Custom Workspaces", 210, fg=c_cyan, height=28)
+        b_ws_mgr.SetBounds(px(14), px(y), px(210), px(28))
+        b_ws_mgr.Click += open_workspaces_dialog
+        b_devt = make_btn("Offline Dev Tools", 150, fg=c_emerald, height=28)
+        b_devt.SetBounds(px(232), px(y), px(150), px(28))
+        b_devt.Click += open_dev_tools_dialog
+        panel.Controls.Add(b_ws_mgr)
+        panel.Controls.Add(b_devt)
         y += 42
 
         # --- Per-Workspace Network Privacy Section ---
@@ -8103,6 +8968,24 @@ def _run_unified_win32_host_sta(
         panel.Controls.Add(tb_proxy_url)
         y += 36
 
+        lbl_doh_p = Label()
+        lbl_doh_p.Text = "DoH Preset"
+        lbl_doh_p.SetBounds(px(14), px(y + 4), px(190), px(22))
+        lbl_doh_p.ForeColor = c_muted
+        cb_doh_preset = ComboBox()
+        cb_doh_preset.DropDownStyle = ComboBoxStyle.DropDownList
+        cb_doh_preset.SetBounds(px(210), px(y), px(200), px(24))
+        cb_doh_preset.BackColor = c_bg
+        cb_doh_preset.ForeColor = c_text
+        _doh_preset_keys = tuple(DOH_PRESETS.keys())
+        for _dk in _doh_preset_keys:
+            cb_doh_preset.Items.Add(_dk)
+        _cur_doh_p = str(host_prefs.get("doh_preset", "off")).strip().lower()
+        cb_doh_preset.SelectedIndex = _doh_preset_keys.index(_cur_doh_p) if _cur_doh_p in _doh_preset_keys else 0
+        panel.Controls.Add(lbl_doh_p)
+        panel.Controls.Add(cb_doh_preset)
+        y += 34
+
         lbl_doh = Label()
         lbl_doh.Text = "DoH template (direct only)"
         lbl_doh.SetBounds(px(14), px(y + 4), px(190), px(22))
@@ -8113,6 +8996,11 @@ def _run_unified_win32_host_sta(
         tb_doh_tpl.ForeColor = c_text
         tb_doh_tpl.BorderStyle = BorderStyle.FixedSingle
         tb_doh_tpl.Font = f_mono
+        cb_doh_preset.SelectedIndexChanged += lambda _s2, _e2: setattr(
+            tb_doh_tpl,
+            "Text",
+            resolve_doh_preset(str(cb_doh_preset.SelectedItem or "off")),
+        )
         panel.Controls.Add(lbl_doh)
         panel.Controls.Add(tb_doh_tpl)
         y += 36
@@ -8420,6 +9308,8 @@ def _run_unified_win32_host_sta(
             host_prefs["strip_tracking_params"] = strip_trackers_enabled[0]
             mute_background_tabs_enabled[0] = bool(chk_mute_bg.Checked)
             host_prefs["mute_background_tabs"] = mute_background_tabs_enabled[0]
+            _sel_doh_p = str(cb_doh_preset.SelectedItem or "off").strip().lower()
+            host_prefs["doh_preset"] = _sel_doh_p if _sel_doh_p in DOH_PRESETS else "off"
             save_host_prefs(profile_dir, host_prefs)
             if adblock_engine is not None:
                 try:
@@ -8458,7 +9348,7 @@ def _run_unified_win32_host_sta(
         d.ShowDialog(form)
 
     def open_history_dialog(_s: Any = None, _e: Any = None) -> None:
-        d = _dialog_form("XENO History", 900, 600)
+        d = _dialog_form("XENO History — FTS5 Search (site:, before:, after:)", 900, 600)
         lb = ListBox()
         lb.Dock = DockStyle.Fill
         lb.BackColor = c_bg
@@ -8477,7 +9367,18 @@ def _run_unified_win32_host_sta(
         items_state: List[Dict[str, Any]] = []
 
         def _refresh() -> None:
-            items_state[:] = daily.list_history(500, q.Text) if daily is not None else []
+            query_txt = q.Text.strip()
+            used_fts = False
+            if history_sqlite_holder[0] is not None:
+                try:
+                    fts_rows = search_history_fts(history_sqlite_holder[0], query_txt, limit=500)
+                    if fts_rows or any(tok in query_txt.lower() for tok in ("site:", "before:", "after:")):
+                        items_state[:] = fts_rows
+                        used_fts = True
+                except Exception:
+                    used_fts = False
+            if not used_fts:
+                items_state[:] = daily.list_history(500, q.Text) if daily is not None else []
             lb.BeginUpdate()
             try:
                 lb.Items.Clear()
@@ -8676,11 +9577,37 @@ def _run_unified_win32_host_sta(
         b_rem = make_btn("Remove", 86, fg=c_amber, height=30)
         b_rem.SetBounds(px(376), px(6), px(86), px(30))
         b_rem.Click += _remove
+        def _verify_sha256(_s2: Any = None, _e2: Any = None) -> None:
+            idx = lb.SelectedIndex
+            if not (0 <= idx < len(items_state)):
+                return
+            p = str(items_state[idx].get("path") or "")
+            if not os.path.isfile(p):
+                MessageBox.Show("Downloaded file not found on disk.", "XENO SHA-256", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+                return
+            try:
+                hashes = verify_download_sha256(p)
+                _copy_text(str(hashes.get("sha256") or ""))
+                MessageBox.Show(
+                    f"File: {os.path.basename(p)}\n"
+                    f"Size: {hashes.get('size_bytes')} bytes\n\n"
+                    f"SHA-256 (copied):\n{hashes.get('sha256')}\n\n"
+                    f"SHA-512:\n{hashes.get('sha512')}",
+                    "XENO Download SHA-256 Verifier",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information,
+                )
+            except Exception as exc:
+                MessageBox.Show(str(exc), "XENO SHA-256", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+
         b_clear = make_btn("Clear", 86, fg=c_amber, height=30)
         b_clear.SetBounds(px(468), px(6), px(86), px(30))
         b_clear.Click += _clear
+        b_sha = make_btn("Verify SHA-256", 118, fg=c_cyan, height=30)
+        b_sha.SetBounds(px(560), px(6), px(118), px(30))
+        b_sha.Click += _verify_sha256
         b_close = make_btn("Close", 86, fg=c_muted, height=30)
-        b_close.SetBounds(px(560), px(6), px(86), px(30))
+        b_close.SetBounds(px(686), px(6), px(86), px(30))
         b_close.Click += lambda _s2, _e2: d.Close()
         bottom.Controls.Add(b_open)
         bottom.Controls.Add(b_folder)
@@ -8688,6 +9615,7 @@ def _run_unified_win32_host_sta(
         bottom.Controls.Add(b_cancel)
         bottom.Controls.Add(b_rem)
         bottom.Controls.Add(b_clear)
+        bottom.Controls.Add(b_sha)
         bottom.Controls.Add(b_close)
         lb.DoubleClick += _open
         dl_timer.Tick += _refresh
@@ -8723,6 +9651,7 @@ def _run_unified_win32_host_sta(
 
     # Wire Events
     lock_pic.Click += open_site_info_dialog
+    btn_zoom_badge.Click += lambda _s, _e: _zoom_active(0.0)
     btn_sidebar.Click += toggle_sidebar
     btn_top_new_tab.Click += lambda _s, _e: add_tab(_home_url(), switch=True)
     def _scroll_top_tabs_left(_s: Any, _e: Any) -> None:
@@ -9449,6 +10378,12 @@ def _run_unified_win32_host_sta(
             layout_timers.append(_t)
 
     def _on_closed(_s: Any, _e: Any) -> None:
+        if history_sqlite_holder[0] is not None:
+            try:
+                history_sqlite_holder[0].close()
+            except Exception:
+                pass
+            history_sqlite_holder[0] = None
         _fav_inflight.clear()
         for _bmp_collection in (
             list(_fav_bmp_cache.values()),

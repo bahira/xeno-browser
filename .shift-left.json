@@ -97,7 +97,10 @@
   "python_modules": [
     "xeno_power_features.py",
     "xeno_security_audit.py",
-    "xeno_smart_ux.py"
+    "xeno_smart_ux.py",
+    "xeno_sqlite_store.py",
+    "xeno_sync_v3.py",
+    "xeno_diagnostics_export.py"
   ],
   "v8_tests": [
     "tests/test_adblock_v2.py",
@@ -115,5 +118,8 @@
     "tests/test_xl_v81_engine.py",
     "tests/test_v81_integration.py",
     "tests/test_parity_contract.py"
+  ],
+  "v82_tests": [
+    "tests/test_v82_integration.py"
   ]
 }

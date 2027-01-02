@@ -21,10 +21,10 @@ def _read(rel_path: str) -> str:
 
 def test_parity_version_strings():
     host_src = _read("xeno_native_host.py")
-    assert 'XENO_CURRENT_VERSION = "v8.1.0"' in host_src
+    assert 'XENO_CURRENT_VERSION = "v8.2.0"' in host_src
 
     rust_src = _read("native_host_rs/src/win32_shell.rs")
-    assert "v8.1.0" in rust_src
+    assert "v8.2.0" in rust_src
 
 
 def test_parity_shared_default_search_bangs():

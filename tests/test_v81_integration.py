@@ -32,7 +32,7 @@ def test_v81_version_fallback_packaging_and_shift_left():
     host_path = os.path.join(ROOT, "xeno_native_host.py")
     with open(host_path, "r", encoding="utf-8") as fh:
         src = fh.read()
-    assert 'XENO_CURRENT_VERSION = "v8.1.0"' in src
+    assert 'XENO_CURRENT_VERSION = "v8.2.0"' in src
 
     spec_path = os.path.join(ROOT, "xeno-browser.spec")
     with open(spec_path, "r", encoding="utf-8") as fh:
