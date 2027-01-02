@@ -517,7 +517,7 @@ def test_offline_reader_cli_fallback_and_png_validation(tmp_path: Path) -> None:
         _put_vault_bytes(vault, "https://xeno.local/cli", b"<html><body><p>CLI test</p></body></html>")
         cli_script = tmp_path / "fake_cli.py"
         cli_script.write_text(
-            "import json, sys\nprint(json.dumps({'visible_boxes': 3, 'painted_boxes': 2}))\n",
+            f"#!{sys.executable}\nimport json\nprint(json.dumps({{'visible_boxes': 3, 'painted_boxes': 2}}))\n",
             encoding="utf-8",
         )
         # Call helper directly via a tiny batch/wrapper on Windows or python stub on POSIX

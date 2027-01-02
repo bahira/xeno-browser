@@ -345,6 +345,7 @@ def test_burn_on_close_registry_refuses_unsafe_paths(tmp_path: Path, monkeypatch
             self.st_mode = orig.st_mode
             self.st_size = orig.st_size
             self.st_file_attributes = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT
+            self.st_reparse_tag = 0xA0000003  # IO_REPARSE_TAG_MOUNT_POINT (Python 3.12+ ntpath.isjunction)
 
     def _fake_lstat(p: Any) -> Any:
         st = real_lstat(p)
